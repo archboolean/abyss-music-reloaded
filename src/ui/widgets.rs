@@ -143,7 +143,7 @@ pub fn smooth_slider(
         resp.hovered() || resp.dragged(),
         MotionPreset::InteractivePress,
     );
-    let bar_h = 4.0 + active_t * 1.5;
+    let bar_h = 5.0 + active_t * 1.0;
     let cy = rect.center().y;
     let track_rect = Rect::from_min_max(
         Pos2::new(rect.left(), cy - bar_h * 0.5),
@@ -162,7 +162,7 @@ pub fn smooth_slider(
             .rect_filled(fill_rect, CornerRadius::same(3), accent);
     }
 
-    let thumb_r = 4.2 + 1.4 * active_t;
+    let thumb_r = 5.2 + 1.2 * active_t;
     if max > min && (*value > min || active_t > 0.02) {
         ui.painter()
             .circle_filled(Pos2::new(fill_x, cy), thumb_r, Color32::WHITE);

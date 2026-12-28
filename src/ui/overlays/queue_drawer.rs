@@ -54,7 +54,7 @@ pub fn show_queue_drawer(
         .order(egui::Order::Tooltip)
         .fixed_pos(drawer_rect.min)
         .show(ctx, |ui| {
-            let (card_r, _) = ui.allocate_exact_size(drawer_rect.size(), Sense::hover());
+            let (card_r, _) = ui.allocate_exact_size(drawer_rect.size(), Sense::click());
             paint_glass_surface(
                 ui.painter(),
                 card_r,

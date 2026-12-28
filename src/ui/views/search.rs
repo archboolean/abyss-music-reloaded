@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use egui::{Align2, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::backend::Backend;
@@ -17,33 +15,17 @@ pub fn show_search_view(
     images: &mut ImageCache,
     colors: &AbyssColors,
 ) {
-    ui.add_space(6.0);
+    ui.add_space(4.0);
+    let heading = if state.search_query.trim().is_empty() {
+        "Поиск музыки".to_string()
+    } else {
+        format!("Результаты поиска: «{}»", state.search_query.trim())
+    };
     ui.label(
-        egui::RichText::new("Поиск музыки")
-            .font(FontId::new(26.0, egui::FontFamily::Name("bold".into())))
+        egui::RichText::new(heading)
+            .font(FontId::new(24.0, egui::FontFamily::Name("bold".into())))
             .color(colors.text_primary),
     );
-    ui.add_space(10.0);
-
-    // Search Input
-    let mut query_edit = state.search_query.clone();
-    let resp = ui.add_sized(
-        Vec2::new(ui.available_width(), 40.0),
-        egui::TextEdit::singleline(&mut query_edit)
-            .hint_text("Исполнитель, трек или альбом...")
-            .font(FontId::proportional(14.5))
-            .margin(egui::Margin::symmetric(14, 10)),
-    );
-    if resp.changed() {
-        state.search_query = query_edit.clone();
-        state.pending_search_query = Some(query_edit);
-        state.last_search_input_at = Some(Instant::now());
-    }
-    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-        state.pending_search_query = None;
-        state.trigger_search(backend);
-    }
-
     ui.add_space(10.0);
 
     // Source filter pills

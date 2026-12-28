@@ -84,11 +84,11 @@ pub fn show_titlebar(
                 28.0,
                 colors.text_secondary,
                 with_alpha(colors.danger, 220),
-                "Закрыть",
+                "Свернуть в трей",
             )
             .clicked()
             {
-                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
             }
 
             if icon_button(

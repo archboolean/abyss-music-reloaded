@@ -133,7 +133,7 @@ impl eframe::App for AbyssApp {
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 BackendEvent::TrayQuit => {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    std::process::exit(0);
                 }
                 other => self.state.handle_event(other, &self.backend),
             }
@@ -167,57 +167,145 @@ impl eframe::App for AbyssApp {
                 );
             });
 
-        // 2. Exact 248px Left Sidebar (ZERO egui separator — ONE crisp outer 1px line at x=248!)
-        egui::SidePanel::left("abyss_sidebar")
-            .exact_width(248.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(colors.bg_sidebar)
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
-            )
-            .show(ctx, |ui| {
-                sidebar::show_sidebar(
-                    ui,
-                    &mut self.state,
-                    &self.backend,
-                    &self.shaders,
-                    &colors,
-                );
-            });
+        let is_compact = ctx.screen_rect().width() < 780.0;
 
-        // Paint ONE single hairline border strictly on the outer right edge of the 248px sidebar
-        {
-            let screen = ctx.screen_rect();
-            let fg = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Background,
-                Id::new("sidebar_outer_divider"),
-            ));
-            let line_col = if colors.is_light {
-                Color32::from_rgba_unmultiplied(17, 17, 22, 18)
-            } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 13)
-            };
-            fg.line_segment(
-                [Pos2::new(screen.left() + 248.0, screen.top() + 34.0), Pos2::new(screen.left() + 248.0, screen.bottom())],
-                Stroke::new(1.0_f32, line_col),
-            );
+        // 2. Exact 248px Left Sidebar на широком экране; на узком (<780px) — компактная верхняя и нижняя панели (1:1 со скрином)
+        if !is_compact {
+            egui::SidePanel::left("abyss_sidebar")
+                .exact_width(248.0)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(colors.bg_sidebar)
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                )
+                .show(ctx, |ui| {
+                    sidebar::show_sidebar(
+                        ui,
+                        &mut self.state,
+                        &self.backend,
+                        &self.shaders,
+                        &colors,
+                    );
+                });
+
+            // Paint ONE single hairline border strictly on the outer right edge of the 248px sidebar
+            {
+                let screen = ctx.screen_rect();
+                let fg = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Background,
+                    Id::new("sidebar_outer_divider"),
+                ));
+                let line_col = if colors.is_light {
+                    Color32::from_rgba_unmultiplied(17, 17, 22, 18)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 13)
+                };
+                fg.line_segment(
+                    [
+                        Pos2::new(screen.left() + 248.0, screen.top() + 34.0),
+                        Pos2::new(screen.left() + 248.0, screen.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, line_col),
+                );
+            }
+        } else {
+            // Компактная нижняя 5-вкладочная панель навигации (Главная | Поиск | Мне нравится | Статистика | Коллекция)
+            egui::TopBottomPanel::bottom("abyss_compact_nav")
+                .exact_height(56.0)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(colors.bg_sidebar)
+                        .stroke(Stroke::new(1.0_f32, colors.border))
+                        .inner_margin(egui::Margin::symmetric(8, 6)),
+                )
+                .show(ctx, |ui| {
+                    let tabs = [
+                        (crate::state::NavTab::Home, crate::ui::icons::Icon::Home, "Главная"),
+                        (crate::state::NavTab::Search, crate::ui::icons::Icon::Search, "Поиск"),
+                        (crate::state::NavTab::Favorites, crate::ui::icons::Icon::Heart, "Мне нравится"),
+                        (crate::state::NavTab::Stats, crate::ui::icons::Icon::Stats, "Статистика"),
+                        (crate::state::NavTab::Library, crate::ui::icons::Icon::Library, "Коллекция"),
+                    ];
+                    let item_w = ui.available_width() / tabs.len() as f32;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (tab, ic, lbl) in tabs {
+                            let active = self.state.active_tab == tab;
+                            let (r, resp) = ui.allocate_exact_size(
+                                egui::Vec2::new(item_w, 44.0),
+                                egui::Sense::click(),
+                            );
+                            let col = if active { colors.accent } else { colors.text_muted };
+                            crate::ui::icons::draw_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(
+                                    Pos2::new(r.center().x, r.top() + 14.0),
+                                    egui::Vec2::splat(18.0),
+                                ),
+                                ic,
+                                col,
+                            );
+                            ui.painter().text(
+                                Pos2::new(r.center().x, r.bottom() - 8.0),
+                                egui::Align2::CENTER_CENTER,
+                                lbl,
+                                FontId::new(10.0, egui::FontFamily::Name("semibold".into())),
+                                col,
+                            );
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.state.navigate(tab, &self.backend);
+                            }
+                        }
+                    });
+                });
         }
 
         // 3. Main Workspace (with TopSearchBar + GPU seasonal.fsh + ScrollKind::Vertical)
+        let pad_x = if is_compact { 12 } else { 26 };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
                     .fill(colors.bg_base)
                     .inner_margin(egui::Margin {
-                        left: 26,
-                        right: 26,
+                        left: pad_x,
+                        right: pad_x,
                         top: 8,
                         bottom: 0,
                     }),
             )
             .show(ctx, |ui| {
+                if is_compact {
+                    // Компактная верхняя шапка: ABYSS + быстрые кнопки (Комната / Импорт / EQ / Настройки)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("ABYSS")
+                                .font(FontId::new(18.0, egui::FontFamily::Name("extrabold".into())))
+                                .color(colors.accent),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if widgets::icon_button(ui, icons::Icon::Settings, 30.0, colors.text_secondary, colors.bg_elevated, "Настройки").clicked() {
+                                self.state.open_overlay(ActiveOverlay::Settings);
+                            }
+                            if widgets::icon_button(ui, icons::Icon::Sliders, 30.0, colors.text_secondary, colors.bg_elevated, "Эквалайзер").clicked() {
+                                self.state.toggle_overlay(ActiveOverlay::Equalizer);
+                            }
+                            if widgets::icon_button(ui, icons::Icon::Download, 30.0, colors.text_secondary, colors.bg_elevated, "Импорт").clicked() {
+                                self.state.open_overlay(ActiveOverlay::ImportModal);
+                            }
+                            if widgets::icon_button(ui, icons::Icon::Room, 30.0, colors.text_secondary, colors.bg_elevated, "Комната").clicked() {
+                                self.state.toggle_overlay(ActiveOverlay::RoomPanel);
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
                 let time = ctx.input(|i| i.time) as f32;
                 paint_seasonal_gpu(
                     ui.painter(),
@@ -327,7 +415,27 @@ impl eframe::App for AbyssApp {
             ctx.request_repaint();
         }
 
-        // 8. Smooth 60+ FPS repaint loop for GPU shaders & active playback
-        ctx.request_repaint_after(Duration::from_millis(16));
+        // 8. Плавный VSync-синхронизированный цикл: при активном воспроизведении или анимациях
+        // запрашиваем следующий VSync-кадр напрямую (без 16ms sleep, который резал FPS вдвое!)
+        let is_seasonal = matches!(
+            self.state.theme_id.as_str(),
+            "winter" | "spring" | "summer" | "autumn"
+        );
+        let tab_animating = self.state.tab_changed_at.elapsed().as_secs_f32() < MotionSpec::BASE_SEC + 0.05;
+        if self.state.playback.is_playing
+            || self.state.now_playing_open
+            || !self.state.active_overlay.is_none()
+            || self.state.splash_alpha > 0.01
+            || tab_animating
+            || is_seasonal
+            || !self.state.toasts.is_empty()
+            || self.state.wave_loading
+            || self.state.lyrics_loading
+            || self.state.room_loading
+        {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 }

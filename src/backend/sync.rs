@@ -655,6 +655,9 @@ struct SupabaseUserPrefsRow {
     play_history: Vec<SyncPlayHistoryRow>,
     #[serde(default)]
     artist_stats: Vec<SyncArtistStatRow>,
+    #[serde(default)]
+    disliked_tracks: Vec<crate::db::SyncDislikedRow>,
+    hide_ai_tracks: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1103,6 +1106,8 @@ pub fn cloud_pull_v2(yandex_token: &str, uid: &str) -> Result<CloudV2PullResult,
         crossfade_ms: r.crossfade_ms,
         play_history: r.play_history,
         artist_stats: r.artist_stats,
+        disliked_tracks: r.disliked_tracks,
+        hide_ai_tracks: r.hide_ai_tracks,
     });
 
     if let Ok(mut guard) = last_v2_stamp_slot().lock() {

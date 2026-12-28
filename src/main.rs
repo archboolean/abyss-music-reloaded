@@ -72,6 +72,8 @@ fn init_tray_icon(bus: EventBus) -> Option<tray_icon::TrayIcon> {
                 bus_menu.send(BackendEvent::MediaControl("next".to_string()));
             } else if ev.id == quit_id {
                 bus_menu.send(BackendEvent::TrayQuit);
+                // Мгновенный выход даже когда окно скрыто в трее и цикл update() спит
+                std::process::exit(0);
             }
         }
     });
@@ -105,7 +107,7 @@ fn main() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AbyssMusic Reloaded")
         .with_inner_size([1160.0, 740.0])
-        .with_min_inner_size([640.0, 460.0])
+        .with_min_inner_size([420.0, 460.0])
         .with_decorations(false)
         .with_transparent(false);
 

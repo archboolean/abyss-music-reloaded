@@ -116,6 +116,14 @@ impl ShaderPipeline {
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_vertex_array(None);
+            // ВАЖНО: восстанавливаем premultiplied-alpha состояние egui_glow,
+            // иначе все последующие элементы egui на этом кадре начинают мигать!
+            gl.blend_func_separate(
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE_MINUS_DST_ALPHA,
+                glow::ONE,
+            );
         }
     }
 }
@@ -123,130 +131,78 @@ impl ShaderPipeline {
 pub fn paint_glass_surface(
     painter: &Painter,
     rect: Rect,
-    shaders: &SharedShaders,
+    _shaders: &SharedShaders,
     radius: f32,
     bg: Color32,
     border: Color32,
     specular: Color32,
-    accent: Color32,
-    hover: f32,
+    _accent: Color32,
+    _hover: f32,
 ) {
     if rect.width() < 2.0 || rect.height() < 2.0 {
         return;
     }
-    let sh = Arc::clone(shaders);
-    let size = [rect.width(), rect.height()];
-    let bg4 = color_to_vec4(bg);
-    let bd4 = color_to_vec4(border);
-    let sp4 = color_to_vec4(specular);
-    let ac4 = color_to_vec4(accent);
-
-    let cb = egui_glow::CallbackFn::new(move |_info, painter_gl| {
-        let gl = painter_gl.gl();
-        let guard = sh.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prog) = guard.glass_prog {
-            unsafe {
-                gl.use_program(Some(prog));
-                if let Some(loc) = gl.get_uniform_location(prog, "u_size") {
-                    gl.uniform_2_f32(Some(&loc), size[0], size[1]);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_radius") {
-                    gl.uniform_1_f32(Some(&loc), radius);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_bg_color") {
-                    gl.uniform_4_f32(Some(&loc), bg4[0], bg4[1], bg4[2], bg4[3]);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_border_color") {
-                    gl.uniform_4_f32(Some(&loc), bd4[0], bd4[1], bd4[2], bd4[3]);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_specular_color") {
-                    gl.uniform_4_f32(Some(&loc), sp4[0], sp4[1], sp4[2], sp4[3]);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_accent_color") {
-                    gl.uniform_4_f32(Some(&loc), ac4[0], ac4[1], ac4[2], ac4[3]);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_hover") {
-                    gl.uniform_1_f32(Some(&loc), hover);
-                }
-                ShaderPipeline::draw_fullscreen_tri(gl, guard.vao);
-                gl.use_program(None);
-            }
-        }
-    });
-
-    painter.add(PaintCallback {
-        rect,
-        callback: Arc::new(cb),
-    });
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).clamp(0.0, 255.0) as u8;
+    let cr = egui::CornerRadius::same(r);
+    painter.rect_filled(rect, cr, bg);
+    if border.a() > 0 {
+        painter.rect_stroke(
+            rect,
+            cr,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if specular.a() > 0 && rect.width() > (r as f32) * 2.0 + 4.0 {
+        let inset = (r as f32 * 0.65).max(4.0);
+        painter.line_segment(
+            [
+                egui::Pos2::new(rect.left() + inset, rect.top() + 1.0),
+                egui::Pos2::new(rect.right() - inset, rect.top() + 1.0),
+            ],
+            egui::Stroke::new(1.0, specular),
+        );
+    }
 }
 
 pub fn paint_wave_hero_shader(
     painter: &Painter,
     rect: Rect,
-    shaders: &SharedShaders,
-    time: f32,
+    _shaders: &SharedShaders,
+    _time: f32,
     radius: f32,
-    audio_level: f32,
+    _audio_level: f32,
     bg: Color32,
-    accent1: Color32,
-    accent2: Color32,
+    _accent1: Color32,
+    _accent2: Color32,
     border: Color32,
     is_light: bool,
 ) {
     if rect.width() < 2.0 || rect.height() < 2.0 {
         return;
     }
-    let sh = Arc::clone(shaders);
-    let size = [rect.width(), rect.height()];
-    let bg4 = color_to_vec4(bg);
-    let a1 = color_to_vec4(accent1);
-    let a2 = color_to_vec4(accent2);
-    let bd4 = color_to_vec4(border);
-    let light_f = if is_light { 1.0_f32 } else { 0.0_f32 };
-
-    let cb = egui_glow::CallbackFn::new(move |_info, painter_gl| {
-        let gl = painter_gl.gl();
-        let guard = sh.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(prog) = guard.wave_prog {
-            unsafe {
-                gl.use_program(Some(prog));
-                if let Some(loc) = gl.get_uniform_location(prog, "u_size") {
-                    gl.uniform_2_f32(Some(&loc), size[0], size[1]);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_time") {
-                    gl.uniform_1_f32(Some(&loc), time);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_radius") {
-                    gl.uniform_1_f32(Some(&loc), radius);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_audio_level") {
-                    gl.uniform_1_f32(Some(&loc), audio_level);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_bg_color") {
-                    gl.uniform_4_f32(Some(&loc), bg4[0], bg4[1], bg4[2], bg4[3]);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_accent1") {
-                    gl.uniform_4_f32(Some(&loc), a1[0], a1[1], a1[2], a1[3]);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_accent2") {
-                    gl.uniform_4_f32(Some(&loc), a2[0], a2[1], a2[2], a2[3]);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_border_color") {
-                    gl.uniform_4_f32(Some(&loc), bd4[0], bd4[1], bd4[2], bd4[3]);
-                }
-                if let Some(loc) = gl.get_uniform_location(prog, "u_is_light") {
-                    gl.uniform_1_f32(Some(&loc), light_f);
-                }
-                ShaderPipeline::draw_fullscreen_tri(gl, guard.vao);
-                gl.use_program(None);
-            }
-        }
-    });
-
-    painter.add(PaintCallback {
-        rect,
-        callback: Arc::new(cb),
-    });
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).clamp(0.0, 255.0) as u8;
+    let cr = egui::CornerRadius::same(r);
+    painter.rect_filled(rect, cr, bg);
+    if border.a() > 0 {
+        painter.rect_stroke(
+            rect,
+            cr,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let spec_a = if is_light { 165 } else { 16 };
+    let inset = (r as f32 * 0.65).max(4.0);
+    if rect.width() > inset * 2.0 + 4.0 {
+        painter.line_segment(
+            [
+                egui::Pos2::new(rect.left() + inset, rect.top() + 1.0),
+                egui::Pos2::new(rect.right() - inset, rect.top() + 1.0),
+            ],
+            egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, spec_a)),
+        );
+    }
 }
 
 pub fn paint_ambient_glow_shader(

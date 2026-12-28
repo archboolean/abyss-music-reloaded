@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 
@@ -8,19 +9,26 @@ use crate::state::curated;
 
 pub const APP_ICON_BYTES: &[u8] = include_bytes!("../../assets/icons/app_icon.png");
 
-struct LoadedImage {
-    key: String,
-    image: ColorImage,
-    dominant: Color32,
+enum LoadOutcome {
+    Ok {
+        key: String,
+        image: ColorImage,
+        dominant: Color32,
+    },
+    Err {
+        key: String,
+    },
 }
 
 pub struct ImageCache {
     textures: HashMap<String, TextureHandle>,
+    last_used: HashMap<String, u64>,
     dominants: HashMap<String, Color32>,
     in_flight: HashSet<String>,
-    failed: HashSet<String>,
-    tx: Sender<LoadedImage>,
-    rx: Receiver<LoadedImage>,
+    failed: HashMap<String, Instant>,
+    frame: u64,
+    tx: Sender<LoadOutcome>,
+    rx: Receiver<LoadOutcome>,
 }
 
 impl ImageCache {
@@ -28,32 +36,52 @@ impl ImageCache {
         let (tx, rx) = mpsc::channel();
         Self {
             textures: HashMap::new(),
+            last_used: HashMap::new(),
             dominants: HashMap::new(),
             in_flight: HashSet::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
+            frame: 0,
             tx,
             rx,
         }
     }
 
     pub fn poll_uploads(&mut self, ctx: &Context) {
-        while let Ok(item) = self.rx.try_recv() {
-            self.in_flight.remove(&item.key);
-            let tex = ctx.load_texture(item.key.clone(), item.image, TextureOptions::LINEAR);
-            self.textures.insert(item.key.clone(), tex);
-            self.dominants.insert(item.key, item.dominant);
+        self.frame = self.frame.wrapping_add(1);
+        while let Ok(outcome) = self.rx.try_recv() {
+            match outcome {
+                LoadOutcome::Ok {
+                    key,
+                    image,
+                    dominant,
+                } => {
+                    self.in_flight.remove(&key);
+                    let tex = ctx.load_texture(key.clone(), image, TextureOptions::LINEAR);
+                    self.textures.insert(key.clone(), tex);
+                    self.last_used.insert(key.clone(), self.frame);
+                    self.dominants.insert(key, dominant);
+                }
+                LoadOutcome::Err { key } => {
+                    self.in_flight.remove(&key);
+                    self.failed.insert(key, Instant::now());
+                }
+            }
         }
-        // Keep GPU texture memory bounded
-        if self.textures.len() > 260 {
-            let keys: Vec<String> = self
+        // Настоящий LRU: вытесняем ТОЛЬКО самые давно не используемые текстуры (не трогаем видимые на экране!)
+        if self.textures.len() > 600 {
+            let cur = self.frame;
+            let mut candidates: Vec<(String, u64)> = self
                 .textures
                 .keys()
                 .filter(|k| !k.starts_with("bundled:"))
-                .take(80)
-                .cloned()
+                .map(|k| (k.clone(), self.last_used.get(k).copied().unwrap_or(0)))
+                .filter(|(_, ts)| cur.saturating_sub(*ts) > 60)
                 .collect();
-            for k in keys {
+            candidates.sort_by_key(|(_, ts)| *ts);
+            let remove_count = self.textures.len().saturating_sub(480).min(candidates.len());
+            for (k, _) in candidates.into_iter().take(remove_count) {
                 self.textures.remove(&k);
+                self.last_used.remove(&k);
             }
         }
     }
@@ -88,12 +116,19 @@ impl ImageCache {
             return None;
         }
         if self.textures.contains_key(&url) {
+            self.last_used.insert(url.clone(), self.frame);
             return self.textures.get(&url);
         }
-        if self.in_flight.contains(&url) || self.failed.contains(&url) {
+        if self.in_flight.contains(&url) {
             return None;
         }
-        if self.in_flight.len() >= 10 {
+        if let Some(failed_at) = self.failed.get(&url) {
+            if failed_at.elapsed() < Duration::from_secs(8) {
+                return None;
+            }
+            self.failed.remove(&url);
+        }
+        if self.in_flight.len() >= 16 {
             return None;
         }
 
@@ -106,6 +141,11 @@ impl ImageCache {
             let bytes = if req_url.starts_with("http://") || req_url.starts_with("https://") {
                 crate::backend::providers::shared_http_client()
                     .get(&req_url)
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    )
+                    .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
                     .send()
                     .ok()
                     .and_then(|r| if r.status().is_success() { r.bytes().ok() } else { None })
@@ -116,14 +156,16 @@ impl ImageCache {
 
             if let Some(b) = bytes {
                 if let Ok((image, dominant)) = decode_to_color_image(&b, 320) {
-                    let _ = tx.send(LoadedImage {
+                    let _ = tx.send(LoadOutcome::Ok {
                         key: req_url,
                         image,
                         dominant,
                     });
                     ctx_clone.request_repaint();
+                    return;
                 }
             }
+            let _ = tx.send(LoadOutcome::Err { key: req_url });
         });
 
         None
@@ -142,6 +184,12 @@ fn normalize_cover_url(raw: &str) -> String {
     }
     if s.starts_with("//") {
         s = format!("https:{}", s);
+    } else if s.starts_with("http://")
+        && (s.contains("avatars.yandex.net/")
+            || s.contains("i.scdn.co/")
+            || s.contains("i1.sndcdn.com/"))
+    {
+        s = s.replacen("http://", "https://", 1);
     }
     if s.contains("avatars.yandex.net/") {
         s = s.replace("%%", "400x400");

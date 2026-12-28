@@ -109,16 +109,16 @@ impl AbyssColors {
                 is_light: true,
             }
         } else {
-            // Exact calm graphite ramp from Abyss Music global.css
-            let bg_base = blend(hex(0x11, 0x11, 0x13), preset.bg_base, 0.55);
-            let bg_sidebar = blend(hex(0x0f, 0x0f, 0x11), preset.sidebar_top, 0.35);
-            let bg_surface = blend(bg_base, Color32::WHITE, 0.04);
-            let bg_elevated = blend(bg_base, Color32::WHITE, 0.075);
+            // Точные цвета выбранного пресета (1-в-1 с src/shared/themes.ts, без вымывания в серый!)
+            let bg_base = preset.bg_base;
+            let bg_sidebar = preset.sidebar_top;
+            let bg_surface = blend(preset.bg_base, preset.sidebar_top, 0.60);
+            let bg_elevated = blend(preset.sidebar_top, Color32::WHITE, 0.055);
             let bg_glass = Color32::from_rgba_unmultiplied(
                 bg_surface.r(),
                 bg_surface.g(),
                 bg_surface.b(),
-                228,
+                244,
             );
             Self {
                 bg_base,
@@ -238,36 +238,47 @@ pub fn load_bundled_fonts(ctx: &egui::Context) {
         egui::FontData::from_static(include_bytes!("../../assets/fonts/Geologica-800.ttf")).into(),
     );
 
+    // Сохраняем системные фоллбэки egui (для эмодзи и спецсимволов), чтобы нигде не было квадратиков □
+    let fallbacks: Vec<String> = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    let with_fallbacks = |primary: &str| -> Vec<String> {
+        let mut list = Vec::with_capacity(1 + fallbacks.len());
+        list.push(primary.to_owned());
+        list.extend(fallbacks.iter().cloned());
+        list
+    };
+
+    // В прошлой версии основной шрифт — Geologica 400 (Regular)
     fonts
         .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "geologica_medium".to_owned());
+        .insert(egui::FontFamily::Proportional, with_fallbacks("geologica_regular"));
+    fonts.families.insert(
+        egui::FontFamily::Name("regular".into()),
+        with_fallbacks("geologica_regular"),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("medium".into()),
+        with_fallbacks("geologica_medium"),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("semibold".into()),
+        with_fallbacks("geologica_semibold"),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("bold".into()),
+        with_fallbacks("geologica_bold"),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("extrabold".into()),
+        with_fallbacks("geologica_extrabold"),
+    );
     fonts
         .families
-        .entry(egui::FontFamily::Name("regular".into()))
-        .or_default()
-        .push("geologica_regular".to_owned());
-    fonts
-        .families
-        .entry(egui::FontFamily::Name("semibold".into()))
-        .or_default()
-        .push("geologica_semibold".to_owned());
-    fonts
-        .families
-        .entry(egui::FontFamily::Name("bold".into()))
-        .or_default()
-        .push("geologica_bold".to_owned());
-    fonts
-        .families
-        .entry(egui::FontFamily::Name("extrabold".into()))
-        .or_default()
-        .push("geologica_extrabold".to_owned());
-    fonts
-        .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default()
-        .insert(0, "geologica_medium".to_owned());
+        .insert(egui::FontFamily::Monospace, with_fallbacks("geologica_regular"));
 
     ctx.set_fonts(fonts);
 }

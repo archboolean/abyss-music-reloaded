@@ -53,6 +53,11 @@ impl BoundedSeenSet {
         self.set.insert(id.clone());
         self.order.push_back(id);
     }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
 }
 
 static EXTERNAL_WAVE_SEEN: OnceLock<Mutex<BoundedSeenSet>> = OnceLock::new();
@@ -110,10 +115,15 @@ impl Backend {
         if let Ok(Some(saved_norm)) = db::get_setting(&conn, "loudness_norm") {
             audio::set_loudness_norm(saved_norm == "1" || saved_norm.eq_ignore_ascii_case("true"));
         }
-        if let Ok(Some(saved_hide_ai)) = db::get_setting(&conn, "hide_ai_tracks") {
-            importer::set_hide_ai_tracks(
-                saved_hide_ai == "1" || saved_hide_ai.eq_ignore_ascii_case("true"),
-            );
+        match db::get_setting(&conn, "hide_ai_tracks") {
+            Ok(Some(saved_hide_ai)) => {
+                importer::set_hide_ai_tracks(
+                    saved_hide_ai == "1" || saved_hide_ai.eq_ignore_ascii_case("true"),
+                );
+            }
+            _ => {
+                importer::set_hide_ai_tracks(true);
+            }
         }
 
         // Hydrate My Wave dislike & seen history (including EXTERNAL_WAVE_SEEN 3000-track ring!)
@@ -574,6 +584,11 @@ impl Backend {
                 providers::record_external_wave_seen(tracks);
             };
 
+            let clean_qid = queue_track_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
             let computed: Result<Vec<TrackItem>, String> = if source_mode == "soundcloud" {
                 importer::wave_soundcloud(
                     &seed_artists,
@@ -583,7 +598,7 @@ impl Backend {
                     character.as_deref(),
                     genre.as_deref(),
                     language.as_deref(),
-                    queue_track_id.as_deref(),
+                    clean_qid,
                     &exclude_ids,
                 )
                 .map(|raw| {
@@ -625,18 +640,30 @@ impl Backend {
                     res
                 })
             } else if source_mode == "yandex" {
-                providers::wave_yandex(
+                let first = providers::wave_yandex(
                     &token,
                     mood.as_deref(),
                     activity.as_deref(),
                     character.as_deref(),
                     genre.as_deref(),
                     language.as_deref(),
-                    queue_track_id.as_deref(),
-                )
-                .map(|res| {
-                    record_seen(&res);
-                    res
+                    clean_qid,
+                );
+                let res = match first {
+                    Ok(v) if v.is_empty() && clean_qid.is_some() => providers::wave_yandex(
+                        &token,
+                        mood.as_deref(),
+                        activity.as_deref(),
+                        character.as_deref(),
+                        genre.as_deref(),
+                        language.as_deref(),
+                        None,
+                    ),
+                    other => other,
+                };
+                res.map(|tracks| {
+                    record_seen(&tracks);
+                    tracks
                 })
             } else {
                 // Exact "all" mode from original lib.rs: run YM + Spotify + SoundCloud in parallel and interleave!
@@ -652,7 +679,7 @@ impl Backend {
                                 character.as_deref(),
                                 genre.as_deref(),
                                 language.as_deref(),
-                                queue_track_id.as_deref(),
+                                clean_qid,
                             )
                         }
                     });
@@ -676,7 +703,7 @@ impl Backend {
                             character.as_deref(),
                             genre.as_deref(),
                             language.as_deref(),
-                            queue_track_id.as_deref(),
+                            clean_qid,
                             &exclude_ids,
                         )
                     });
@@ -788,6 +815,10 @@ impl Backend {
     ) {
         let this = self.clone();
         thread::spawn(move || {
+            let clean_qid = queue_track_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let ym_token = this.yandex_token().unwrap_or_default();
             let mut tracks = Vec::new();
             if !ym_token.is_empty() {
@@ -795,7 +826,7 @@ impl Backend {
                     &ym_token,
                     artist_id.as_deref(),
                     &artist_name,
-                    queue_track_id.as_deref(),
+                    clean_qid,
                 ) {
                     tracks = t;
                 }
@@ -841,24 +872,38 @@ impl Backend {
         let this = self.clone();
         thread::spawn(move || {
             let ym_token = this.yandex_token().unwrap_or_default();
-            let ym_res = if !ym_token.is_empty() {
-                providers::get_artist_profile(&ym_token, &artist_name, artist_id.as_deref()).ok()
-            } else {
-                None
-            };
-            let ext_res =
-                importer::fetch_unified_external_artist_profile(&artist_name, artist_id.as_deref())
-                    .ok();
+            let raw_id = artist_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ym_numeric_id = raw_id.filter(|id| id.chars().all(|c| c.is_ascii_digit()));
+            let sp_id = raw_id.filter(|id| id.starts_with("sp-artist:"));
+            let sc_id = raw_id.filter(|id| id.starts_with("sc-artist"));
 
-            let profile = match (ym_res, ext_res) {
-                (Some(mut ym), Some(ext)) => {
-                    importer::merge_artist_profiles(&mut ym, ext);
-                    Ok(ym)
-                }
-                (Some(ym), None) => Ok(ym),
-                (None, Some(ext)) => Ok(ext),
-                (None, None) => Err(format!("Исполнитель «{}» не найден", artist_name)),
-            };
+            // Параллельная загрузка со всех 3 площадок (ЯМ + Spotify + SoundCloud) как в старом lib.rs
+            let (ym_res, sp_res, sc_res) = std::thread::scope(|s| {
+                let h_ym = s.spawn(|| {
+                    if ym_token.trim().is_empty() {
+                        Err("Яндекс ID не подключён".to_string())
+                    } else {
+                        providers::get_artist_profile(&ym_token, &artist_name, ym_numeric_id)
+                    }
+                });
+                let h_sp = s.spawn(|| {
+                    importer::fetch_spotify_artist_profile_only(&artist_name, sp_id)
+                });
+                let h_sc = s.spawn(|| {
+                    importer::fetch_soundcloud_artist_profile(&artist_name, sc_id)
+                });
+                (
+                    h_ym.join().unwrap_or_else(|_| Err("ym panic".to_string())),
+                    h_sp.join().unwrap_or_else(|_| Err("sp panic".to_string())),
+                    h_sc.join().unwrap_or_else(|_| Err("sc panic".to_string())),
+                )
+            });
+
+            let profile =
+                importer::unify_three_platform_profiles(ym_res, sp_res, sc_res, &artist_name);
 
             this.bus.send(BackendEvent::ArtistProfileLoaded {
                 generation,
@@ -1008,9 +1053,27 @@ impl Backend {
                 Ok(name) => {
                     let uid = providers::get_yandex_account_uid(&clean).ok();
                     let is_migrated = {
-                        let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
+                        let prev_uid = db::get_setting(&conn, "last_yandex_uid").ok().flatten();
+                        let account_switched = match (&prev_uid, &uid) {
+                            (Some(prev), Some(curr)) => !prev.is_empty() && prev != curr,
+                            _ => false,
+                        };
+                        if account_switched {
+                            providers::clear_yandex_caches();
+                            sync::clear_cloud_sync_caches();
+                            if let Some(seen_lock) = EXTERNAL_WAVE_SEEN.get() {
+                                if let Ok(mut g) = seen_lock.lock() {
+                                    g.clear();
+                                }
+                            }
+                            let _ = db::reset_account_data(&mut conn, true, false, false);
+                        }
                         let _ = db::set_setting(&conn, "yandex_token", &clean);
                         let _ = db::set_setting(&conn, "yandex_account_name", &name);
+                        if let Some(ref u) = uid {
+                            let _ = db::set_setting(&conn, "last_yandex_uid", u);
+                        }
                         uid.as_deref()
                             .map(|u| {
                                 db::get_setting(&conn, "yandex_migrated_uid")
@@ -1046,8 +1109,15 @@ impl Backend {
             let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let _ = db::delete_setting(&conn, "yandex_token");
             let _ = db::delete_setting(&conn, "yandex_account_name");
+            let _ = db::delete_setting(&conn, "yandex_migrated_uid");
         }
         providers::clear_yandex_caches();
+        sync::clear_cloud_sync_caches();
+        if let Some(seen_lock) = EXTERNAL_WAVE_SEEN.get() {
+            if let Ok(mut g) = seen_lock.lock() {
+                g.clear();
+            }
+        }
         self.bus.send(BackendEvent::YandexAuthStatus {
             is_authorized: false,
             account_name: None,
@@ -1339,6 +1409,15 @@ impl Backend {
                     options.reset_preferences,
                     options.logout_yandex,
                 );
+            }
+            if options.clear_library_and_history || options.logout_yandex {
+                providers::clear_wave_memory_all();
+                sync::clear_cloud_sync_caches();
+                if let Some(seen_lock) = EXTERNAL_WAVE_SEEN.get() {
+                    if let Ok(mut g) = seen_lock.lock() {
+                        g.clear();
+                    }
+                }
             }
             if options.logout_yandex {
                 providers::clear_yandex_caches();

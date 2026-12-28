@@ -141,9 +141,15 @@ impl EventBus {
     }
 
     pub fn send(&self, event: BackendEvent) {
+        let is_tray_show = matches!(event, BackendEvent::TrayShow);
         let _ = self.tx.send(event);
         if let Ok(guard) = self.repaint.lock() {
             if let Some(ctx) = guard.as_ref() {
+                if is_tray_show {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
                 ctx.request_repaint();
             }
         }

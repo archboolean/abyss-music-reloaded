@@ -116,21 +116,46 @@ pub fn show_sidebar(
         RadiusToken::Md.px(),
         colors.bg_surface,
         BorderKind::Glow.color(colors, brand_h),
-        colors.specular_top,
+        Color32::TRANSPARENT,
         colors.accent,
         brand_h,
     );
 
     let time = ui.ctx().input(|i| i.time) as f32;
-    let shimmer = ((time * 1.4).sin() * 0.5 + 0.5).powf(2.0);
-    let title_col = blend(colors.accent, Color32::WHITE, shimmer * 0.35);
-    ui.painter().text(
-        Pos2::new(brand_r.center().x, brand_r.top() + 24.0),
-        Align2::CENTER_CENTER,
-        "ABYSS",
-        FontId::new(26.0, egui::FontFamily::Name("extrabold".into())),
-        title_col,
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+
+    // Smooth animated gradient shimmer flowing across "ABYSS" (accent -> accent2 -> highlight -> accent)
+    let mut job = egui::text::LayoutJob::default();
+    let title_font = FontId::new(26.0, egui::FontFamily::Name("extrabold".into()));
+    let highlight = blend(colors.accent2, Color32::WHITE, 0.38);
+    let phase = (time / 4.0).rem_euclid(1.0);
+    let chars = ["A", "B", "Y", "S", "S"];
+    let n = chars.len() as f32;
+    for (idx, ch) in chars.iter().enumerate() {
+        let u = ((idx as f32 / n) * 0.85 - phase).rem_euclid(1.0);
+        let col = if u < 0.35 {
+            blend(colors.accent, colors.accent2, u / 0.35)
+        } else if u < 0.65 {
+            blend(colors.accent2, highlight, (u - 0.35) / 0.30)
+        } else {
+            blend(highlight, colors.accent, (u - 0.65) / 0.35)
+        };
+        job.append(
+            ch,
+            if idx > 0 { 1.5 } else { 0.0 },
+            egui::TextFormat {
+                font_id: title_font.clone(),
+                color: col,
+                ..Default::default()
+            },
+        );
+    }
+    let title_galley = ui.painter().layout_job(job);
+    let title_pos = Pos2::new(
+        brand_r.center().x - title_galley.size().x * 0.5,
+        brand_r.top() + 24.0 - title_galley.size().y * 0.5,
     );
+    ui.painter().galley(title_pos, title_galley, colors.accent);
     ui.painter().text(
         Pos2::new(brand_r.center().x, brand_r.top() + 48.0),
         Align2::CENTER_CENTER,
@@ -327,15 +352,21 @@ pub fn show_sidebar(
                 ui.painter().rect_filled(cov_r, CornerRadius::same(8), c1);
                 draw_icon(ui.painter(), cov_r.shrink(8.0), Icon::Music, with_alpha(Color32::WHITE, 190));
 
-                // Strictly clip playlist title inside sidebar row so text NEVER overflows past the divider!
+                // Чистая обрезка с многоточием, как в старой версии (`Плейлист дня (23 ...`)
                 let clip_r = Rect::from_min_max(
                     Pos2::new(rect.left() + 48.0, rect.top()),
                     Pos2::new(rect.right() - 8.0, rect.bottom()),
                 );
+                let display_name = if pl.name.chars().count() > 17 {
+                    let prefix: String = pl.name.chars().take(16).collect();
+                    format!("{}...", prefix.trim_end())
+                } else {
+                    pl.name.clone()
+                };
                 ui.painter().with_clip_rect(clip_r).text(
                     Pos2::new(clip_r.left(), rect.center().y),
                     Align2::LEFT_CENTER,
-                    &pl.name,
+                    &display_name,
                     FontId::new(13.0, egui::FontFamily::Name("semibold".into())),
                     if is_active { colors.text_primary } else { colors.text_secondary },
                 );

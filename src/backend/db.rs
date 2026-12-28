@@ -523,12 +523,11 @@ pub fn record_wave_seen_batch(conn: &Connection, items: &[(String, String)]) {
     }
 }
 
-/// Загружает постоянную историю показанных треков Моей волны (последние 2500 записей).
-pub fn load_wave_seen_history(
-    conn: &Connection,
-) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
-    let mut ids = std::collections::HashSet::new();
-    let mut metas = std::collections::HashSet::new();
+/// Загружает постоянную историю показанных треков Моей волны (последние 2500 записей)
+/// в хронологическом порядке (от самых старых к самым новым), чтобы сохранять 60-трековое окно неповтора.
+pub fn load_wave_seen_history(conn: &Connection) -> (Vec<String>, Vec<String>) {
+    let mut ids = Vec::new();
+    let mut metas = Vec::new();
     let Ok(mut stmt) = conn.prepare(
         "SELECT track_id, meta_key FROM wave_seen_history ORDER BY seen_at DESC LIMIT 2500",
     ) else {
@@ -542,14 +541,56 @@ pub fn load_wave_seen_history(
     for row in rows.flatten() {
         let tid = row.0.trim().to_string();
         if !tid.is_empty() {
-            ids.insert(tid);
+            ids.push(tid);
         }
         let mk = row.1.trim().to_string();
         if !mk.is_empty() {
-            metas.insert(mk);
+            metas.push(mk);
         }
     }
+    ids.reverse();
+    metas.reverse();
     (ids, metas)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDislikedRow {
+    pub track_id: String,
+    pub meta_key: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub disliked_at: i64,
+}
+
+pub fn get_disliked_track_rows(conn: &Connection) -> Result<Vec<SyncDislikedRow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT track_id, meta_key, COALESCE(artist, ''), COALESCE(title, ''), COALESCE(created_at, 0)
+             FROM disliked_tracks
+             ORDER BY created_at DESC
+             LIMIT 1000",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(SyncDislikedRow {
+                track_id: row.get(0)?,
+                meta_key: row.get(1)?,
+                artist: row.get(2)?,
+                title: row.get(3)?,
+                disliked_at: row.get(4)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
 }
 
 /// Возвращает true, если в локальной базе у этого артиста есть только треки из SoundCloud/Spotify (`sc://`) и нет треков из Яндекс Музыки (`ym://`).
@@ -2397,6 +2438,9 @@ pub struct CloudUserPrefsData {
     pub play_history: Vec<SyncPlayHistoryRow>,
     #[serde(default)]
     pub artist_stats: Vec<SyncArtistStatRow>,
+    #[serde(default)]
+    pub disliked_tracks: Vec<SyncDislikedRow>,
+    pub hide_ai_tracks: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -2568,6 +2612,29 @@ pub fn apply_cloud_v2_to_cache(
                 params![st.artist_name, st.total_seconds as i64],
             )
             .map_err(|e| e.to_string())?;
+        }
+        for d in &p.disliked_tracks {
+            let tid = d.track_id.trim();
+            let mk = d.meta_key.trim();
+            if tid.is_empty() && mk.is_empty() {
+                continue;
+            }
+            let pk = if tid.is_empty() { mk } else { tid };
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO disliked_tracks (track_id, meta_key, artist, title, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![pk, mk, d.artist, d.title, d.disliked_at],
+            );
+            crate::providers::mark_wave_track_disliked_full(tid, &d.artist, &d.title);
+        }
+        if let Some(hide_ai) = p.hide_ai_tracks {
+            tx.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('hide_ai_tracks', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![if hide_ai { "1" } else { "0" }],
+            )
+            .map_err(|e| e.to_string())?;
+            crate::importer::set_hide_ai_tracks(hide_ai);
         }
         tx.execute(
             "DELETE FROM play_history WHERE id NOT IN (SELECT id FROM play_history ORDER BY played_at DESC, id DESC LIMIT 500)",

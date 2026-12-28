@@ -7,13 +7,23 @@ use crate::ui::icons::{draw_icon, Icon};
 use crate::ui::images::ImageCache;
 use crate::ui::shaders::{paint_ambient_glow_shader, SharedShaders};
 use crate::ui::theme::{blend, with_alpha, AbyssColors};
+use crate::ui::widgets::draw_cover_art;
 
 fn format_minutes_num(total_secs: u64) -> String {
     let mins = total_secs / 60;
     if total_secs > 0 && mins == 0 {
         "< 1".to_string()
     } else {
-        mins.to_string()
+        // Разделитель тысяч пробелом (`1 778`) как в прошлой версии
+        let s = mins.to_string();
+        let mut out = String::new();
+        for (i, ch) in s.chars().rev().enumerate() {
+            if i > 0 && i % 3 == 0 {
+                out.push(' ');
+            }
+            out.push(ch);
+        }
+        out.chars().rev().collect()
     }
 }
 
@@ -28,12 +38,12 @@ fn format_minutes_lbl(total_secs: u64) -> String {
     }
 }
 
-/// Exact 1:1 Stats View matching `src/components/stats_view.tsx`
+/// Exact 1:1 Stats View matching `src/components/stats_view.tsx` (аватарки, обложки, вкладки в шапке, плашки мин)
 pub fn show_stats_view(
     ui: &mut Ui,
     state: &mut AppState,
     backend: &Backend,
-    _images: &mut ImageCache,
+    images: &mut ImageCache,
     shaders: &SharedShaders,
     colors: &AbyssColors,
 ) {
@@ -52,8 +62,8 @@ pub fn show_stats_view(
         return;
     };
 
-    // ── .stats-hero-card (calm dark GPU ambient card with huge minutes + year pills on right!) ──
-    let (hero_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 162.0), Sense::hover());
+    // ── .stats-hero-card (со встроенными вкладками «Топ артистов» / «Топ треков» как в старой версии!) ──
+    let (hero_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 196.0), Sense::hover());
     let time = ui.ctx().input(|i| i.time) as f32;
     paint_ambient_glow_shader(
         ui.painter(),
@@ -65,7 +75,7 @@ pub fn show_stats_view(
         colors.accent,
         colors.accent2,
         BorderKind::Subtle.color(colors, 0.0),
-        0.18,
+        0.22,
     );
 
     let mut hero = ui.new_child(egui::UiBuilder::new().max_rect(hero_r.shrink(22.0)));
@@ -79,7 +89,7 @@ pub fn show_stats_view(
                     colors.text_secondary,
                 ));
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(format_minutes_num(ov.total_seconds))
@@ -102,6 +112,62 @@ pub fn show_stats_view(
                 ),
                 colors.text_muted,
             ));
+
+            ui.add_space(12.0);
+            // Встроенная пилюля переключения вкладок «Топ артистов [100]» / «Топ треков [100]»
+            egui::Frame::NONE
+                .fill(with_alpha(colors.bg_base, 145))
+                .stroke(Stroke::new(1.0_f32, colors.border))
+                .corner_radius(CornerRadius::same(18))
+                .inner_margin(egui::Margin::same(3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (tab, label, count) in [
+                            (StatsSubTab::Artists, "Топ артистов", ov.top_artists.len()),
+                            (StatsSubTab::Tracks, "Топ треков", ov.top_tracks.len()),
+                        ] {
+                            let active = state.stats_sub_tab == tab;
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(152.0, 30.0), Sense::click());
+                            if active {
+                                ui.painter().rect_filled(
+                                    r,
+                                    CornerRadius::same(15),
+                                    colors.bg_elevated,
+                                );
+                            }
+                            ui.painter().text(
+                                Pos2::new(r.left() + 14.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontRole::Caption.font_id(),
+                                if active { colors.text_primary } else { colors.text_muted },
+                            );
+                            let badge_r = Rect::from_center_size(
+                                Pos2::new(r.right() - 22.0, r.center().y),
+                                Vec2::new(28.0, 18.0),
+                            );
+                            ui.painter().rect_filled(
+                                badge_r,
+                                CornerRadius::same(9),
+                                with_alpha(Color32::WHITE, if active { 22 } else { 12 }),
+                            );
+                            ui.painter().text(
+                                badge_r.center(),
+                                Align2::CENTER_CENTER,
+                                count.to_string(),
+                                FontId::new(10.5, egui::FontFamily::Name("semibold".into())),
+                                if active { colors.text_primary } else { colors.text_muted },
+                            );
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                state.stats_sub_tab = tab;
+                            }
+                        }
+                    });
+                });
         });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
@@ -110,7 +176,7 @@ pub fn show_stats_view(
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(62.0, 30.0), Sense::click());
                 ui.painter().rect_filled(
                     r,
-                    CornerRadius::same(10),
+                    CornerRadius::same(15),
                     if active {
                         colors.contrast_btn_bg
                     } else {
@@ -128,7 +194,11 @@ pub fn show_stats_view(
                         colors.text_secondary
                     },
                 );
-                if resp.clicked() && !active {
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                    && !active
+                {
                     state.stats_loading = true;
                     backend.load_stats_async(Some(yr));
                 }
@@ -136,58 +206,14 @@ pub fn show_stats_view(
         });
     });
 
-    ui.add_space(18.0);
-
-    // Segmented sub-tabs (Топ исполнителей | Топ треков)
-    ui.horizontal(|ui| {
-        for (tab, label) in [
-            (StatsSubTab::Artists, "Топ исполнителей"),
-            (StatsSubTab::Tracks, "Топ треков"),
-        ] {
-            let active = state.stats_sub_tab == tab;
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(164.0, 34.0), Sense::click());
-            ui.painter().rect_filled(
-                r,
-                CornerRadius::same(10),
-                if active {
-                    colors.bg_elevated
-                } else {
-                    Color32::TRANSPARENT
-                },
-            );
-            if active {
-                ui.painter().rect_stroke(
-                    r,
-                    CornerRadius::same(10),
-                    Stroke::new(1.0_f32, colors.border_hover),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            ui.painter().text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                label,
-                FontRole::Card.font_id(),
-                if active {
-                    colors.text_primary
-                } else {
-                    colors.text_muted
-                },
-            );
-            if resp.clicked() {
-                state.stats_sub_tab = tab;
-            }
-        }
-    });
-
-    ui.add_space(12.0);
+    ui.add_space(16.0);
 
     match state.stats_sub_tab {
         StatsSubTab::Artists => {
             let max_sec = ov.top_artists.first().map(|a| a.total_seconds).unwrap_or(1).max(1);
-            for (i, art) in ov.top_artists.iter().take(20).enumerate() {
+            for (i, art) in ov.top_artists.iter().enumerate() {
                 let frac = (art.total_seconds as f32 / max_sec as f32).clamp(0.04, 1.0);
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 62.0), Sense::click());
                 let ht = MotionSpec::animate_bool(
                     ui,
                     Id::new("stat_art").with(i),
@@ -206,41 +232,106 @@ pub fn show_stats_view(
                     egui::StrokeKind::Inside,
                 );
 
-                // Subtle proportional progress bar along the bottom of row
-                let bar_w = (r.width() - 28.0) * frac;
-                let bar_r = Rect::from_min_size(
-                    Pos2::new(r.left() + 14.0, r.bottom() - 4.0),
-                    Vec2::new(bar_w, 2.5),
-                );
-                ui.painter().rect_filled(
-                    bar_r,
-                    CornerRadius::same(2),
-                    with_alpha(colors.accent, 150),
-                );
-
+                // Номер ранга (1, 2, 3...)
                 ui.painter().text(
-                    Pos2::new(r.left() + 24.0, r.center().y - 1.0),
+                    Pos2::new(r.left() + 24.0, r.center().y),
                     Align2::CENTER_CENTER,
-                    format!("#{}", i + 1),
+                    format!("{}", i + 1),
                     FontRole::Card.font_id(),
                     colors.accent,
                 );
+
+                // Круглая аватарка артиста (38x38, radius 19) с фоллбэком на обложку трека этого артиста
+                let fallback_cover = art.cover_url.as_deref().or_else(|| {
+                    let needle = art.artist_name.to_lowercase();
+                    ov.top_tracks
+                        .iter()
+                        .find(|t| t.track.artist.to_lowercase().contains(&needle))
+                        .and_then(|t| t.track.cover_url.as_deref())
+                });
+                let av_r = Rect::from_center_size(
+                    Pos2::new(r.left() + 62.0, r.center().y),
+                    Vec2::splat(38.0),
+                );
+                draw_cover_art(
+                    ui,
+                    av_r,
+                    19,
+                    fallback_cover,
+                    None,
+                    &art.artist_name,
+                    images,
+                    false,
+                    false,
+                    0.0,
+                    colors,
+                );
+
+                // Имя артиста + полоска прогресса справа от аватарки (до плашки с минутами)
+                let text_x = av_r.right() + 14.0;
+                let pill_w = 88.0;
+                let bar_max_w = (r.right() - pill_w - 28.0 - text_x).max(60.0);
+
                 ui.painter().text(
-                    Pos2::new(r.left() + 52.0, r.center().y - 1.0),
+                    Pos2::new(text_x, r.top() + 21.0),
                     Align2::LEFT_CENTER,
                     &art.artist_name,
                     FontRole::Card.font_id(),
                     colors.text_primary,
                 );
+
+                let track_bar_r = Rect::from_min_size(
+                    Pos2::new(text_x, r.top() + 38.0),
+                    Vec2::new(bar_max_w, 4.0),
+                );
+                ui.painter().rect_filled(
+                    track_bar_r,
+                    CornerRadius::same(2),
+                    with_alpha(Color32::WHITE, 14),
+                );
+                let fill_bar_r = Rect::from_min_size(
+                    track_bar_r.min,
+                    Vec2::new((bar_max_w * frac).max(8.0), 4.0),
+                );
+                ui.painter().rect_filled(
+                    fill_bar_r,
+                    CornerRadius::same(2),
+                    colors.accent,
+                );
+
+                // Правая плашка `🕒 108 мин`
+                let pill_r = Rect::from_center_size(
+                    Pos2::new(r.right() - pill_w * 0.5 - 14.0, r.center().y),
+                    Vec2::new(pill_w, 28.0),
+                );
+                ui.painter().rect_filled(pill_r, CornerRadius::same(14), colors.bg_elevated);
+                ui.painter().rect_stroke(
+                    pill_r,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0_f32, colors.border),
+                    egui::StrokeKind::Inside,
+                );
+                draw_icon(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        Pos2::new(pill_r.left() + 14.0, pill_r.center().y),
+                        Vec2::splat(12.0),
+                    ),
+                    Icon::Clock,
+                    colors.text_muted,
+                );
                 ui.painter().text(
-                    Pos2::new(r.right() - 18.0, r.center().y - 1.0),
+                    Pos2::new(pill_r.right() - 10.0, pill_r.center().y),
                     Align2::RIGHT_CENTER,
                     format_minutes_lbl(art.total_seconds),
-                    FontRole::Caption.font_id(),
+                    FontRole::Micro.font_id(),
                     colors.text_secondary,
                 );
 
-                if resp.clicked() {
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     state.navigate(
                         NavTab::Artist {
                             name: art.artist_name.clone(),
@@ -255,9 +346,9 @@ pub fn show_stats_view(
         StatsSubTab::Tracks => {
             let max_sec = ov.top_tracks.first().map(|t| t.total_seconds).unwrap_or(1).max(1);
             let queue: Vec<_> = ov.top_tracks.iter().map(|t| t.track.clone()).collect();
-            for (i, t) in ov.top_tracks.iter().take(20).enumerate() {
+            for (i, t) in ov.top_tracks.iter().enumerate() {
                 let frac = (t.total_seconds as f32 / max_sec as f32).clamp(0.04, 1.0);
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 62.0), Sense::click());
                 let ht = MotionSpec::animate_bool(
                     ui,
                     Id::new("stat_tr").with(i),
@@ -276,40 +367,100 @@ pub fn show_stats_view(
                     egui::StrokeKind::Inside,
                 );
 
-                let bar_w = (r.width() - 28.0) * frac;
-                let bar_r = Rect::from_min_size(
-                    Pos2::new(r.left() + 14.0, r.bottom() - 4.0),
-                    Vec2::new(bar_w, 2.5),
-                );
-                ui.painter().rect_filled(
-                    bar_r,
-                    CornerRadius::same(2),
-                    with_alpha(colors.accent, 150),
-                );
-
                 ui.painter().text(
-                    Pos2::new(r.left() + 24.0, r.center().y - 1.0),
+                    Pos2::new(r.left() + 24.0, r.center().y),
                     Align2::CENTER_CENTER,
-                    format!("#{}", i + 1),
+                    format!("{}", i + 1),
                     FontRole::Card.font_id(),
                     colors.accent,
                 );
-                ui.painter().text(
-                    Pos2::new(r.left() + 52.0, r.center().y - 1.0),
+
+                // Квадратная скруглённая обложка трека (38x38, radius 8)
+                let cov_r = Rect::from_center_size(
+                    Pos2::new(r.left() + 62.0, r.center().y),
+                    Vec2::splat(38.0),
+                );
+                draw_cover_art(
+                    ui,
+                    cov_r,
+                    8,
+                    t.track.cover_url.as_deref(),
+                    None,
+                    &t.track.title,
+                    images,
+                    false,
+                    false,
+                    0.0,
+                    colors,
+                );
+
+                let text_x = cov_r.right() + 14.0;
+                let pill_w = 88.0;
+                let bar_max_w = (r.right() - pill_w - 28.0 - text_x).max(60.0);
+
+                let title_clip = Rect::from_min_size(
+                    Pos2::new(text_x, r.top() + 8.0),
+                    Vec2::new(bar_max_w, 22.0),
+                );
+                ui.painter().with_clip_rect(title_clip).text(
+                    Pos2::new(text_x, r.top() + 20.0),
                     Align2::LEFT_CENTER,
                     format!("{} — {}", t.track.artist, t.track.title),
                     FontRole::Card.font_id(),
                     colors.text_primary,
                 );
+
+                let track_bar_r = Rect::from_min_size(
+                    Pos2::new(text_x, r.top() + 38.0),
+                    Vec2::new(bar_max_w, 4.0),
+                );
+                ui.painter().rect_filled(
+                    track_bar_r,
+                    CornerRadius::same(2),
+                    with_alpha(Color32::WHITE, 14),
+                );
+                let fill_bar_r = Rect::from_min_size(
+                    track_bar_r.min,
+                    Vec2::new((bar_max_w * frac).max(8.0), 4.0),
+                );
+                ui.painter().rect_filled(
+                    fill_bar_r,
+                    CornerRadius::same(2),
+                    colors.accent,
+                );
+
+                let pill_r = Rect::from_center_size(
+                    Pos2::new(r.right() - pill_w * 0.5 - 14.0, r.center().y),
+                    Vec2::new(pill_w, 28.0),
+                );
+                ui.painter().rect_filled(pill_r, CornerRadius::same(14), colors.bg_elevated);
+                ui.painter().rect_stroke(
+                    pill_r,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0_f32, colors.border),
+                    egui::StrokeKind::Inside,
+                );
+                draw_icon(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        Pos2::new(pill_r.left() + 14.0, pill_r.center().y),
+                        Vec2::splat(12.0),
+                    ),
+                    Icon::Clock,
+                    colors.text_muted,
+                );
                 ui.painter().text(
-                    Pos2::new(r.right() - 18.0, r.center().y - 1.0),
+                    Pos2::new(pill_r.right() - 10.0, pill_r.center().y),
                     Align2::RIGHT_CENTER,
                     format_minutes_lbl(t.total_seconds),
-                    FontRole::Caption.font_id(),
+                    FontRole::Micro.font_id(),
                     colors.text_secondary,
                 );
 
-                if resp.clicked() {
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     state.play_track_in_queue(t.track.clone(), Some(queue.clone()), false, backend);
                 }
                 ui.add_space(6.0);
