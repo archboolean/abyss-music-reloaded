@@ -1,0 +1,511 @@
+{
+  "playlists": [
+    {
+      "id": "winter-2026",
+      "title": "Зимний",
+      "subtitle": "Русские и зарубежные зимние хиты",
+      "description": "Главные зимние и новогодние треки — от мировой классики и уютного TikTok/Reels-вайба до культовых русскоязычных хитов для заснеженных прогулок.",
+      "badge": "Сезонный",
+      "coverKey": "winter",
+      "accent": "#60a5fa",
+      "tracks": [
+        {
+          "artist": "Дискотека Авария",
+          "title": "Новогодняя",
+          "album": "Маньяки",
+          "durationSeconds": 238
+        },
+        {
+          "artist": "Моя Мишель",
+          "title": "Зима в сердце",
+          "album": "Зима в сердце",
+          "durationSeconds": 215
+        },
+        {
+          "artist": "Андрей Губин",
+          "title": "Зима-холода",
+          "album": "Только ты",
+          "durationSeconds": 228
+        },
+        {
+          "artist": "Сплин",
+          "title": "Остаёмся зимовать",
+          "album": "25-й кадр",
+          "durationSeconds": 220
+        },
+        {
+          "artist": "GAYAZOV$ BROTHER$",
+          "title": "Новогодний Дэнс",
+          "album": "Новогодний Дэнс",
+          "durationSeconds": 194
+        },
+        {
+          "artist": "Земфира",
+          "title": "Снег",
+          "album": "Земфира",
+          "durationSeconds": 195
+        },
+        {
+          "artist": "Алсу",
+          "title": "Зимний сон",
+          "album": "Зимний сон",
+          "durationSeconds": 232
+        },
+        {
+          "artist": "Мумий Тролль",
+          "title": "С Новым годом, крошка!",
+          "album": "С Новым годом, крошка!",
+          "durationSeconds": 210
+        },
+        {
+          "artist": "Стекловата",
+          "title": "Новый год",
+          "album": "Новый год",
+          "durationSeconds": 210
+        },
+        {
+          "artist": "ЛСП",
+          "title": "Новогодняя",
+          "album": "Новогодняя",
+          "durationSeconds": 184
+        },
+        {
+          "artist": "Feduk",
+          "title": "Хлопья летят наверх",
+          "album": "More Love",
+          "durationSeconds": 201
+        },
+        {
+          "artist": "Глюк'oZa",
+          "title": "Снег идёт",
+          "album": "Москва",
+          "durationSeconds": 215
+        },
+        {
+          "artist": "Иванушки International",
+          "title": "Снегири",
+          "album": "Подожди меня",
+          "durationSeconds": 225
+        },
+        {
+          "artist": "Аркадий Хоралов",
+          "title": "Новогодние игрушки",
+          "album": "Новогодние игрушки",
+          "durationSeconds": 218
+        },
+        {
+          "artist": "Алла Пугачёва, Кристина Орбакайте",
+          "title": "Опять метель",
+          "album": "Опять метель",
+          "durationSeconds": 240
+        },
+        {
+          "artist": "Блестящие",
+          "title": "Новогодняя песня",
+          "album": "Новогодняя песня",
+          "durationSeconds": 225
+        },
+        {
+          "artist": "Лариса Долина",
+          "title": "Три белых коня",
+          "album": "Чародеи",
+          "durationSeconds": 180
+        },
+        {
+          "artist": "Wham!",
+          "title": "Last Christmas",
+          "album": "Last Christmas",
+          "durationSeconds": 262
+        },
+        {
+          "artist": "ABBA",
+          "title": "Happy New Year",
+          "album": "Super Trouper",
+          "durationSeconds": 264
+        },
+        {
+          "artist": "Mariah Carey",
+          "title": "All I Want for Christmas Is You",
+          "album": "Merry Christmas",
+          "durationSeconds": 241
+        },
+        {
+          "artist": "Bobby Helms",
+          "title": "Jingle Bell Rock",
+          "album": "Jingle Bell Rock",
+          "durationSeconds": 131
+        },
+        {
+          "artist": "Brenda Lee",
+          "title": "Rockin' Around The Christmas Tree",
+          "album": "Merry Christmas from Brenda Lee",
+          "durationSeconds": 126
+        },
+        {
+          "artist": "Frank Sinatra",
+          "title": "Let It Snow! Let It Snow! Let It Snow!",
+          "album": "Christmas Songs by Sinatra",
+          "durationSeconds": 155
+        },
+        {
+          "artist": "Dean Martin",
+          "title": "Let It Snow! Let It Snow! Let It Snow!",
+          "album": "A Winter Romance",
+          "durationSeconds": 117
+        },
+        {
+          "artist": "Chris Rea",
+          "title": "Driving Home for Christmas",
+          "album": "New Light Through Old Windows",
+          "durationSeconds": 240
+        },
+        {
+          "artist": "Sia",
+          "title": "Snowman",
+          "album": "Everyday Is Christmas",
+          "durationSeconds": 165
+        },
+        {
+          "artist": "Ariana Grande",
+          "title": "Santa Tell Me",
+          "album": "Santa Tell Me",
+          "durationSeconds": 204
+        },
+        {
+          "artist": "Andy Williams",
+          "title": "It's the Most Wonderful Time of the Year",
+          "album": "The Andy Williams Christmas Album",
+          "durationSeconds": 151
+        },
+        {
+          "artist": "Michael Bublé",
+          "title": "It's Beginning to Look a Lot like Christmas",
+          "album": "Christmas",
+          "durationSeconds": 206
+        },
+        {
+          "artist": "Kelly Clarkson",
+          "title": "Underneath the Tree",
+          "album": "Wrapped in Red",
+          "durationSeconds": 229
+        }
+      ]
+    },
+    {
+      "id": "tiktok-reels-2026",
+      "title": "Чарт и тренды",
+      "subtitle": "Главные хиты ЯМ, TikTok и Reels",
+      "description": "Лидеры чарта Яндекс Музыки и самые громкие вирусные хиты 2025–2026: от «Худи» и «Кухни» до мировых бэнгеров.",
+      "badge": "Вирусное",
+      "coverKey": "viral",
+      "accent": "#e879f9",
+      "tracks": [
+        {
+          "artist": "Джиган, Artik & Asti, NILETTO",
+          "title": "Худи",
+          "album": "Худи",
+          "durationSeconds": 170
+        },
+        {
+          "artist": "Бонд с кнопкой",
+          "title": "Кухни",
+          "album": "Кухни",
+          "durationSeconds": 188
+        },
+        {
+          "artist": "Ваня Дмитриенко, Анна Пересильд",
+          "title": "Силуэт",
+          "album": "Силуэт",
+          "durationSeconds": 176
+        },
+        {
+          "artist": "Ваня Дмитриенко",
+          "title": "Шёлк",
+          "album": "Шёлк",
+          "durationSeconds": 175
+        },
+        {
+          "artist": "ICEGERGERT, Zivert",
+          "title": "Банк",
+          "album": "Банк",
+          "durationSeconds": 160
+        },
+        {
+          "artist": "ICEGERGERT, SKY RAE",
+          "title": "Наследство",
+          "album": "Наследство",
+          "durationSeconds": 154
+        },
+        {
+          "artist": "kizaru, ICEGERGERT",
+          "title": "Fake ID",
+          "album": "Fake ID",
+          "durationSeconds": 168
+        },
+        {
+          "artist": "Эндшпиль",
+          "title": "10",
+          "album": "10",
+          "durationSeconds": 192
+        },
+        {
+          "artist": "SQWOZ BAB",
+          "title": "TOKYO",
+          "album": "TOKYO",
+          "durationSeconds": 152
+        },
+        {
+          "artist": "ELMAN, TRIDA",
+          "title": "С неба",
+          "album": "С неба",
+          "durationSeconds": 182
+        },
+        {
+          "artist": "Jakone, MACAN",
+          "title": "Purosangue",
+          "album": "Purosangue",
+          "durationSeconds": 164
+        },
+        {
+          "artist": "Jakone, Kiliana",
+          "title": "Асфальт",
+          "album": "Асфальт",
+          "durationSeconds": 150
+        },
+        {
+          "artist": "nkeeei, uniqe, ARTEM SHILOVETS, Wipo",
+          "title": "ГЛАМУР",
+          "album": "ГЛАМУР",
+          "durationSeconds": 145
+        },
+        {
+          "artist": "BEARWOLF",
+          "title": "Один в поле воин",
+          "album": "Один в поле воин",
+          "durationSeconds": 160
+        },
+        {
+          "artist": "BEARWOLF",
+          "title": "Годзилла",
+          "album": "Годзилла",
+          "durationSeconds": 150
+        },
+        {
+          "artist": "FRIENDLY THUG 52 NGG",
+          "title": "No Gletcher Gang",
+          "album": "Graf Monte-Cristo / Most Valuable Pirate",
+          "durationSeconds": 140
+        },
+        {
+          "artist": "тёмный принц",
+          "title": "Мрачные треды",
+          "album": "Мрачные треды",
+          "durationSeconds": 142
+        },
+        {
+          "artist": "madk1d, VILLIAN",
+          "title": "8 миля",
+          "album": "8 миля",
+          "durationSeconds": 156
+        },
+        {
+          "artist": "By Индия, Xcho, МОТ",
+          "title": "Шадэ",
+          "album": "Шадэ",
+          "durationSeconds": 166
+        },
+        {
+          "artist": "Ay Yola",
+          "title": "Homay",
+          "album": "Homay",
+          "durationSeconds": 165
+        },
+        {
+          "artist": "Егор Крид, Artik & Asti",
+          "title": "KARMA",
+          "album": "KARMA",
+          "durationSeconds": 178
+        },
+        {
+          "artist": "MONA",
+          "title": "Иордан",
+          "album": "Дневник памяти",
+          "durationSeconds": 189
+        },
+        {
+          "artist": "The Weeknd, Playboi Carti",
+          "title": "Timeless",
+          "album": "Hurry Up Tomorrow",
+          "durationSeconds": 256
+        },
+        {
+          "artist": "Lady Gaga, Bruno Mars",
+          "title": "Die With A Smile",
+          "album": "Die With A Smile",
+          "durationSeconds": 251
+        },
+        {
+          "artist": "ROSÉ, Bruno Mars",
+          "title": "APT.",
+          "album": "rosie",
+          "durationSeconds": 169
+        },
+        {
+          "artist": "Billie Eilish",
+          "title": "BIRDS OF A FEATHER",
+          "album": "HIT ME HARD AND SOFT",
+          "durationSeconds": 210
+        },
+        {
+          "artist": "sombr",
+          "title": "back to friends",
+          "album": "back to friends",
+          "durationSeconds": 200
+        }
+      ]
+    },
+    {
+      "id": "night-vibe-2026",
+      "title": "Ночной вайб",
+      "subtitle": "Поездки по ночному городу",
+      "description": "Глубокий бас, неоновая атмосфера и гипнотический ритм для ночных поездок, вечерней работы и отдыха.",
+      "badge": "Атмосфера",
+      "coverKey": "night",
+      "accent": "#818cf8",
+      "tracks": [
+        {
+          "artist": "The Weeknd",
+          "title": "After Hours",
+          "album": "After Hours",
+          "durationSeconds": 361
+        },
+        {
+          "artist": "Kavinsky",
+          "title": "Nightcall",
+          "album": "OutRun",
+          "durationSeconds": 258
+        },
+        {
+          "artist": "Скриптонит",
+          "title": "Положение",
+          "album": "Дом с нормальными явлениями",
+          "durationSeconds": 284
+        },
+        {
+          "artist": "Скриптонит",
+          "title": "Космос",
+          "album": "Дом с нормальными явлениями",
+          "durationSeconds": 216
+        },
+        {
+          "artist": "MACAN",
+          "title": "ASPHALT 8",
+          "album": "12",
+          "durationSeconds": 135
+        },
+        {
+          "artist": "MACAN",
+          "title": "За всех",
+          "album": "BRATLAND",
+          "durationSeconds": 168
+        },
+        {
+          "artist": "Miyagi & Эндшпиль",
+          "title": "I Got Love",
+          "album": "Hajime, Pt. 2",
+          "durationSeconds": 274
+        },
+        {
+          "artist": "Miyagi",
+          "title": "Captain",
+          "album": "Buster Keaton",
+          "durationSeconds": 215
+        },
+        {
+          "artist": "NBSPLV",
+          "title": "The Lost Soul Down",
+          "album": "The Lost Soul Down",
+          "durationSeconds": 238
+        },
+        {
+          "artist": "DVRST",
+          "title": "Close Eyes",
+          "album": "Close Eyes",
+          "durationSeconds": 132
+        },
+        {
+          "artist": "LXST CXNTURY",
+          "title": "ODIUM",
+          "album": "UNIVERSE OF THE PAST",
+          "durationSeconds": 194
+        },
+        {
+          "artist": "PHARAOH",
+          "title": "Дико, например",
+          "album": "Pink Phloyd",
+          "durationSeconds": 182
+        },
+        {
+          "artist": "Markul",
+          "title": "Скалы",
+          "album": "Great Depression",
+          "durationSeconds": 208
+        },
+        {
+          "artist": "Три дня дождя",
+          "title": "Перезаряжай",
+          "album": "Меланхолия",
+          "durationSeconds": 199
+        },
+        {
+          "artist": "Молчат Дома",
+          "title": "Судно (Борис Рыжий)",
+          "album": "Этажи",
+          "durationSeconds": 141
+        },
+        {
+          "artist": "Cigarettes After Sex",
+          "title": "Apocalypse",
+          "album": "Cigarettes After Sex",
+          "durationSeconds": 290
+        },
+        {
+          "artist": "Joji",
+          "title": "Glimpse of Us",
+          "album": "SMITHEREENS",
+          "durationSeconds": 233
+        },
+        {
+          "artist": "Lana Del Rey",
+          "title": "Summertime Sadness",
+          "album": "Born to Die",
+          "durationSeconds": 265
+        },
+        {
+          "artist": "Arctic Monkeys",
+          "title": "505",
+          "album": "Favourite Worst Nightmare",
+          "durationSeconds": 253
+        },
+        {
+          "artist": "Tame Impala",
+          "title": "Let It Happen",
+          "album": "Currents",
+          "durationSeconds": 467
+        },
+        {
+          "artist": "Crystal Castles",
+          "title": "Kerosene",
+          "album": "(III)",
+          "durationSeconds": 192
+        },
+        {
+          "artist": "The Midnight",
+          "title": "Sunset",
+          "album": "Endless Summer",
+          "durationSeconds": 276
+        }
+      ]
+    }
+  ]
+}

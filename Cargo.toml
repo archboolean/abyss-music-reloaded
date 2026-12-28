@@ -1,0 +1,40 @@
+[package]
+name = "abyss-music-reloaded"
+version = "2.2.0"
+edition = "2021"
+description = "AbyssMusic Reloaded — 100% pure Rust native music player"
+
+[build-dependencies]
+winres = "0.1"
+
+[dependencies]
+# Native GPU GUI
+eframe = { version = "0.31", default-features = false, features = ["glow", "persistence"] }
+egui = "0.31"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+resvg = "0.45"
+rfd = "0.15"
+open = "5"
+arboard = "3"
+dirs = "5"
+crossbeam-channel = "0.5"
+
+# Core backend (100% pure Rust, zero Tauri/WebView2)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rodio = { version = "0.19", features = ["symphonia-all"] }
+lofty = "0.21"
+walkdir = "2"
+md5 = "0.7"
+reqwest = { version = "0.12", features = ["blocking", "json", "gzip", "deflate"] }
+souvlaki = "0.8"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tray-icon = "0.19"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
