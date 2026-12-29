@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
@@ -759,10 +759,15 @@ pub fn show_home_view(
     });
 
     // ── 5. «Исполнители» & «Альбомы» derived from library/favorites (`home_view.tsx:438-496`) ──
-    let mut artist_map: HashMap<String, (String, Option<String>, Option<String>, usize)> =
-        HashMap::new();
-    let mut album_map: HashMap<String, (String, String, Option<String>)> = HashMap::new();
-    for tr in state.tracks.iter().chain(state.favorite_online.iter()) {
+    let mut artist_map: BTreeMap<String, (String, Option<String>, Option<String>, usize, usize)> =
+        BTreeMap::new();
+    let mut album_map: BTreeMap<String, (String, String, Option<String>, usize)> = BTreeMap::new();
+    for (seq, tr) in state
+        .tracks
+        .iter()
+        .chain(state.favorite_online.iter())
+        .enumerate()
+    {
         let primary = tr
             .artist
             .split(',')
@@ -781,6 +786,7 @@ pub fn show_home_view(
                     tr.artist_id.clone(),
                     tr.cover_url.clone(),
                     0,
+                    seq,
                 )
             });
             entry.3 += 1;
@@ -790,17 +796,16 @@ pub fn show_home_view(
         }
 
         let alb = tr.album.trim();
-        if !alb.is_empty() && alb != "Яндекс Музыка" && alb != "Локальная медиатека"
-        {
+        if !alb.is_empty() && alb != "Яндекс Музыка" && alb != "Локальная медиатека" {
             let akey = alb.to_lowercase();
             album_map
                 .entry(akey)
-                .or_insert_with(|| (alb.to_string(), primary.clone(), tr.cover_url.clone()));
+                .or_insert_with(|| (alb.to_string(), primary.clone(), tr.cover_url.clone(), seq));
         }
     }
 
     let mut home_artists: Vec<_> = artist_map.into_values().collect();
-    home_artists.sort_by(|a, b| b.3.cmp(&a.3));
+    home_artists.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.4.cmp(&b.4)));
     if !home_artists.is_empty() {
         ui.add_space(26.0);
         ui.label(FontRole::Section.text("Исполнители", colors.text_primary));
@@ -810,7 +815,7 @@ pub fn show_home_view(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    for (name, aid, cov, count) in home_artists.into_iter().take(12) {
+                    for (name, aid, cov, count, _) in home_artists.into_iter().take(12) {
                         let (r, resp) =
                             ui.allocate_exact_size(Vec2::new(138.0, 178.0), Sense::click());
                         let ht = MotionSpec::animate_bool(
@@ -872,7 +877,8 @@ pub fn show_home_view(
             });
     }
 
-    let home_albums: Vec<_> = album_map.into_values().take(12).collect();
+    let mut home_albums: Vec<_> = album_map.into_values().collect();
+    home_albums.sort_by_key(|a| a.3);
     if !home_albums.is_empty() {
         ui.add_space(26.0);
         ui.label(FontRole::Section.text("Альбомы", colors.text_primary));
@@ -882,7 +888,7 @@ pub fn show_home_view(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    for (alb_name, art_name, cov) in home_albums {
+                    for (alb_name, art_name, cov, _) in home_albums.into_iter().take(12) {
                         let (r, resp) =
                             ui.allocate_exact_size(Vec2::new(146.0, 190.0), Sense::click());
                         let ht = MotionSpec::animate_bool(
