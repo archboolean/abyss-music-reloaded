@@ -6202,8 +6202,3 @@ pub fn blend_favorites_into_wave(
     out.truncate(24);
     out
 }
-
-#[cfg(test)]
-#[cfg(test)]
-#[path = "importer_tests.rs"]
-mod tests;

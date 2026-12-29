@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Id, Key, Layout, Pos2, Rect, Sense, Stroke, Vec2,
+    Align2, Color32, CornerRadius, FontId, Id, Key, Pos2, Rect, Sense, Stroke, Vec2,
     ViewportBuilder, ViewportCommand, ViewportId,
 };
 
@@ -71,6 +71,7 @@ impl AbyssApp {
         let last_theme_sig = (state.theme_id.clone(), state.is_light_theme);
 
         backend.load_initial_data_async();
+        backend.fetch_remote_curated_async();
         backend.check_updates_async();
 
         Self {

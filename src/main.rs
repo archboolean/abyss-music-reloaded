@@ -87,6 +87,14 @@ fn init_tray_icon(bus: EventBus) -> Option<tray_icon::TrayIcon> {
 }
 
 fn main() {
+    let startup_deep_link: Option<String> = std::env::args()
+        .skip(1)
+        .find(|arg| {
+            let low = arg.trim().to_ascii_lowercase();
+            low.starts_with("abyss://") || low.starts_with("abyss-music://")
+        })
+        .map(|s| s.trim().to_string());
+
     let single_instance_listener = match TcpListener::bind(SINGLE_INSTANCE_ADDR) {
         Ok(listener) => listener,
         Err(_) => {
@@ -96,7 +104,12 @@ fn main() {
                 {
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-                    let _ = stream.write_all(b"ABYSS_MUSIC_SHOW_V1\n");
+                    if let Some(ref url) = startup_deep_link {
+                        let msg = format!("ABYSS_MUSIC_OPEN_URL_V1 {}\n", url);
+                        let _ = stream.write_all(msg.as_bytes());
+                    } else {
+                        let _ = stream.write_all(b"ABYSS_MUSIC_SHOW_V1\n");
+                    }
                     let _ = stream.flush();
                     let mut ack = [0u8; 16];
                     let _ = stream.read(&mut ack);
@@ -111,17 +124,31 @@ fn main() {
 
     let (bus, events_rx) = EventBus::new();
 
+    if let Some(url) = startup_deep_link {
+        bus.send(BackendEvent::DeepLinkReceived(url));
+    }
+
     {
         let bus_si = bus.clone();
         std::thread::spawn(move || {
             for mut stream in single_instance_listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-                let mut buf = [0u8; 64];
+                let mut buf = [0u8; 4096];
                 let Ok(n) = stream.read(&mut buf) else {
                     continue;
                 };
-                if buf[..n].starts_with(b"ABYSS_MUSIC_SHOW_V1") {
+                let msg = String::from_utf8_lossy(&buf[..n]);
+                if let Some(rest) = msg.strip_prefix("ABYSS_MUSIC_OPEN_URL_V1 ") {
+                    let url = rest.trim().to_string();
+                    let _ = stream.write_all(b"ABYSS_OK\n");
+                    let _ = stream.flush();
+                    drop(stream);
+                    bus_si.send(BackendEvent::TrayShow);
+                    if !url.is_empty() {
+                        bus_si.send(BackendEvent::DeepLinkReceived(url));
+                    }
+                } else if msg.starts_with("ABYSS_MUSIC_SHOW_V1") {
                     let _ = stream.write_all(b"ABYSS_OK\n");
                     let _ = stream.flush();
                     drop(stream);

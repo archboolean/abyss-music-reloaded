@@ -115,6 +115,7 @@ pub enum BackendEvent {
     // Curated & Playlist Share
     RemoteCuratedLoaded(String),
     PlaylistShareCreated(Result<String, String>),
+    DeepLinkReceived(String),
 
     // Generic UI notification
     Toast {

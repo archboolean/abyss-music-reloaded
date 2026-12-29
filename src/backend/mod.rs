@@ -1707,6 +1707,14 @@ impl Backend {
         Ok(imported)
     }
 
+    pub fn create_playlist_share_async(&self, name: String, tracks: Vec<TrackItem>) {
+        let bus = self.bus.clone();
+        thread::spawn(move || {
+            let res = crate::state::share::create_playlist_share_link(&name, &tracks);
+            bus.send(BackendEvent::PlaylistShareCreated(res));
+        });
+    }
+
     pub fn import_external_async(
         &self,
         raw_input: String,
@@ -1717,7 +1725,39 @@ impl Backend {
         let this = self.clone();
         thread::spawn(move || {
             let ym_token = this.yandex_token().unwrap_or_default();
-            let res = importer::import_external_tracks(&raw_input, &ym_token).and_then(|imported| {
+            let import_res = if crate::state::share::is_abyss_share_link(&raw_input) {
+                let token_opt = if ym_token.trim().is_empty() {
+                    None
+                } else {
+                    Some(ym_token.as_str())
+                };
+                crate::state::share::decode_playlist_share_link_with_token(&raw_input, token_opt)
+                    .map(|(pl_name, tracks)| {
+                        let matched_yandex = tracks
+                            .iter()
+                            .filter(|t| t.source_type == "yandex" || t.audio_url.starts_with("ym://"))
+                            .count();
+                        let matched_soundcloud = tracks
+                            .iter()
+                            .filter(|t| {
+                                t.source_type == "soundcloud" || t.audio_url.starts_with("sc://")
+                            })
+                            .count();
+                        let total_found = tracks.len();
+                        importer::ExternalImportResult {
+                            source: "abyss".to_string(),
+                            playlist_name: pl_name,
+                            tracks,
+                            total_found,
+                            matched_yandex,
+                            matched_soundcloud,
+                            unmatched: Vec::new(),
+                        }
+                    })
+            } else {
+                importer::import_external_tracks(&raw_input, &ym_token)
+            };
+            let res = import_res.and_then(|imported| {
                 let mut conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
                 Self::persist_imported_tracks(
                     &mut conn,

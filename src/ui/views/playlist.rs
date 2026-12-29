@@ -1,4 +1,4 @@
-use egui::{Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, FontId, Id, Sense, Stroke, Ui, Vec2};
 
 use crate::backend::Backend;
 use crate::events::ToastKind;

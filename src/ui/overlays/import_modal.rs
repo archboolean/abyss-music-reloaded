@@ -109,36 +109,84 @@ pub fn show_import_modal(
             }
 
             inner.add_space(16.0);
-            inner.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (btn_r, btn_resp) = ui.allocate_exact_size(Vec2::new(152.0, 38.0), Sense::click());
+            inner.horizontal(|ui| {
+                let (m3u_r, m3u_resp) =
+                    ui.allocate_exact_size(Vec2::new(152.0, 38.0), Sense::click());
                 ui.painter()
-                    .rect_filled(btn_r, CornerRadius::same(10), colors.contrast_btn_bg);
-                ui.painter().text(
-                    btn_r.center(),
-                    Align2::CENTER_CENTER,
-                    if state.import_loading {
-                        "Импортируется..."
-                    } else {
-                        "Импортировать"
-                    },
-                    FontRole::Card.font_id(),
-                    colors.contrast_btn_fg,
+                    .rect_filled(m3u_r, CornerRadius::same(10), colors.bg_elevated);
+                ui.painter().rect_stroke(
+                    m3u_r,
+                    CornerRadius::same(10),
+                    egui::Stroke::new(1.0_f32, colors.border_hover),
+                    egui::StrokeKind::Inside,
                 );
-                if btn_resp.clicked() && !state.import_loading && !state.import_input.trim().is_empty()
+                ui.painter().text(
+                    m3u_r.center(),
+                    Align2::CENTER_CENTER,
+                    "Файл .m3u / .m3u8",
+                    FontRole::Caption.font_id(),
+                    colors.text_primary,
+                );
+                if m3u_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                    && !state.import_loading
                 {
-                    state.import_loading = true;
-                    state.import_result = None;
-                    backend.import_external_async(
-                        state.import_input.clone(),
-                        state.import_destination.clone(),
-                        None,
-                        if state.import_playlist_name.trim().is_empty() {
-                            None
-                        } else {
-                            Some(state.import_playlist_name.clone())
-                        },
-                    );
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("M3U Playlist", &["m3u8", "m3u"])
+                        .pick_file()
+                    {
+                        state.import_loading = true;
+                        state.import_result = None;
+                        backend.import_m3u_file_async(
+                            path.to_string_lossy().to_string(),
+                            state.import_destination.clone(),
+                            None,
+                            if state.import_playlist_name.trim().is_empty() {
+                                None
+                            } else {
+                                Some(state.import_playlist_name.clone())
+                            },
+                        );
+                    }
                 }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (btn_r, btn_resp) =
+                        ui.allocate_exact_size(Vec2::new(152.0, 38.0), Sense::click());
+                    ui.painter()
+                        .rect_filled(btn_r, CornerRadius::same(10), colors.contrast_btn_bg);
+                    ui.painter().text(
+                        btn_r.center(),
+                        Align2::CENTER_CENTER,
+                        if state.import_loading {
+                            "Импортируется..."
+                        } else {
+                            "Импортировать"
+                        },
+                        FontRole::Card.font_id(),
+                        colors.contrast_btn_fg,
+                    );
+                    if btn_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                        && !state.import_loading
+                        && !state.import_input.trim().is_empty()
+                    {
+                        state.import_loading = true;
+                        state.import_result = None;
+                        backend.import_external_async(
+                            state.import_input.clone(),
+                            state.import_destination.clone(),
+                            None,
+                            if state.import_playlist_name.trim().is_empty() {
+                                None
+                            } else {
+                                Some(state.import_playlist_name.clone())
+                            },
+                        );
+                    }
+                });
             });
 
             if let Some(ref res) = state.import_result {

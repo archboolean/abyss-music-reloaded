@@ -23,10 +23,12 @@ name = "abyss-music-reloaded"
 version = "2.2.0"
 dependencies = [
  "arboard",
+ "base64 0.22.1",
  "crossbeam-channel",
  "dirs 5.0.1",
  "eframe",
  "egui",
+ "flate2",
  "image",
  "lofty",
  "md5",

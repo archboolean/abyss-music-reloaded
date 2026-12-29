@@ -13,7 +13,7 @@ use crate::ui::shaders::{paint_glass_surface, SharedShaders};
 use crate::ui::theme::{blend, with_alpha, AbyssColors};
 use crate::ui::widgets::{draw_cover_art, format_duration, icon_button, smooth_slider};
 
-pub const COMPACT_UI_MAX_WIDTH: f32 = 860.0;
+pub const COMPACT_UI_MAX_WIDTH: f32 = 900.0;
 
 #[derive(Clone)]
 struct MiniKaraokeClock {

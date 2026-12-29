@@ -27,7 +27,7 @@ pub fn show_all_overlays(
     now_playing::show_now_playing_overlay(ctx, state, backend, images, shaders, colors);
     equalizer::show_equalizer_modal(ctx, state, backend, shaders, colors);
     wave_modal::show_wave_modal(ctx, state, backend, shaders, colors);
-    settings::show_settings_modal(ctx, state, backend, shaders, colors);
+    settings::show_settings_modal(ctx, state, backend, images, shaders, colors);
     import_modal::show_import_modal(ctx, state, backend, shaders, colors);
     command_palette::show_command_palette(ctx, state, backend, shaders, colors);
     playlist_picker::show_playlist_picker(ctx, state, backend, shaders, colors);

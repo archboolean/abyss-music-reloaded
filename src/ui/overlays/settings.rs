@@ -6,6 +6,7 @@ use crate::ui::design_system::{
     BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken, ScrollKind,
 };
 use crate::ui::icons::{draw_brand_icon, draw_icon, BrandIcon, Icon};
+use crate::ui::images::ImageCache;
 use crate::ui::shaders::{paint_glass_surface, SharedShaders};
 use crate::ui::theme::{blend, with_alpha, AbyssColors, THEME_PRESETS};
 use crate::ui::widgets::icon_button;
@@ -132,6 +133,7 @@ pub fn show_settings_modal(
     ctx: &egui::Context,
     state: &mut AppState,
     backend: &Backend,
+    images: &mut ImageCache,
     shaders: &SharedShaders,
     colors: &AbyssColors,
 ) {
@@ -302,6 +304,67 @@ pub fn show_settings_modal(
                 .max_height((card_size.y - 165.0).max(220.0))
                 .show(&mut inner, |ui| match state.settings_tab {
                     SettingsTab::Appearance => {
+                        // «Светлая тема» Toggle Card (WCAG light-safe accents)
+                        let (light_r, light_resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 56.0),
+                            Sense::click(),
+                        );
+                        ui.painter().rect_filled(
+                            light_r,
+                            RadiusToken::Md.corner(),
+                            colors.bg_elevated,
+                        );
+                        ui.painter().rect_stroke(
+                            light_r,
+                            RadiusToken::Md.corner(),
+                            Stroke::new(1.0_f32, colors.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        draw_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(light_r.left() + 24.0, light_r.center().y),
+                                Vec2::splat(16.0),
+                            ),
+                            Icon::Sun,
+                            if state.is_light_theme {
+                                colors.accent
+                            } else {
+                                colors.text_secondary
+                            },
+                        );
+                        ui.painter().text(
+                            Pos2::new(light_r.left() + 44.0, light_r.top() + 20.0),
+                            Align2::LEFT_CENTER,
+                            "Светлая тема",
+                            FontRole::Card.font_id(),
+                            colors.text_primary,
+                        );
+                        ui.painter().text(
+                            Pos2::new(light_r.left() + 44.0, light_r.top() + 38.0),
+                            Align2::LEFT_CENTER,
+                            "Автоматическая адаптация контраста акцентов по стандарту WCAG",
+                            FontRole::Micro.font_id(),
+                            colors.text_muted,
+                        );
+                        let lsw_r = Rect::from_center_size(
+                            Pos2::new(light_r.right() - 36.0, light_r.center().y),
+                            Vec2::new(42.0, 24.0),
+                        );
+                        draw_ui_switch(ui, Id::new("light_sw"), lsw_r, state.is_light_theme, colors);
+                        if light_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            state.is_light_theme = !state.is_light_theme;
+                            backend.set_setting(
+                                "ui_light_theme",
+                                if state.is_light_theme { "1" } else { "0" },
+                            );
+                        }
+
+                        ui.add_space(10.0);
+
                         // «Тёплый экран» Toggle Card with Moon icon (`step_27_shot_1.png`)
                         let (night_r, night_resp) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 56.0),
@@ -347,13 +410,110 @@ pub fn show_settings_modal(
                             Vec2::new(42.0, 24.0),
                         );
                         draw_ui_switch(ui, Id::new("night_sw"), sw_r, state.is_night_mode, colors);
-                        if night_resp.clicked() {
+                        if night_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             state.is_night_mode = !state.is_night_mode;
                             backend.set_setting(
                                 "ui_night_mode",
                                 if state.is_night_mode { "1" } else { "0" },
                             );
+                            backend.cloud_push_prefs_async(state.frontend_sync_prefs());
                         }
+
+                        ui.add_space(12.0);
+
+                        // App Icon Preset Selector (`silver` / `violet` / `obsidian`)
+                        card_frame(colors).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new("Иконка приложения")
+                                    .font(FontId::new(13.5, egui::FontFamily::Name("bold".into())))
+                                    .color(colors.text_primary),
+                            );
+                            ui.add_space(8.0);
+                            let icon_gap = 10.0;
+                            let icon_w = ((ui.available_width() - icon_gap * 2.0) / 3.0).max(110.0);
+                            let mut picked_icon: Option<&str> = None;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = icon_gap;
+                                for (id, name, subtitle) in [
+                                    ("silver", "Silver", "Холодное серебро"),
+                                    ("violet", "Violet", "Фиолетовый неон"),
+                                    ("obsidian", "Obsidian", "Глубокий графит"),
+                                ] {
+                                    let active = state.app_icon_id == id;
+                                    let (ir, iresp) = ui.allocate_exact_size(
+                                        Vec2::new(icon_w, 52.0),
+                                        Sense::click(),
+                                    );
+                                    let ht = MotionSpec::animate_bool(
+                                        ui,
+                                        Id::new("app_icon_preset").with(id),
+                                        iresp.hovered(),
+                                        MotionPreset::InteractivePress,
+                                    );
+                                    ui.painter().rect_filled(
+                                        ir,
+                                        RadiusToken::Md.corner(),
+                                        if active {
+                                            blend(colors.bg_base, colors.accent, 0.16)
+                                        } else {
+                                            blend(colors.bg_base, colors.bg_hover, ht)
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        ir,
+                                        RadiusToken::Md.corner(),
+                                        Stroke::new(
+                                            if active { 1.5_f32 } else { 1.0_f32 },
+                                            if active {
+                                                colors.accent
+                                            } else {
+                                                BorderKind::Glow.color(colors, ht)
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let thumb = Rect::from_min_size(
+                                        ir.min + Vec2::new(10.0, 9.0),
+                                        Vec2::splat(34.0),
+                                    );
+                                    if let Some(tex) = images.get_app_icon_variant(ui.ctx(), id) {
+                                        ui.painter().image(
+                                            tex.id(),
+                                            thumb,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        Pos2::new(thumb.right() + 10.0, ir.top() + 19.0),
+                                        Align2::LEFT_CENTER,
+                                        name,
+                                        FontRole::Card.font_id(),
+                                        colors.text_primary,
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(thumb.right() + 10.0, ir.top() + 36.0),
+                                        Align2::LEFT_CENTER,
+                                        subtitle,
+                                        FontRole::Micro.font_id(),
+                                        colors.text_muted,
+                                    );
+                                    if iresp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        picked_icon = Some(id);
+                                    }
+                                }
+                            });
+                            if let Some(id) = picked_icon {
+                                state.set_app_icon(id, ui.ctx(), backend);
+                            }
+                        });
 
                         ui.add_space(14.0);
 
@@ -414,6 +574,7 @@ pub fn show_settings_modal(
                                 if resp.clicked() {
                                     state.theme_id = preset.id.to_string();
                                     backend.set_setting("ui_theme_id", preset.id);
+                                    backend.cloud_push_prefs_async(state.frontend_sync_prefs());
                                 }
                             }
                         });
@@ -711,6 +872,7 @@ pub fn show_settings_modal(
                                         if sw_resp.clicked() {
                                             state.hide_ai_tracks = !state.hide_ai_tracks;
                                             backend.set_hide_ai_tracks(state.hide_ai_tracks);
+                                            backend.cloud_push_prefs_async(state.frontend_sync_prefs());
                                         }
                                     },
                                 );
@@ -790,6 +952,154 @@ pub fn show_settings_modal(
                                 .size(11.0)
                                 .color(colors.text_muted),
                             );
+                        });
+
+                        ui.add_space(10.0);
+
+                        // 4b. LAN Sync Card (Wi-Fi / Local Network Transfer)
+                        card_frame(colors).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((ui.available_width() - 230.0).max(180.0));
+                                    ui.label(
+                                        egui::RichText::new("Синхронизация по локальной сети")
+                                            .font(FontId::new(
+                                                13.8,
+                                                egui::FontFamily::Name("bold".into()),
+                                            ))
+                                            .color(colors.text_primary),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Перенос медиатеки, лайков, плейлистов и дизлайков напрямую по Wi-Fi по PIN-коду",
+                                        )
+                                        .size(12.0)
+                                        .color(colors.text_secondary),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if state.lan_host_info.is_some() {
+                                            if settings_pill_btn(
+                                                ui,
+                                                Id::new("btn_lan_stop"),
+                                                "Остановить",
+                                                Some(Icon::Close),
+                                                false,
+                                                true,
+                                                false,
+                                                colors,
+                                            )
+                                            .clicked()
+                                            {
+                                                backend.stop_lan_host();
+                                                state.lan_host_info = None;
+                                            }
+                                        } else {
+                                            if settings_pill_btn(
+                                                ui,
+                                                Id::new("btn_lan_host"),
+                                                "Раздать",
+                                                Some(Icon::Share),
+                                                true,
+                                                false,
+                                                false,
+                                                colors,
+                                            )
+                                            .clicked()
+                                            {
+                                                let prefs = state.frontend_sync_prefs();
+                                                backend.start_lan_host_async(prefs);
+                                            }
+                                            ui.add_space(6.0);
+                                            let scan_lbl = if state.lan_discovering {
+                                                "Поиск..."
+                                            } else {
+                                                "Найти ПК"
+                                            };
+                                            if settings_pill_btn(
+                                                ui,
+                                                Id::new("btn_lan_scan"),
+                                                scan_lbl,
+                                                Some(Icon::RefreshCw),
+                                                false,
+                                                false,
+                                                state.lan_discovering,
+                                                colors,
+                                            )
+                                            .clicked()
+                                                && !state.lan_discovering
+                                            {
+                                                state.lan_discovering = true;
+                                                backend.discover_lan_hosts_async();
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+
+                            if let Some(ref host) = state.lan_host_info {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Хост активен: {}:{}  •  PIN-код: {}",
+                                        host.ip, host.port, host.pin
+                                    ))
+                                    .font(FontId::new(12.5, egui::FontFamily::Name("bold".into())))
+                                    .color(colors.accent),
+                                );
+                            }
+
+                            if !state.lan_devices.is_empty() {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("PIN:")
+                                            .size(12.0)
+                                            .color(colors.text_secondary),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.lan_pin_input)
+                                            .hint_text("0000")
+                                            .desired_width(86.0),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                let devs = state.lan_devices.clone();
+                                for dev in devs {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} ({}:{})",
+                                                dev.name, dev.ip, dev.port
+                                            ))
+                                            .size(12.0)
+                                            .color(colors.text_primary),
+                                        );
+                                        if settings_pill_btn(
+                                            ui,
+                                            Id::new("btn_lan_pull").with(&dev.ip),
+                                            "Синхронизировать",
+                                            Some(Icon::Download),
+                                            true,
+                                            false,
+                                            state.lan_pin_input.trim().len() < 4,
+                                            colors,
+                                        )
+                                        .clicked()
+                                            && state.lan_pin_input.trim().len() >= 4
+                                        {
+                                            backend.pull_lan_sync_async(
+                                                dev.ip,
+                                                dev.port,
+                                                state.lan_pin_input.trim().to_string(),
+                                            );
+                                        }
+                                    });
+                                }
+                            }
                         });
 
                         ui.add_space(10.0);

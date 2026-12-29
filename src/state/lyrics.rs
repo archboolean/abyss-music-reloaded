@@ -433,9 +433,7 @@ pub fn count_syllables(word: &str) -> usize {
     while idx < trimmed_end {
         if is_en_vowel(chars[idx]) {
             clusters += 1;
-            if idx + 1 < trimmed_end && is_en_vowel(chars[idx + 1]) {
-                idx += 2;
-            } else {
+            while idx < trimmed_end && is_en_vowel(chars[idx]) {
                 idx += 1;
             }
         } else {
@@ -1191,15 +1189,20 @@ mod tests {
         assert_eq!(lines.len(), 1);
         let toks = &lines[0].tokens;
         assert_eq!(toks.len(), 4);
-        // Punctuation pause after "Стой." creates a gap before "Не"
+        // Punctuation pause after "Стой." creates a longer gap than comma after "спеши,", and no gap after "Не"
         let pause_after_period = toks[1].start_sec - toks[0].end_sec;
-        assert!(pause_after_period > 0.15);
+        let pause_after_plain = toks[2].start_sec - toks[1].end_sec;
+        let pause_after_comma = toks[3].start_sec - toks[2].end_sec;
+        assert!(pause_after_period > 0.10);
+        assert!(pause_after_period > pause_after_comma);
+        assert!(pause_after_comma > 0.05);
+        assert!(pause_after_plain.abs() < 1e-6);
     }
 
     #[test]
     fn synthesizes_estimated_lyrics_and_aligns_vocal_envelope() {
         let plain = "[Verse 1]\nПервая строка в темноте\n[Chorus]\nВторая строка звучит громче";
-        let mut parsed = ParsedLyrics::from_raw_with_duration(None, Some(plain), false, 60);
+        let parsed = ParsedLyrics::from_raw_with_duration(None, Some(plain), false, 60);
         assert!(parsed.is_synced);
         assert!(parsed.is_estimated);
         assert_eq!(parsed.lines.len(), 2);
