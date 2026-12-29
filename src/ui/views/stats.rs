@@ -7,6 +7,7 @@ use crate::ui::icons::{draw_icon, Icon};
 use crate::ui::images::ImageCache;
 use crate::ui::shaders::{paint_ambient_glow_shader, SharedShaders};
 use crate::ui::theme::{blend, with_alpha, AbyssColors};
+use crate::ui::widgets::draw_cover_art;
 
 fn format_minutes_num(total_secs: u64) -> String {
     let mins = total_secs / 60;
@@ -33,7 +34,7 @@ pub fn show_stats_view(
     ui: &mut Ui,
     state: &mut AppState,
     backend: &Backend,
-    _images: &mut ImageCache,
+    images: &mut ImageCache,
     shaders: &SharedShaders,
     colors: &AbyssColors,
 ) {
@@ -184,10 +185,18 @@ pub fn show_stats_view(
 
     match state.stats_sub_tab {
         StatsSubTab::Artists => {
-            let max_sec = ov.top_artists.first().map(|a| a.total_seconds).unwrap_or(1).max(1);
+            let max_sec = ov
+                .top_artists
+                .first()
+                .map(|a| a.total_seconds)
+                .unwrap_or(1)
+                .max(1);
             for (i, art) in ov.top_artists.iter().take(20).enumerate() {
                 let frac = (art.total_seconds as f32 / max_sec as f32).clamp(0.04, 1.0);
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 64.0),
+                    Sense::click(),
+                );
                 let ht = MotionSpec::animate_bool(
                     ui,
                     Id::new("stat_art").with(i),
@@ -206,41 +215,107 @@ pub fn show_stats_view(
                     egui::StrokeKind::Inside,
                 );
 
-                // Subtle proportional progress bar along the bottom of row
-                let bar_w = (r.width() - 28.0) * frac;
-                let bar_r = Rect::from_min_size(
-                    Pos2::new(r.left() + 14.0, r.bottom() - 4.0),
-                    Vec2::new(bar_w, 2.5),
-                );
-                ui.painter().rect_filled(
-                    bar_r,
-                    CornerRadius::same(2),
-                    with_alpha(colors.accent, 150),
-                );
-
+                // Rank number
                 ui.painter().text(
-                    Pos2::new(r.left() + 24.0, r.center().y - 1.0),
+                    Pos2::new(r.left() + 26.0, r.center().y),
                     Align2::CENTER_CENTER,
                     format!("#{}", i + 1),
                     FontRole::Card.font_id(),
-                    colors.accent,
+                    if i < 3 {
+                        colors.accent
+                    } else {
+                        colors.text_muted
+                    },
                 );
-                ui.painter().text(
-                    Pos2::new(r.left() + 52.0, r.center().y - 1.0),
+
+                // Resolve artist cover (DB cover_url -> fallback to matching track cover)
+                let fallback_cov = if art.cover_url.is_none() {
+                    let needle = art.artist_name.to_lowercase();
+                    ov.top_tracks
+                        .iter()
+                        .map(|t| &t.track)
+                        .chain(state.recent_tracks.iter())
+                        .chain(state.favorite_online.iter())
+                        .chain(state.tracks.iter())
+                        .find(|t| {
+                            t.cover_url.is_some()
+                                && t.artist
+                                    .split(&[',', ';'][..])
+                                    .next()
+                                    .unwrap_or(&t.artist)
+                                    .trim()
+                                    .to_lowercase()
+                                    == needle
+                        })
+                        .and_then(|t| t.cover_url.clone())
+                } else {
+                    None
+                };
+                let cov_url = art.cover_url.as_deref().or(fallback_cov.as_deref());
+
+                // 42x42 circular artist avatar matching `stats_view.tsx`!
+                let cov_r = Rect::from_center_size(
+                    Pos2::new(r.left() + 72.0, r.center().y),
+                    Vec2::splat(42.0),
+                );
+                draw_cover_art(
+                    ui,
+                    cov_r,
+                    21,
+                    cov_url,
+                    None,
+                    &art.artist_name,
+                    images,
+                    false,
+                    false,
+                    0.0,
+                    colors,
+                );
+
+                // Artist name + proportional progress track
+                let text_x = cov_r.right() + 14.0;
+                let right_pill_w = 96.0;
+                let main_w = (r.right() - right_pill_w - text_x - 12.0).max(60.0);
+                let text_clip = Rect::from_min_size(
+                    Pos2::new(text_x, r.top() + 8.0),
+                    Vec2::new(main_w, 26.0),
+                );
+                ui.painter().with_clip_rect(text_clip).text(
+                    Pos2::new(text_x, r.top() + 23.0),
                     Align2::LEFT_CENTER,
                     &art.artist_name,
                     FontRole::Card.font_id(),
                     colors.text_primary,
                 );
+
+                let track_r = Rect::from_min_size(
+                    Pos2::new(text_x, r.top() + 41.0),
+                    Vec2::new(main_w, 4.0),
+                );
+                ui.painter().rect_filled(
+                    track_r,
+                    CornerRadius::same(2),
+                    with_alpha(colors.text_muted, 32),
+                );
+                ui.painter().rect_filled(
+                    Rect::from_min_size(track_r.min, Vec2::new((main_w * frac).max(6.0), 4.0)),
+                    CornerRadius::same(2),
+                    colors.accent,
+                );
+
+                // Minutes pill on right
                 ui.painter().text(
-                    Pos2::new(r.right() - 18.0, r.center().y - 1.0),
+                    Pos2::new(r.right() - 18.0, r.center().y),
                     Align2::RIGHT_CENTER,
                     format_minutes_lbl(art.total_seconds),
                     FontRole::Caption.font_id(),
                     colors.text_secondary,
                 );
 
-                if resp.clicked() {
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     state.navigate(
                         NavTab::Artist {
                             name: art.artist_name.clone(),
@@ -253,11 +328,19 @@ pub fn show_stats_view(
             }
         }
         StatsSubTab::Tracks => {
-            let max_sec = ov.top_tracks.first().map(|t| t.total_seconds).unwrap_or(1).max(1);
+            let max_sec = ov
+                .top_tracks
+                .first()
+                .map(|t| t.total_seconds)
+                .unwrap_or(1)
+                .max(1);
             let queue: Vec<_> = ov.top_tracks.iter().map(|t| t.track.clone()).collect();
             for (i, t) in ov.top_tracks.iter().take(20).enumerate() {
                 let frac = (t.total_seconds as f32 / max_sec as f32).clamp(0.04, 1.0);
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 64.0),
+                    Sense::click(),
+                );
                 let ht = MotionSpec::animate_bool(
                     ui,
                     Id::new("stat_tr").with(i),
@@ -276,40 +359,93 @@ pub fn show_stats_view(
                     egui::StrokeKind::Inside,
                 );
 
-                let bar_w = (r.width() - 28.0) * frac;
-                let bar_r = Rect::from_min_size(
-                    Pos2::new(r.left() + 14.0, r.bottom() - 4.0),
-                    Vec2::new(bar_w, 2.5),
-                );
-                ui.painter().rect_filled(
-                    bar_r,
-                    CornerRadius::same(2),
-                    with_alpha(colors.accent, 150),
-                );
-
                 ui.painter().text(
-                    Pos2::new(r.left() + 24.0, r.center().y - 1.0),
+                    Pos2::new(r.left() + 26.0, r.center().y),
                     Align2::CENTER_CENTER,
                     format!("#{}", i + 1),
                     FontRole::Card.font_id(),
+                    if i < 3 {
+                        colors.accent
+                    } else {
+                        colors.text_muted
+                    },
+                );
+
+                // 42x42 rounded track cover
+                let is_cur = state.current_track.as_ref().map(|c| c.id.as_str())
+                    == Some(t.track.id.as_str());
+                let cov_r = Rect::from_center_size(
+                    Pos2::new(r.left() + 72.0, r.center().y),
+                    Vec2::splat(42.0),
+                );
+                draw_cover_art(
+                    ui,
+                    cov_r,
+                    8,
+                    t.track.cover_url.as_deref(),
+                    None,
+                    &t.track.title,
+                    images,
+                    is_cur && state.playback.is_playing,
+                    state.playback.is_playing,
+                    state.playback.audio_level,
+                    colors,
+                );
+
+                let text_x = cov_r.right() + 14.0;
+                let right_pill_w = 96.0;
+                let main_w = (r.right() - right_pill_w - text_x - 12.0).max(60.0);
+                let text_clip = Rect::from_min_size(
+                    Pos2::new(text_x, r.top() + 6.0),
+                    Vec2::new(main_w, 34.0),
+                );
+                let tp = ui.painter().with_clip_rect(text_clip);
+                tp.text(
+                    Pos2::new(text_x, r.top() + 17.0),
+                    Align2::LEFT_CENTER,
+                    &t.track.title,
+                    FontRole::Card.font_id(),
+                    if is_cur {
+                        colors.accent
+                    } else {
+                        colors.text_primary
+                    },
+                );
+                tp.text(
+                    Pos2::new(text_x, r.top() + 33.0),
+                    Align2::LEFT_CENTER,
+                    &t.track.artist,
+                    FontRole::Micro.font_id(),
+                    colors.text_secondary,
+                );
+
+                let track_r = Rect::from_min_size(
+                    Pos2::new(text_x, r.top() + 47.0),
+                    Vec2::new(main_w, 3.5),
+                );
+                ui.painter().rect_filled(
+                    track_r,
+                    CornerRadius::same(2),
+                    with_alpha(colors.text_muted, 32),
+                );
+                ui.painter().rect_filled(
+                    Rect::from_min_size(track_r.min, Vec2::new((main_w * frac).max(6.0), 3.5)),
+                    CornerRadius::same(2),
                     colors.accent,
                 );
+
                 ui.painter().text(
-                    Pos2::new(r.left() + 52.0, r.center().y - 1.0),
-                    Align2::LEFT_CENTER,
-                    format!("{} — {}", t.track.artist, t.track.title),
-                    FontRole::Card.font_id(),
-                    colors.text_primary,
-                );
-                ui.painter().text(
-                    Pos2::new(r.right() - 18.0, r.center().y - 1.0),
+                    Pos2::new(r.right() - 18.0, r.center().y),
                     Align2::RIGHT_CENTER,
                     format_minutes_lbl(t.total_seconds),
                     FontRole::Caption.font_id(),
                     colors.text_secondary,
                 );
 
-                if resp.clicked() {
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     state.play_track_in_queue(t.track.clone(), Some(queue.clone()), false, backend);
                 }
                 ui.add_space(6.0);
