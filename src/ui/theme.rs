@@ -16,7 +16,7 @@ pub const fn hex(r: u8, g: u8, b: u8) -> Color32 {
 
 pub const THEME_PRESETS: &[ThemePreset] = &[
     ThemePreset { id: "obsidian", name: "Obsidian", accent: hex(0xff, 0xff, 0xff), accent2: hex(0x8e, 0x8e, 0x9e), bg_base: hex(0x09, 0x09, 0x0b), sidebar_top: hex(0x13, 0x13, 0x16) },
-    ThemePreset { id: "abyss-violet", name: "Abyss Violet", accent: hex(0xa8, 0x55, 0xf7), accent2: hex(0x63, 0x66, 0xf1), bg_base: hex(0x11, 0x11, 0x13), sidebar_top: hex(0x0f, 0x0f, 0x11) },
+    ThemePreset { id: "abyss-violet", name: "Abyss Violet", accent: hex(0xa8, 0x55, 0xf7), accent2: hex(0x63, 0x66, 0xf1), bg_base: hex(0x0a, 0x08, 0x10), sidebar_top: hex(0x15, 0x11, 0x20) },
     ThemePreset { id: "crimson", name: "Crimson Night", accent: hex(0xf4, 0x3f, 0x5e), accent2: hex(0xfb, 0x71, 0x85), bg_base: hex(0x0d, 0x08, 0x0a), sidebar_top: hex(0x1a, 0x10, 0x14) },
     ThemePreset { id: "cyber-cyan", name: "Cyber Cyan", accent: hex(0x22, 0xd3, 0xee), accent2: hex(0x3b, 0x82, 0xf6), bg_base: hex(0x07, 0x0b, 0x0e), sidebar_top: hex(0x0f, 0x17, 0x1d) },
     ThemePreset { id: "emerald", name: "Emerald Pulse", accent: hex(0x10, 0xb9, 0x81), accent2: hex(0x6e, 0xe7, 0xb7), bg_base: hex(0x07, 0x0c, 0x0a), sidebar_top: hex(0x0f, 0x1a, 0x15) },
@@ -86,6 +86,15 @@ impl AbyssColors {
         };
 
         if is_light {
+            let eff_accent = if luma > 0.78 {
+                blend(preset.accent, hex(0x18, 0x18, 0x24), 0.48)
+            } else {
+                preset.accent
+            };
+            let eff_luma = (eff_accent.r() as f32 * 0.299
+                + eff_accent.g() as f32 * 0.587
+                + eff_accent.b() as f32 * 0.114)
+                / 255.0;
             Self {
                 bg_base: hex(0xf8, 0xf8, 0xfa),
                 bg_sidebar: hex(0xf1, 0xf2, 0xf5),
@@ -99,9 +108,13 @@ impl AbyssColors {
                 text_primary: hex(0x14, 0x14, 0x17),
                 text_secondary: hex(0x52, 0x52, 0x5b),
                 text_muted: hex(0x71, 0x71, 0x7a),
-                accent: preset.accent,
+                accent: eff_accent,
                 accent2: preset.accent2,
-                accent_on,
+                accent_on: if eff_luma > 0.62 {
+                    Color32::from_rgb(14, 14, 18)
+                } else {
+                    Color32::WHITE
+                },
                 contrast_btn_bg: hex(0x14, 0x14, 0x17),
                 contrast_btn_fg: Color32::WHITE,
                 danger: hex(0xe1, 0x1d, 0x48),
@@ -109,16 +122,30 @@ impl AbyssColors {
                 is_light: true,
             }
         } else {
-            // Точные цвета выбранного пресета (1-в-1 с src/shared/themes.ts, без вымывания в серый!)
+            // Exact authentic theme palette matching original Abyss Music `src/shared/themes.ts`
             let bg_base = preset.bg_base;
-            let bg_sidebar = preset.sidebar_top;
-            let bg_surface = blend(preset.bg_base, preset.sidebar_top, 0.60);
-            let bg_elevated = blend(preset.sidebar_top, Color32::WHITE, 0.055);
+            let bg_sidebar = blend(preset.sidebar_top, preset.bg_base, 0.28);
+            let bg_surface = blend(
+                blend(preset.bg_base, preset.sidebar_top, 0.65),
+                Color32::WHITE,
+                0.032,
+            );
+            let bg_elevated = blend(preset.sidebar_top, Color32::WHITE, 0.068);
             let bg_glass = Color32::from_rgba_unmultiplied(
                 bg_surface.r(),
                 bg_surface.g(),
                 bg_surface.b(),
-                244,
+                232,
+            );
+            let tinted_border = blend(
+                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                Color32::from_rgba_unmultiplied(
+                    preset.accent.r(),
+                    preset.accent.g(),
+                    preset.accent.b(),
+                    28,
+                ),
+                0.35,
             );
             Self {
                 bg_base,
@@ -126,10 +153,10 @@ impl AbyssColors {
                 bg_surface,
                 bg_elevated,
                 bg_glass,
-                bg_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-                specular_top: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                border: Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-                border_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+                bg_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                specular_top: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                border: tinted_border,
+                border_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 36),
                 text_primary: hex(0xed, 0xed, 0xef),
                 text_secondary: hex(0xa1, 0xa1, 0xaa),
                 text_muted: hex(0x84, 0x84, 0x8e),
@@ -238,47 +265,36 @@ pub fn load_bundled_fonts(ctx: &egui::Context) {
         egui::FontData::from_static(include_bytes!("../../assets/fonts/Geologica-800.ttf")).into(),
     );
 
-    // Сохраняем системные фоллбэки egui (для эмодзи и спецсимволов), чтобы нигде не было квадратиков □
-    let fallbacks: Vec<String> = fonts
-        .families
-        .get(&egui::FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-
-    let with_fallbacks = |primary: &str| -> Vec<String> {
-        let mut list = Vec::with_capacity(1 + fallbacks.len());
-        list.push(primary.to_owned());
-        list.extend(fallbacks.iter().cloned());
-        list
-    };
-
-    // В прошлой версии основной шрифт — Geologica 400 (Regular)
     fonts
         .families
-        .insert(egui::FontFamily::Proportional, with_fallbacks("geologica_regular"));
-    fonts.families.insert(
-        egui::FontFamily::Name("regular".into()),
-        with_fallbacks("geologica_regular"),
-    );
-    fonts.families.insert(
-        egui::FontFamily::Name("medium".into()),
-        with_fallbacks("geologica_medium"),
-    );
-    fonts.families.insert(
-        egui::FontFamily::Name("semibold".into()),
-        with_fallbacks("geologica_semibold"),
-    );
-    fonts.families.insert(
-        egui::FontFamily::Name("bold".into()),
-        with_fallbacks("geologica_bold"),
-    );
-    fonts.families.insert(
-        egui::FontFamily::Name("extrabold".into()),
-        with_fallbacks("geologica_extrabold"),
-    );
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "geologica_medium".to_owned());
     fonts
         .families
-        .insert(egui::FontFamily::Monospace, with_fallbacks("geologica_regular"));
+        .entry(egui::FontFamily::Name("regular".into()))
+        .or_default()
+        .push("geologica_regular".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Name("semibold".into()))
+        .or_default()
+        .push("geologica_semibold".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Name("bold".into()))
+        .or_default()
+        .push("geologica_bold".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Name("extrabold".into()))
+        .or_default()
+        .push("geologica_extrabold".to_owned());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .insert(0, "geologica_medium".to_owned());
 
     ctx.set_fonts(fonts);
 }

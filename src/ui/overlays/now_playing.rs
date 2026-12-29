@@ -33,8 +33,14 @@ pub fn show_now_playing_overlay(
     };
 
     let screen = ctx.screen_rect();
-    let slide_y = (1.0 - anim) * 32.0;
-    let rect = screen.translate(Vec2::new(0.0, slide_y));
+    // Start strictly BELOW the 34px titlebar so window Close (×), Maximize, Minimize ALWAYS stay clickable!
+    let top_bar_h = 34.0;
+    let overlay_rect = Rect::from_min_max(
+        Pos2::new(screen.left(), screen.top() + top_bar_h),
+        screen.max,
+    );
+    let slide_y = (1.0 - anim) * 28.0;
+    let rect = overlay_rect.translate(Vec2::new(0.0, slide_y));
 
     let dom = track
         .cover_url
@@ -46,7 +52,7 @@ pub fn show_now_playing_overlay(
         .order(egui::Order::Foreground)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
-            let (full_r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (full_r, _) = ui.allocate_exact_size(overlay_rect.size(), Sense::click());
             let time = ui.ctx().input(|i| i.time) as f32;
 
             // GPU ambient_glow.fsh shader backdrop matching `now_playing_overlay.tsx`
@@ -112,27 +118,17 @@ pub fn show_now_playing_overlay(
                 state.toggle_overlay(ActiveOverlay::Equalizer);
             }
 
-            root.add_space(24.0);
+            root.add_space(28.0);
 
             let body_h = (root.available_height() - 12.0).max(260.0);
             let show_lyrics = state.now_playing_show_lyrics && inner.width() > 740.0;
-            // Центрируем 2-колоночный блок как в старой версии (max-width 1120px по центру экрана)
-            let content_w = if show_lyrics {
-                inner.width().min(1120.0)
+            let left_w = if show_lyrics {
+                410.0_f32.min(inner.width() * 0.42)
             } else {
                 inner.width()
             };
-            let side_pad = ((inner.width() - content_w) * 0.5).max(0.0);
-            let left_w = if show_lyrics {
-                380.0_f32.min(content_w * 0.38)
-            } else {
-                content_w
-            };
 
             root.horizontal(|ui| {
-                if side_pad > 1.0 {
-                    ui.add_space(side_pad);
-                }
                 // ── LEFT COLUMN (`step_31_shot_1.png`) ──────────────────────────
                 ui.allocate_ui_with_layout(
                     Vec2::new(left_w, body_h),
@@ -534,10 +530,10 @@ pub fn show_now_playing_overlay(
                     },
                 );
 
-                // ── RIGHT COLUMN: Synced Karaoke LRC Drum (word-by-word highlight like old version!) ──
+                // ── RIGHT COLUMN: Synced Karaoke LRC Drum (`step_31_shot_1.png`) ──
                 if show_lyrics {
-                    ui.add_space(52.0);
-                    let right_w = (content_w - left_w - 52.0).max(280.0);
+                    ui.add_space(36.0);
+                    let right_w = ui.available_width();
                     ui.allocate_ui_with_layout(
                         Vec2::new(right_w, body_h),
                         egui::Layout::top_down(egui::Align::LEFT),
@@ -579,48 +575,51 @@ pub fn show_now_playing_overlay(
                                     );
                                 });
                             } else if state.lyrics.is_synced {
-                                let pos_ms = state.playback.position_ms;
-                                let active_idx = state.lyrics.active_line_index(pos_ms);
-                                let lines_len = state.lyrics.lines.len();
+                                let active_idx =
+                                    state.lyrics.active_line_index(state.playback.position_ms);
 
-                                let smooth_y_id = Id::new("np_lyrics_smooth_y");
-                                let track_mem_id = Id::new("np_lyrics_track_id");
-                                let manual_until_id = Id::new("np_lyrics_manual_until");
-                                let now_t = ui.ctx().input(|i| i.time);
-                                let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.05);
+                                // Smooth damped scroll drum with 4s manual-scroll lock
+                                let scroll_state_id = Id::new("np_lyrics_drum_state");
+                                let (mut cur_y, mut lock_until, mut last_tid): (f32, f64, String) =
+                                    ui.ctx()
+                                        .data_mut(|d| d.get_temp(scroll_state_id))
+                                        .unwrap_or((0.0, 0.0, String::new()));
 
-                                let prev_tid: Option<String> =
-                                    ui.ctx().data(|d| d.get_temp(track_mem_id));
-                                let track_changed = prev_tid.as_deref() != Some(track.id.as_str());
-                                if track_changed {
-                                    ui.ctx().data_mut(|d| {
-                                        d.insert_temp(track_mem_id, track.id.clone());
-                                        d.insert_temp(smooth_y_id, 0.0_f32);
-                                        d.insert_temp(manual_until_id, 0.0_f64);
-                                    });
+                                let now_sec = ui.ctx().input(|i| i.time);
+                                if last_tid != track.id {
+                                    cur_y = 0.0;
+                                    lock_until = 0.0;
+                                    last_tid = track.id.clone();
                                 }
 
-                                let manual_until: f64 = ui
-                                    .ctx()
-                                    .data(|d| d.get_temp(manual_until_id))
-                                    .unwrap_or(0.0);
-                                let is_manual_paused = now_t < manual_until;
+                                let wheel_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+                                if wheel_y.abs() > 0.5 && ui.rect_contains_pointer(ui.max_rect()) {
+                                    lock_until = now_sec + 4.0;
+                                }
 
-                                let cur_smooth_y: f32 = ui
-                                    .ctx()
-                                    .data(|d| d.get_temp(smooth_y_id))
-                                    .unwrap_or(0.0);
+                                let target_y_id = Id::new("np_lyrics_active_y");
+                                let active_y: Option<f32> =
+                                    ui.ctx().data_mut(|d| d.get_temp(target_y_id));
+
+                                if now_sec >= lock_until {
+                                    if let Some(ay) = active_y {
+                                        let desired = (ay - body_h * 0.34).max(0.0);
+                                        let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.05);
+                                        let k = 1.0 - (-dt * 8.5).exp();
+                                        cur_y += (desired - cur_y) * k;
+                                    }
+                                }
 
                                 let mut scroll_area = ScrollKind::Lyrics.area("np_lyrics_scroll");
-                                if !is_manual_paused {
-                                    scroll_area = scroll_area.vertical_scroll_offset(cur_smooth_y);
+                                if now_sec >= lock_until {
+                                    scroll_area = scroll_area.vertical_scroll_offset(cur_y);
                                 }
 
-                                let mut active_rel_y: Option<f32> = None;
+                                let mut measured_active_y: Option<f32> = None;
                                 let out = scroll_area.show(ui, |ui| {
-                                    ui.set_max_width(right_w);
                                     let content_top = ui.cursor().top();
-                                    ui.add_space((body_h * 0.28).clamp(70.0, 200.0));
+                                    ui.add_space(body_h * 0.28);
+                                    let lines_len = state.lyrics.lines.len();
                                     for (i, line) in state.lyrics.lines.iter().enumerate() {
                                         let is_active = active_idx == Some(i);
                                         let is_past = active_idx.map(|a| i < a).unwrap_or(false);
@@ -630,116 +629,63 @@ pub fn show_now_playing_overlay(
                                             &line.text
                                         };
 
-                                        let resp = if is_active {
-                                            // Плавная посимвольная караоке-заливка (яркий белый -> приглушённый серый как на скрине!)
-                                            let next_ms = if i + 1 < lines_len {
-                                                state.lyrics.lines[i + 1].time_ms
-                                            } else {
-                                                line.time_ms.saturating_add(4000)
-                                            };
-                                            let span = next_ms.saturating_sub(line.time_ms).max(400) as f32;
-                                            let elapsed = pos_ms.saturating_sub(line.time_ms) as f32;
-                                            let line_prog = (elapsed / span).clamp(0.0, 1.0);
-
-                                            let font_id = FontId::new(
-                                                26.0,
-                                                egui::FontFamily::Name("bold".into()),
-                                            );
-                                            let chars: Vec<char> = text.chars().collect();
-                                            let total_chars = chars.len().max(1) as f32;
-                                            let head = line_prog * total_chars;
-                                            let feather = 3.0_f32;
-                                            let mut job = egui::text::LayoutJob::default();
-                                            job.wrap.max_width = right_w - 16.0;
-                                            for (ci, ch) in chars.iter().enumerate() {
-                                                let pos = ci as f32 + 0.5;
-                                                let t = ((head - pos + feather) / (feather * 2.0))
-                                                    .clamp(0.0, 1.0);
-                                                let alpha = (145.0 + 110.0 * t) as u8;
-                                                let mut buf = [0u8; 4];
-                                                let s = ch.encode_utf8(&mut buf);
-                                                job.append(
-                                                    s,
-                                                    0.0,
-                                                    egui::TextFormat {
-                                                        font_id: font_id.clone(),
-                                                        color: with_alpha(Color32::WHITE, alpha),
-                                                        ..Default::default()
-                                                    },
-                                                );
-                                            }
-                                            ui.add(egui::Label::new(job).sense(Sense::click()))
+                                        // Compute karaoke fill progress within the active line
+                                        let col = if is_active {
+                                            let next_ms = state
+                                                .lyrics
+                                                .lines
+                                                .get(i + 1)
+                                                .map(|l| l.time_ms)
+                                                .unwrap_or(line.time_ms + 4000)
+                                                .max(line.time_ms + 400);
+                                            let frac = ((state.playback.position_ms
+                                                .saturating_sub(line.time_ms)) as f32
+                                                / (next_ms - line.time_ms) as f32)
+                                                .clamp(0.0, 1.0);
+                                            let a = (225.0 + 30.0 * frac) as u8;
+                                            with_alpha(Color32::WHITE, a)
+                                        } else if is_past {
+                                            with_alpha(Color32::WHITE, 82)
                                         } else {
-                                            let dist = active_idx
-                                                .map(|a| (i as isize - a as isize).unsigned_abs())
-                                                .unwrap_or(1);
-                                            let alpha = if is_past {
-                                                (125u8).saturating_sub((dist.min(5) as u8) * 10)
-                                            } else {
-                                                (145u8).saturating_sub((dist.min(6) as u8) * 10)
-                                            }
-                                            .max(65);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(text)
-                                                        .font(FontId::new(
-                                                            23.0,
-                                                            egui::FontFamily::Name("bold".into()),
-                                                        ))
-                                                        .color(with_alpha(Color32::WHITE, alpha)),
-                                                )
-                                                .wrap()
-                                                .sense(Sense::click()),
-                                            )
+                                            with_alpha(Color32::WHITE, 128)
                                         };
+
+                                        let font_sz = if is_active { 25.5 } else { 22.0 };
+                                        let resp = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(text)
+                                                    .font(FontId::new(
+                                                        font_sz,
+                                                        egui::FontFamily::Name("bold".into()),
+                                                    ))
+                                                    .color(col),
+                                            )
+                                            .wrap()
+                                            .sense(Sense::click()),
+                                        );
                                         if is_active {
-                                            active_rel_y = Some(resp.rect.center().y - content_top);
+                                            measured_active_y =
+                                                Some(resp.rect.center().y - content_top);
                                         }
                                         if resp
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked()
                                         {
+                                            lock_until = 0.0;
                                             backend.seek(line.time_ms / 1000);
-                                            ui.ctx().data_mut(|d| {
-                                                d.insert_temp(manual_until_id, 0.0_f64);
-                                            });
                                         }
-                                        ui.add_space(18.0);
+                                        ui.add_space(if i + 1 < lines_len { 16.0 } else { 120.0 });
                                     }
-                                    ui.add_space((body_h * 0.42).clamp(140.0, 300.0));
                                 });
-
-                                // Если юзер вручную крутит колёсико над текстом — даём ему 2.5 сек полистать, потом снова плавно ведём
-                                let wheel_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
-                                let hovered_scroll = out.inner_rect.contains(
-                                    ui.ctx().input(|i| i.pointer.hover_pos().unwrap_or(Pos2::new(-1.0, -1.0))),
-                                );
-                                if hovered_scroll && wheel_y.abs() > 1.0 {
-                                    ui.ctx().data_mut(|d| {
-                                        d.insert_temp(manual_until_id, now_t + 2.5);
-                                        d.insert_temp(smooth_y_id, out.state.offset.y);
-                                    });
-                                } else if !is_manual_paused {
-                                    if let Some(rel_y) = active_rel_y {
-                                        let max_scroll =
-                                            (out.content_size.y - out.inner_rect.height()).max(0.0);
-                                        let target_y =
-                                            (rel_y - out.inner_rect.height() * 0.42).clamp(0.0, max_scroll);
-                                        let diff = target_y - cur_smooth_y;
-                                        let next_y = if diff.abs() < 0.6 {
-                                            target_y
-                                        } else {
-                                            let alpha = 1.0 - (-dt * 8.5).exp();
-                                            cur_smooth_y + diff * alpha
-                                        };
-                                        ui.ctx().data_mut(|d| {
-                                            d.insert_temp(smooth_y_id, next_y);
-                                        });
-                                        if diff.abs() >= 0.6 {
-                                            ui.ctx().request_repaint();
-                                        }
-                                    }
+                                if now_sec < lock_until {
+                                    cur_y = out.state.offset.y;
                                 }
+                                if let Some(ay) = measured_active_y {
+                                    ui.ctx().data_mut(|d| d.insert_temp(target_y_id, ay));
+                                }
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(scroll_state_id, (cur_y, lock_until, last_tid));
+                                });
                             } else if !state.lyrics.plain_lines.is_empty() {
                                 ui.label(
                                     egui::RichText::new(
@@ -752,20 +698,16 @@ pub fn show_now_playing_overlay(
                                 ScrollKind::Lyrics
                                     .area("np_plain_lyrics_scroll")
                                     .show(ui, |ui| {
-                                        ui.set_max_width(right_w);
                                         for line in &state.lyrics.plain_lines {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(line)
-                                                        .font(FontId::new(
-                                                            21.5,
-                                                            egui::FontFamily::Name("bold".into()),
-                                                        ))
-                                                        .color(with_alpha(Color32::WHITE, 210)),
-                                                )
-                                                .wrap(),
+                                            ui.label(
+                                                egui::RichText::new(line)
+                                                    .font(FontId::new(
+                                                        21.0,
+                                                        egui::FontFamily::Name("bold".into()),
+                                                    ))
+                                                    .color(with_alpha(Color32::WHITE, 215)),
                                             );
-                                            ui.add_space(12.0);
+                                            ui.add_space(10.0);
                                         }
                                     });
                             } else {

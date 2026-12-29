@@ -203,7 +203,6 @@ pub fn show_home_view(
 
     if let Some(new_src) = clicked_source {
         state.wave_settings.source = new_src;
-        state.save_wave_settings(backend);
         // Exact match to App.tsx:3906 — if wave is active, restart immediately with new source!
         if state.is_wave_active {
             state.start_wave(false, backend);
@@ -284,10 +283,10 @@ pub fn show_home_view(
         if is_wave_playing { Icon::Pause } else { Icon::Play },
         colors.contrast_btn_fg,
     );
-    if play_resp.clicked() {
+    if play_resp.clicked() && !state.wave_loading {
         if state.is_wave_active && state.current_track.is_some() {
             state.toggle_play_pause(backend);
-        } else if !state.wave_loading {
+        } else {
             state.start_wave(false, backend);
         }
     }
@@ -538,19 +537,17 @@ pub fn show_home_view(
         });
         ui.add_space(10.0);
 
-        let recent: Vec<_> = state.recent_tracks.iter().take(12).cloned().collect();
+        let recent: Vec<_> = state.recent_tracks.iter().take(8).cloned().collect();
         let avail_w = ui.available_width();
-        let cols = if avail_w > 1120.0 {
-            6
-        } else if avail_w > 860.0 {
+        let cols = if avail_w > 980.0 {
             4
-        } else if avail_w > 600.0 {
+        } else if avail_w > 700.0 {
             3
         } else {
             2
         };
-        let gap = 10.0;
-        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(165.0);
+        let gap = 12.0;
+        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(175.0);
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(gap);
@@ -637,10 +634,16 @@ pub fn show_home_view(
     cards.extend(state.curated_playlists.clone());
 
     let avail_w = ui.available_width();
-    let cols = if avail_w > 860.0 { 4 } else { 2 };
-    let gap = 14.0;
-    let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(170.0, 260.0);
-    let card_h = card_w + 56.0;
+    let cols = if avail_w > 1020.0 {
+        5
+    } else if avail_w > 780.0 {
+        4
+    } else {
+        2
+    };
+    let gap = 12.0;
+    let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(150.0, 184.0);
+    let card_h = card_w + 50.0;
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(gap);
@@ -656,19 +659,19 @@ pub fn show_home_view(
             let rect = base_rect.translate(Vec2::new(0.0, -3.0 * ht));
 
             let bg = blend(colors.bg_elevated, colors.bg_surface, 0.25);
-            ui.painter().rect_filled(rect, RadiusToken::Lg.corner(), bg);
+            ui.painter().rect_filled(rect, RadiusToken::Md.corner(), bg);
             ui.painter().rect_stroke(
                 rect,
-                RadiusToken::Lg.corner(),
+                RadiusToken::Md.corner(),
                 BorderKind::Glow.stroke(colors, ht),
                 egui::StrokeKind::Inside,
             );
 
-            let cov_r = Rect::from_min_size(rect.min + Vec2::new(11.0, 11.0), Vec2::splat(card_w - 22.0));
+            let cov_r = Rect::from_min_size(rect.min + Vec2::new(9.0, 9.0), Vec2::splat(card_w - 18.0));
             draw_cover_art(
                 ui,
                 cov_r,
-                12,
+                10,
                 pl.cover_url.as_deref(),
                 Some(&pl.cover_key),
                 &pl.title,
@@ -688,30 +691,30 @@ pub fn show_home_view(
             };
             let bg_galley = ui.painter().layout_no_wrap(
                 badge_txt.to_string(),
-                FontId::new(11.0, egui::FontFamily::Name("semibold".into())),
+                FontId::new(10.5, egui::FontFamily::Name("semibold".into())),
                 Color32::WHITE,
             );
             let badge_r = Rect::from_min_size(
-                cov_r.min + Vec2::new(10.0, 10.0),
-                Vec2::new(bg_galley.size().x + 18.0, 24.0),
+                cov_r.min + Vec2::new(8.0, 8.0),
+                Vec2::new(bg_galley.size().x + 16.0, 22.0),
             );
             ui.painter().rect_filled(
                 badge_r,
-                CornerRadius::same(12),
+                CornerRadius::same(11),
                 Color32::from_rgba_unmultiplied(12, 12, 16, 195),
             );
             ui.painter().text(
                 badge_r.center(),
                 Align2::CENTER_CENTER,
                 badge_txt,
-                FontId::new(11.0, egui::FontFamily::Name("semibold".into())),
+                FontId::new(10.5, egui::FontFamily::Name("semibold".into())),
                 Color32::WHITE,
             );
 
-            // Purple circular Play button — clicking plays curated tracks immediately!
+            // Compact circular Play button — clicking plays curated tracks immediately!
             let pb = Rect::from_center_size(
-                Pos2::new(cov_r.right() - 26.0, cov_r.bottom() - 26.0),
-                Vec2::splat(38.0),
+                Pos2::new(cov_r.right() - 23.0, cov_r.bottom() - 23.0),
+                Vec2::splat(34.0),
             );
             let pb_resp = ui.interact(pb, Id::new("cur_play").with(&pl.id), Sense::click());
             let pb_h = MotionSpec::animate_bool(
@@ -721,23 +724,23 @@ pub fn show_home_view(
                 MotionPreset::InteractivePress,
             );
             ui.painter()
-                .circle_filled(pb.center(), 19.0 * (1.0 + pb_h * 0.06), colors.accent);
-            draw_icon(ui.painter(), pb.shrink(11.0), Icon::Play, colors.accent_on);
+                .circle_filled(pb.center(), 17.0 * (1.0 + pb_h * 0.06), colors.accent);
+            draw_icon(ui.painter(), pb.shrink(10.0), Icon::Play, colors.accent_on);
 
             let clip = Rect::from_min_max(
-                Pos2::new(rect.left() + 12.0, cov_r.bottom() + 8.0),
-                Pos2::new(rect.right() - 12.0, rect.bottom() - 8.0),
+                Pos2::new(rect.left() + 10.0, cov_r.bottom() + 7.0),
+                Pos2::new(rect.right() - 10.0, rect.bottom() - 6.0),
             );
             let p = ui.painter().with_clip_rect(clip);
             p.text(
-                Pos2::new(clip.left(), clip.top() + 10.0),
+                Pos2::new(clip.left(), clip.top() + 9.0),
                 Align2::LEFT_CENTER,
                 &pl.title,
                 FontRole::Card.font_id(),
                 colors.text_primary,
             );
             p.text(
-                Pos2::new(clip.left(), clip.top() + 30.0),
+                Pos2::new(clip.left(), clip.top() + 27.0),
                 Align2::LEFT_CENTER,
                 &pl.subtitle,
                 FontRole::Caption.font_id(),
@@ -755,11 +758,10 @@ pub fn show_home_view(
         }
     });
 
-    // ── 5. «Исполнители» & «Альбомы» (детерминированная сортировка + сетка как в старой версии!) ──
-    let mut artist_map: std::collections::BTreeMap<String, (String, Option<String>, Option<String>, usize)> =
-        std::collections::BTreeMap::new();
-    let mut album_map: std::collections::BTreeMap<String, (String, String, Option<String>, usize)> =
-        std::collections::BTreeMap::new();
+    // ── 5. «Исполнители» & «Альбомы» derived from library/favorites (`home_view.tsx:438-496`) ──
+    let mut artist_map: HashMap<String, (String, Option<String>, Option<String>, usize)> =
+        HashMap::new();
+    let mut album_map: HashMap<String, (String, String, Option<String>)> = HashMap::new();
     for tr in state.tracks.iter().chain(state.favorite_online.iter()) {
         let primary = tr
             .artist
@@ -788,192 +790,165 @@ pub fn show_home_view(
         }
 
         let alb = tr.album.trim();
-        if !alb.is_empty()
-            && alb != "Яндекс Музыка"
-            && alb != "Локальная медиатека"
-            && alb != "SoundCloud"
-            && alb != "Spotify"
+        if !alb.is_empty() && alb != "Яндекс Музыка" && alb != "Локальная медиатека"
         {
-            let akey = format!("{}::{}", alb.to_lowercase(), primary.to_lowercase());
-            let entry = album_map
+            let akey = alb.to_lowercase();
+            album_map
                 .entry(akey)
-                .or_insert_with(|| (alb.to_string(), primary.clone(), tr.cover_url.clone(), 0));
-            entry.3 += 1;
-            if entry.2.is_none() && tr.cover_url.is_some() {
-                entry.2 = tr.cover_url.clone();
-            }
+                .or_insert_with(|| (alb.to_string(), primary.clone(), tr.cover_url.clone()));
         }
     }
 
     let mut home_artists: Vec<_> = artist_map.into_values().collect();
-    // Детерминированная сортировка: сначала по числу треков DESC, затем по имени ASC (НИКОГДА не прыгает!)
-    home_artists.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    home_artists.sort_by(|a, b| b.3.cmp(&a.3));
     if !home_artists.is_empty() {
         ui.add_space(26.0);
         ui.label(FontRole::Section.text("Исполнители", colors.text_primary));
         ui.add_space(10.0);
-        let avail_w = ui.available_width();
-        let gap = 12.0;
-        let cols = ((avail_w + gap) / (138.0 + gap)).floor().max(2.0) as usize;
-        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(124.0, 168.0);
-        let cov_sz = (card_w - 30.0).clamp(88.0, 114.0);
-        let card_h = cov_sz + 72.0;
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(gap);
-            for (name, aid, cov, count) in home_artists.into_iter().take(18) {
-                let (r, resp) =
-                    ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-                let ht = MotionSpec::animate_bool(
-                    ui,
-                    Id::new("h_art").with(&name),
-                    resp.hovered(),
-                    MotionPreset::InteractivePress,
-                );
-                ui.painter().rect_filled(
-                    r,
-                    RadiusToken::Md.corner(),
-                    blend(colors.bg_surface, colors.bg_elevated, ht),
-                );
-                ui.painter().rect_stroke(
-                    r,
-                    RadiusToken::Md.corner(),
-                    BorderKind::Glow.stroke(colors, ht),
-                    egui::StrokeKind::Inside,
-                );
-                let cov_r = Rect::from_min_size(
-                    Pos2::new(r.center().x - cov_sz * 0.5, r.top() + 14.0),
-                    Vec2::splat(cov_sz),
-                );
-                draw_cover_art(
-                    ui,
-                    cov_r,
-                    (cov_sz * 0.5) as u8,
-                    cov.as_deref(),
-                    None,
-                    &name,
-                    images,
-                    false,
-                    false,
-                    0.0,
-                    colors,
-                );
-                let clip = Rect::from_min_max(
-                    Pos2::new(r.left() + 8.0, cov_r.bottom() + 8.0),
-                    Pos2::new(r.right() - 8.0, r.bottom() - 8.0),
-                );
-                let p = ui.painter().with_clip_rect(clip);
-                p.text(
-                    Pos2::new(clip.center().x, clip.top() + 10.0),
-                    Align2::CENTER_CENTER,
-                    &name,
-                    FontRole::Card.font_id(),
-                    colors.text_primary,
-                );
-                p.text(
-                    Pos2::new(clip.center().x, clip.top() + 29.0),
-                    Align2::CENTER_CENTER,
-                    format_ru_tracks_count(count),
-                    FontRole::Micro.font_id(),
-                    colors.text_muted,
-                );
-                if resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    state.navigate(NavTab::Artist { name, id: aid }, backend);
-                }
-            }
-        });
+        ScrollKind::Horizontal
+            .area("home_artists_row")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for (name, aid, cov, count) in home_artists.into_iter().take(12) {
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(138.0, 178.0), Sense::click());
+                        let ht = MotionSpec::animate_bool(
+                            ui,
+                            Id::new("h_art").with(&name),
+                            resp.hovered(),
+                            MotionPreset::InteractivePress,
+                        );
+                        ui.painter().rect_filled(
+                            r,
+                            RadiusToken::Md.corner(),
+                            blend(colors.bg_surface, colors.bg_elevated, ht),
+                        );
+                        ui.painter().rect_stroke(
+                            r,
+                            RadiusToken::Md.corner(),
+                            BorderKind::Glow.stroke(colors, ht),
+                            egui::StrokeKind::Inside,
+                        );
+                        let cov_r =
+                            Rect::from_min_size(r.min + Vec2::new(17.0, 14.0), Vec2::splat(104.0));
+                        draw_cover_art(
+                            ui,
+                            cov_r,
+                            52,
+                            cov.as_deref(),
+                            None,
+                            &name,
+                            images,
+                            false,
+                            false,
+                            0.0,
+                            colors,
+                        );
+                        let clip = Rect::from_min_max(
+                            Pos2::new(r.left() + 10.0, cov_r.bottom() + 8.0),
+                            Pos2::new(r.right() - 10.0, r.bottom() - 8.0),
+                        );
+                        let p = ui.painter().with_clip_rect(clip);
+                        p.text(
+                            Pos2::new(clip.center().x, clip.top() + 10.0),
+                            Align2::CENTER_CENTER,
+                            &name,
+                            FontRole::Card.font_id(),
+                            colors.text_primary,
+                        );
+                        p.text(
+                            Pos2::new(clip.center().x, clip.top() + 29.0),
+                            Align2::CENTER_CENTER,
+                            format_ru_tracks_count(count),
+                            FontRole::Micro.font_id(),
+                            colors.text_muted,
+                        );
+                        if resp.clicked() {
+                            state.navigate(NavTab::Artist { name, id: aid }, backend);
+                        }
+                    }
+                });
+            });
     }
 
-    let mut home_albums: Vec<_> = album_map.into_values().collect();
-    // Детерминированная сортировка: сначала по числу треков DESC, затем по названию ASC (НИКОГДА не прыгает!)
-    home_albums.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    let home_albums: Vec<_> = album_map.into_values().take(12).collect();
     if !home_albums.is_empty() {
         ui.add_space(26.0);
         ui.label(FontRole::Section.text("Альбомы", colors.text_primary));
         ui.add_space(10.0);
-        let avail_w = ui.available_width();
-        let gap = 12.0;
-        let cols = ((avail_w + gap) / (148.0 + gap)).floor().max(2.0) as usize;
-        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(132.0, 176.0);
-        let cov_sz = (card_w - 22.0).clamp(108.0, 154.0);
-        let card_h = cov_sz + 66.0;
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(gap);
-            for (alb_name, art_name, cov, _cnt) in home_albums.into_iter().take(18) {
-                let (r, resp) =
-                    ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-                let ht = MotionSpec::animate_bool(
-                    ui,
-                    Id::new("h_alb").with(&alb_name).with(&art_name),
-                    resp.hovered(),
-                    MotionPreset::InteractivePress,
-                );
-                ui.painter().rect_filled(
-                    r,
-                    RadiusToken::Md.corner(),
-                    blend(colors.bg_surface, colors.bg_elevated, ht),
-                );
-                ui.painter().rect_stroke(
-                    r,
-                    RadiusToken::Md.corner(),
-                    BorderKind::Glow.stroke(colors, ht),
-                    egui::StrokeKind::Inside,
-                );
-                let cov_r = Rect::from_min_size(
-                    Pos2::new(r.center().x - cov_sz * 0.5, r.top() + 11.0),
-                    Vec2::splat(cov_sz),
-                );
-                draw_cover_art(
-                    ui,
-                    cov_r,
-                    10,
-                    cov.as_deref(),
-                    None,
-                    &alb_name,
-                    images,
-                    false,
-                    false,
-                    0.0,
-                    colors,
-                );
-                let clip = Rect::from_min_max(
-                    Pos2::new(r.left() + 11.0, cov_r.bottom() + 8.0),
-                    Pos2::new(r.right() - 11.0, r.bottom() - 8.0),
-                );
-                let p = ui.painter().with_clip_rect(clip);
-                p.text(
-                    Pos2::new(clip.left(), clip.top() + 10.0),
-                    Align2::LEFT_CENTER,
-                    &alb_name,
-                    FontRole::Card.font_id(),
-                    colors.text_primary,
-                );
-                p.text(
-                    Pos2::new(clip.left(), clip.top() + 29.0),
-                    Align2::LEFT_CENTER,
-                    &art_name,
-                    FontRole::Micro.font_id(),
-                    colors.text_muted,
-                );
-                if resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    state.navigate(
-                        NavTab::Album {
-                            name: alb_name,
-                            artist: Some(art_name),
-                            id: None,
-                        },
-                        backend,
-                    );
-                }
-            }
-        });
+        ScrollKind::Horizontal
+            .area("home_albums_row")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for (alb_name, art_name, cov) in home_albums {
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(146.0, 190.0), Sense::click());
+                        let ht = MotionSpec::animate_bool(
+                            ui,
+                            Id::new("h_alb").with(&alb_name),
+                            resp.hovered(),
+                            MotionPreset::InteractivePress,
+                        );
+                        ui.painter().rect_filled(
+                            r,
+                            RadiusToken::Md.corner(),
+                            blend(colors.bg_surface, colors.bg_elevated, ht),
+                        );
+                        ui.painter().rect_stroke(
+                            r,
+                            RadiusToken::Md.corner(),
+                            BorderKind::Glow.stroke(colors, ht),
+                            egui::StrokeKind::Inside,
+                        );
+                        let cov_r =
+                            Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::splat(122.0));
+                        draw_cover_art(
+                            ui,
+                            cov_r,
+                            10,
+                            cov.as_deref(),
+                            None,
+                            &alb_name,
+                            images,
+                            false,
+                            false,
+                            0.0,
+                            colors,
+                        );
+                        let clip = Rect::from_min_max(
+                            Pos2::new(r.left() + 12.0, cov_r.bottom() + 8.0),
+                            Pos2::new(r.right() - 12.0, r.bottom() - 8.0),
+                        );
+                        let p = ui.painter().with_clip_rect(clip);
+                        p.text(
+                            Pos2::new(clip.left(), clip.top() + 10.0),
+                            Align2::LEFT_CENTER,
+                            &alb_name,
+                            FontRole::Card.font_id(),
+                            colors.text_primary,
+                        );
+                        p.text(
+                            Pos2::new(clip.left(), clip.top() + 29.0),
+                            Align2::LEFT_CENTER,
+                            &art_name,
+                            FontRole::Micro.font_id(),
+                            colors.text_muted,
+                        );
+                        if resp.clicked() {
+                            state.navigate(
+                                NavTab::Album {
+                                    name: alb_name,
+                                    artist: Some(art_name),
+                                    id: None,
+                                },
+                                backend,
+                            );
+                        }
+                    }
+                });
+            });
     }
 
     // ── 6. «Локальная коллекция (N)» (`home_view.tsx:498-525`) ──────────────

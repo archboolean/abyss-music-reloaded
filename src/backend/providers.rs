@@ -533,7 +533,6 @@ struct WaveSessionState {
     radio_session_id: Option<String>,
     station_id: String,
     batch_id: Option<String>,
-    last_ym_track_id: Option<String>,
     artist_batch_id: Option<String>,
     artist_station_id: Option<String>,
     seen_ids: HashSet<String>,
@@ -544,17 +543,12 @@ struct WaveSessionState {
     recent_meta: VecDeque<String>,
 }
 
-/// Минимальный интервал (в треках), через который трек в Моей волне может повториться,
-/// если свежих неповторявшихся кандидатов больше нет. В обычном режиме треки не повторяются.
-pub const WAVE_REPEAT_COOLDOWN: usize = 60;
-
 impl WaveSessionState {
     fn reset_stream(&mut self) {
         self.last_signature = None;
         self.radio_session_id = None;
         self.station_id = "user:onyourwave".to_string();
         self.batch_id = None;
-        self.last_ym_track_id = None;
         self.artist_batch_id = None;
         self.artist_station_id = None;
         // ВАЖНО: НЕ очищаем `seen_ids` / `seen_meta` и `disliked_ids` / `disliked_meta`!
@@ -562,45 +556,22 @@ impl WaveSessionState {
     }
 
     fn record_seen(&mut self, id: &str, meta_key: &str) {
-        if !id.is_empty() {
-            if !self.seen_ids.insert(id.to_string()) {
-                // Трек уже был в истории — переносим в конец очереди, чтобы обнулить 60-трековый кулдаун
-                self.recent_ids.retain(|x| x != id);
-            }
+        if !id.is_empty() && self.seen_ids.insert(id.to_string()) {
             self.recent_ids.push_back(id.to_string());
-            while self.recent_ids.len() > 2500 {
+            if self.recent_ids.len() > 2500 {
                 if let Some(old) = self.recent_ids.pop_front() {
                     self.seen_ids.remove(&old);
                 }
             }
         }
-        if !meta_key.is_empty() {
-            if !self.seen_meta.insert(meta_key.to_string()) {
-                self.recent_meta.retain(|x| x != meta_key);
-            }
+        if !meta_key.is_empty() && self.seen_meta.insert(meta_key.to_string()) {
             self.recent_meta.push_back(meta_key.to_string());
-            while self.recent_meta.len() > 2500 {
+            if self.recent_meta.len() > 2500 {
                 if let Some(old) = self.recent_meta.pop_front() {
                     self.seen_meta.remove(&old);
                 }
             }
         }
-    }
-
-    fn is_in_recent_cooldown(&self, id: &str, norm_id: &str, meta_key: &str, cooldown: usize) -> bool {
-        if !id.is_empty() {
-            if self.recent_ids.iter().rev().take(cooldown).any(|r| {
-                r == id || (!norm_id.is_empty() && (r == norm_id || r.trim_start_matches("ym-") == norm_id))
-            }) {
-                return true;
-            }
-        }
-        if !meta_key.is_empty() {
-            if self.recent_meta.iter().rev().take(cooldown).any(|r| r == meta_key) {
-                return true;
-            }
-        }
-        false
     }
 }
 
@@ -680,29 +651,22 @@ pub fn canonical_wave_meta_key(artist: &str, title: &str) -> String {
 }
 
 /// Загружает сохранённые дизлайки и историю показанных треков волны из SQLite при старте приложения.
-/// `seen_ids` и `seen_meta` передаются в хронологическом порядке (от старых к новым).
 pub fn hydrate_wave_memory(
     disliked_ids: HashSet<String>,
     disliked_meta: HashSet<String>,
-    seen_ids: Vec<String>,
-    seen_meta: Vec<String>,
+    seen_ids: HashSet<String>,
+    seen_meta: HashSet<String>,
 ) {
     if let Ok(mut g) = wave_session_slot().lock() {
         g.disliked_ids.extend(disliked_ids);
         g.disliked_meta.extend(disliked_meta);
         for id in seen_ids {
-            if !id.is_empty() {
-                if !g.seen_ids.insert(id.clone()) {
-                    g.recent_ids.retain(|x| x != &id);
-                }
+            if !id.is_empty() && g.seen_ids.insert(id.clone()) {
                 g.recent_ids.push_back(id);
             }
         }
         for mk in seen_meta {
-            if !mk.is_empty() {
-                if !g.seen_meta.insert(mk.clone()) {
-                    g.recent_meta.retain(|x| x != &mk);
-                }
+            if !mk.is_empty() && g.seen_meta.insert(mk.clone()) {
                 g.recent_meta.push_back(mk);
             }
         }
@@ -776,20 +740,6 @@ pub fn is_wave_track_seen(track_id: &str, artist: &str, title: &str) -> bool {
     }
     let mk = canonical_wave_meta_key(artist, title);
     !mk.is_empty() && g.seen_meta.contains(&mk)
-}
-
-/// Проверяет, встречался ли трек в последних `WAVE_REPEAT_COOLDOWN` (60) треках волны.
-/// Используется при мягком фоллбэке, чтобы треки могли повторяться только спустя >= 60 треков.
-pub fn is_wave_track_in_cooldown(track_id: &str, artist: &str, title: &str) -> bool {
-    let Ok(g) = wave_session_slot().lock() else {
-        return false;
-    };
-    let trimmed = track_id.trim();
-    let norm = trimmed
-        .trim_start_matches("ym-")
-        .trim_start_matches("ym://");
-    let mk = canonical_wave_meta_key(artist, title);
-    g.is_in_recent_cooldown(trimmed, norm, &mk, WAVE_REPEAT_COOLDOWN)
 }
 
 #[allow(dead_code)]
@@ -2210,7 +2160,7 @@ pub fn wave_yandex(
         lang_trimmed
     );
 
-    let (settings_changed, mut active_session_id, mut last_batch_id, saved_last_ym_id) = {
+    let (settings_changed, mut active_session_id, mut last_batch_id) = {
         let mut g = wave_session_slot().lock().map_err(|e| e.to_string())?;
         let changed = g.last_signature.as_deref() != Some(settings_signature.as_str());
         if changed || queue_track_id.is_none() {
@@ -2218,20 +2168,12 @@ pub fn wave_yandex(
             g.last_signature = Some(settings_signature.clone());
             g.station_id = station_id.to_string();
         }
-        (
-            changed,
-            g.radio_session_id.clone(),
-            g.batch_id.clone(),
-            g.last_ym_track_id.clone(),
-        )
+        (changed, g.radio_session_id.clone(), g.batch_id.clone())
     };
 
     let mut collected_raw_batches: Vec<(Vec<Value>, bool)> = Vec::new();
-    // Передаём queue_track_id в Яндекс ТОЛЬКО если это валидный числовой ID трека ЯМ (никогда sc-* / sp-*);
-    // если пришёл sp-*/sc-* (в режиме «Все»), используем сохранённый last_ym_track_id, чтобы Rotor двигался дальше!
-    let clean_qid_owned = queue_track_id
-        .and_then(is_valid_yandex_track_id)
-        .or(saved_last_ym_id);
+    // Передаём queue_track_id в Яндекс ТОЛЬКО если это валидный числовой ID трека ЯМ (никогда sc-* / sp-*)
+    let clean_qid_owned = queue_track_id.and_then(is_valid_yandex_track_id);
     let clean_qid = clean_qid_owned.as_deref();
 
     if queue_track_id.is_none() || settings_changed {
@@ -2386,35 +2328,14 @@ pub fn wave_yandex(
         Vec::new()
     };
 
-    let extract_last_raw_ym_id = |raw: &[Value]| -> Option<String> {
-        raw.iter()
-            .rev()
-            .filter_map(|v| {
-                let id_str = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string())
-                    .or_else(|| v.get("id").and_then(|x| x.as_u64()).map(|n| n.to_string()))?;
-                is_valid_yandex_track_id(&id_str)
-            })
-            .next()
-    };
-
-    let mut rolling_qid: Option<String> = clean_qid.map(|s| s.to_string());
-
     if collected_raw_batches.is_empty() {
-        let batch = fetch_one_batch(rolling_qid.as_deref());
+        let batch = fetch_one_batch(clean_qid);
         if !batch.is_empty() {
-            if let Some(last_id) = extract_last_raw_ym_id(&batch) {
-                rolling_qid = Some(last_id);
-            }
             collected_raw_batches.push((batch, false));
-        }
-    } else if let Some((first_raw, _)) = collected_raw_batches.last() {
-        if let Some(last_id) = extract_last_raw_ym_id(first_raw) {
-            rolling_qid = Some(last_id);
         }
     }
 
     let mut tracks: Vec<TrackItem> = Vec::new();
-    let mut soft_fallback_pool: Vec<TrackItem> = Vec::new();
     let cur_year = current_utc_year();
 
     let consume_raw = |raw_list: &[Value], out: &mut Vec<TrackItem>, prefer_cyr: bool| {
@@ -2446,25 +2367,20 @@ pub fn wave_yandex(
         consume_raw(raw_batch, &mut tracks, foreign_station_with_rus);
     }
 
-    // Удаляем дизлайкнутые и уже просмотренные; одновременно копим не-дизлайкнутые в soft_fallback_pool,
-    // чтобы при исчерпании 2500-истории волна НИКОГДА не возвращала 0 или 1 трек и не останавливалась!
-    let mut filter_unique_unseen = |candidates: Vec<TrackItem>| -> Vec<TrackItem> {
+    // Удаляем уже сыгранные, дизлайкнутые и дубликаты по каноническому (title|primary_artist)
+    let filter_unique_unseen = |candidates: Vec<TrackItem>| -> Vec<TrackItem> {
         let mut out = Vec::new();
         let mut batch_meta = HashSet::new();
         if let Ok(mut g) = wave_session_slot().lock() {
             for t in candidates {
-                let norm_id = t.id.trim_start_matches("ym-").split(':').next().unwrap_or("").to_string();
+                let norm_id = t.id.trim_start_matches("ym-").to_string();
                 let meta_key = canonical_wave_meta_key(&t.artist, &t.title);
                 if g.disliked_ids.contains(&t.id)
                     || g.disliked_ids.contains(&norm_id)
                     || (!meta_key.is_empty() && g.disliked_meta.contains(&meta_key))
+                    || g.seen_ids.contains(&t.id)
+                    || g.seen_ids.contains(&norm_id)
                 {
-                    continue;
-                }
-                if !soft_fallback_pool.iter().any(|x| x.id == t.id) {
-                    soft_fallback_pool.push(t.clone());
-                }
-                if g.seen_ids.contains(&t.id) || g.seen_ids.contains(&norm_id) {
                     continue;
                 }
                 if !meta_key.is_empty() && (g.seen_meta.contains(&meta_key) || !batch_meta.insert(meta_key.clone())) {
@@ -2481,48 +2397,35 @@ pub fn wave_yandex(
 
     tracks = filter_unique_unseen(tracks);
 
-    // Если строгая фильтрация ("Русский", "Английский", "Без слов", "Новинки") дала мало треков — добираем ещё батчи
+    // Если строгая фильтрация ("Русский", "Английский", "Без слов", "Новинки") дала мало треков — добираем ещё батчи / профильные станции
     if is_new_only && tracks.len() < 6 {
         let fresh = fetch_fresh_current_year_releases(client, token, genre, language);
         tracks.extend(filter_unique_unseen(fresh));
     }
 
-    // Добираем до 3 дополнительных батчей, ПРОДВИГАЯ rolling_qid на последний трек каждого батча (фикс зацикливания Rotor!)
-    let mut prev_batch_sig = String::new();
-    for attempt in 0..3 {
-        if tracks.len() >= 5 {
-            break;
-        }
-        let mut extra_raw = fetch_one_batch(rolling_qid.as_deref());
-        if let Some(last_id) = extract_last_raw_ym_id(&extra_raw) {
-            rolling_qid = Some(last_id);
-        }
-        let sig: String = extra_raw
-            .iter()
-            .filter_map(|v| v.get("id").and_then(|x| x.as_str()))
-            .collect::<Vec<_>>()
-            .join(",");
+    if tracks.len() < 5 {
+        let extra_station = if is_instrumental {
+            Some("genre:lounge")
+        } else if is_rus {
+            Some("user:onyourwave")
+        } else if is_eng {
+            Some(match genre.map(|g| g.trim()) {
+                Some("Хип-хоп") => "genre:foreignrap",
+                Some("Рок") => "genre:rock",
+                Some("Инди") => "genre:indie",
+                Some("Электроника") => "genre:electronics",
+                _ => "genre:pop",
+            })
+        } else {
+            None
+        };
 
-        if attempt == 0 && (extra_raw.is_empty() || tracks.len() < 3) {
-            let extra_station = if is_instrumental {
-                Some("genre:lounge")
-            } else if is_rus {
-                Some("user:onyourwave")
-            } else if is_eng {
-                Some(match genre.map(|g| g.trim()) {
-                    Some("Хип-хоп") => "genre:foreignrap",
-                    Some("Рок") => "genre:rock",
-                    Some("Инди") => "genre:indie",
-                    Some("Электроника") => "genre:electronics",
-                    _ => "genre:pop",
-                })
-            } else {
-                None
-            };
+        let mut extra_raw = fetch_one_batch(clean_qid);
+        if extra_raw.is_empty() || extra_station.is_some() {
             if let Some(fb_st) = extra_station {
                 let fb_url = format!("{}/rotor/station/{}/tracks", YM_API, fb_st);
                 let mut fb_req = client.get(&fb_url).query(&[("settings2", "true")]);
-                if let Some(q) = rolling_qid.as_deref() {
+                if let Some(q) = clean_qid {
                     fb_req = fb_req.query(&[("queue", q)]);
                 }
                 if let Ok(fb_resp) = send_json(fb_req) {
@@ -2534,9 +2437,6 @@ pub fn wave_yandex(
             }
         }
 
-        if extra_raw.is_empty() {
-            break;
-        }
         let mut extra_tracks = Vec::new();
         consume_raw(&extra_raw, &mut extra_tracks, false);
         let dedup_extra = filter_unique_unseen(extra_tracks);
@@ -2544,81 +2444,6 @@ pub fn wave_yandex(
             if !tracks.iter().any(|x| x.id == t.id) {
                 tracks.push(t);
             }
-        }
-        if !sig.is_empty() && sig == prev_batch_sig {
-            break;
-        }
-        prev_batch_sig = sig;
-    }
-
-    // МЯГКИЙ ФОЛЛБЭК С 60-ТРЕКОВЫМ КУЛДАУНОМ:
-    // В обычном режиме треки не повторяются. Если свежих треков < 4, разрешаем повтор
-    // ТОЛЬКО тех треков, с последнего показа которых прошло >= 60 треков (`WAVE_REPEAT_COOLDOWN`).
-    if tracks.len() < 4 && !soft_fallback_pool.is_empty() {
-        let mut used_meta: HashSet<String> = tracks
-            .iter()
-            .map(|t| canonical_wave_meta_key(&t.artist, &t.title))
-            .filter(|k| !k.is_empty())
-            .collect();
-        if let Ok(mut g) = wave_session_slot().lock() {
-            // Проход 1: строго соблюдаем 60-трековый кулдаун
-            for cand in &soft_fallback_pool {
-                if tracks.len() >= 8 {
-                    break;
-                }
-                if tracks.iter().any(|x| x.id == cand.id) {
-                    continue;
-                }
-                let cid = cand.id.trim_start_matches("ym-");
-                if let Some(cq) = clean_qid {
-                    if cid == cq {
-                        continue;
-                    }
-                }
-                let norm_id = cid.split(':').next().unwrap_or("");
-                let mk = canonical_wave_meta_key(&cand.artist, &cand.title);
-                if g.is_in_recent_cooldown(&cand.id, norm_id, &mk, WAVE_REPEAT_COOLDOWN) {
-                    continue;
-                }
-                if !mk.is_empty() && !used_meta.insert(mk.clone()) {
-                    continue;
-                }
-                g.record_seen(&cand.id, &mk);
-                tracks.push(cand.clone());
-            }
-            // Проход 2 (аварийный): только если вообще 0 треков (например, крошечный узкий фильтр),
-            // берём 1-2 не-дизлайкнутых, чтобы плеер не завис в конце трека.
-            if tracks.is_empty() {
-                for cand in &soft_fallback_pool {
-                    if tracks.len() >= 2 {
-                        break;
-                    }
-                    let cid = cand.id.trim_start_matches("ym-");
-                    if let Some(cq) = clean_qid {
-                        if cid == cq {
-                            continue;
-                        }
-                    }
-                    let mk = canonical_wave_meta_key(&cand.artist, &cand.title);
-                    if !mk.is_empty() && !used_meta.insert(mk.clone()) {
-                        continue;
-                    }
-                    g.record_seen(&cand.id, &mk);
-                    tracks.push(cand.clone());
-                }
-            }
-        }
-    }
-
-    if let Some(last_t) = tracks.last() {
-        if let Some(valid_id) = is_valid_yandex_track_id(&last_t.id) {
-            if let Ok(mut g) = wave_session_slot().lock() {
-                g.last_ym_track_id = Some(valid_id);
-            }
-        }
-    } else if let Some(rq) = rolling_qid {
-        if let Ok(mut g) = wave_session_slot().lock() {
-            g.last_ym_track_id = Some(rq);
         }
     }
 

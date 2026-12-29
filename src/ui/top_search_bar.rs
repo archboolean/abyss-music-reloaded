@@ -104,7 +104,7 @@ pub fn show_top_search_bar(
             }
         } else {
             let kbd_r = Rect::from_center_size(
-                Pos2::new(bar_r.right() - 32.0, bar_r.center().y),
+                Pos2::new(bar_r.right() - 34.0, bar_r.center().y),
                 Vec2::new(46.0, 22.0),
             );
             ui.painter()

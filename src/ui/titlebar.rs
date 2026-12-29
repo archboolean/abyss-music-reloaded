@@ -36,25 +36,9 @@ pub fn show_titlebar(
     }
 
     ui.horizontal_centered(|ui| {
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        if !state.nav_history.is_empty() {
-            if icon_button(
-                ui,
-                Icon::Back,
-                24.0,
-                colors.text_secondary,
-                colors.bg_hover,
-                "Назад",
-            )
-            .clicked()
-            {
-                state.go_back(backend);
-            }
-            ui.add_space(4.0);
-        }
-
-        // Small rounded app logo (18x18)
+        // Small rounded app logo (18x18) first — clean titlebar left anchor
         let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
         if let Some(tex) = images.get_app_icon(ui.ctx()) {
             ui.painter().image(
@@ -68,12 +52,28 @@ pub fn show_titlebar(
                 .rect_filled(logo_r, CornerRadius::same(4), colors.accent);
         }
 
-        ui.add_space(4.0);
+        ui.add_space(5.0);
         ui.label(
             egui::RichText::new("Abyss Music")
                 .font(FontId::new(12.0, egui::FontFamily::Name("semibold".into())))
                 .color(colors.text_secondary),
         );
+
+        if !state.nav_history.is_empty() {
+            ui.add_space(6.0);
+            if icon_button(
+                ui,
+                Icon::Back,
+                22.0,
+                colors.text_secondary,
+                colors.bg_hover,
+                "Назад",
+            )
+            .clicked()
+            {
+                state.go_back(backend);
+            }
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(6.0);

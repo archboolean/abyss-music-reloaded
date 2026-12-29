@@ -51,7 +51,7 @@ pub fn show_command_palette(
         .order(egui::Order::Tooltip)
         .fixed_pos(card_pos)
         .show(ctx, |ui| {
-            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::click());
+            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::hover());
             paint_glass_surface(
                 ui.painter(),
                 card_r,

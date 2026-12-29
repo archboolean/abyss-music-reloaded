@@ -993,22 +993,17 @@ pub fn show_settings_modal(
 
                         // 7. Data Privacy Hint Card + Creators Row
                         card_frame(colors).show(ui, |ui| {
-                            let max_w = ui.available_width();
-                            ui.set_width(max_w);
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 let (sh_r, _) =
                                     ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
                                 draw_icon(ui.painter(), sh_r, Icon::ShieldCheck, colors.accent);
-                                ui.add_sized(
-                                    Vec2::new((max_w - 30.0).max(120.0), 0.0),
-                                    egui::Label::new(
-                                        egui::RichText::new(
-                                            "Политика данных: OAuth-токен Яндекс ID хранится только локально и проверяется сервером для изоляции вашего облачного профиля. Прямой доступ к БД закрыт (RLS). Вы можете удалить все локальные и облачные данные в один клик выше.",
-                                        )
-                                        .size(11.5)
-                                        .color(colors.text_secondary),
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Политика данных: OAuth-токен Яндекс ID хранится только локально и проверяется сервером для изоляции вашего облачного профиля. Прямой доступ к БД закрыт (RLS). Вы можете удалить все локальные и облачные данные в один клик выше.",
                                     )
-                                    .wrap(),
+                                    .size(11.5)
+                                    .color(colors.text_secondary),
                                 );
                             });
                         });

@@ -65,10 +65,6 @@ pub fn show_wave_modal(
         return;
     }
 
-    let mut launch = false;
-    let mut settings_dirty = false;
-    let mut close_clicked = false;
-
     let screen = ctx.screen_rect();
     egui::Area::new(Id::new("wave_modal_backdrop"))
         .order(egui::Order::Foreground)
@@ -81,21 +77,19 @@ pub fn show_wave_modal(
                 Color32::from_rgba_unmultiplied(0, 0, 0, (165.0 * anim) as u8),
             );
             if bg_resp.clicked() {
-                close_clicked = true;
+                state.close_all_overlays();
             }
         });
 
     let card_size = Vec2::new(560.0_f32.min(screen.width() - 40.0), 610.0_f32.min(screen.height() - 48.0));
     let card_pos = screen.center() - card_size * 0.5 + Vec2::new(0.0, (1.0 - anim) * 16.0);
-
-    let prev_wave_settings = state.wave_settings.clone();
-    let prev_hide_ai = state.hide_ai_tracks;
+    let mut launch = false;
 
     egui::Area::new(Id::new("abyss_wave_modal_card"))
         .order(egui::Order::Tooltip)
         .fixed_pos(card_pos)
         .show(ctx, |ui| {
-            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::click());
+            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::hover());
             paint_glass_surface(
                 ui.painter(),
                 card_r,
@@ -117,7 +111,7 @@ pub fn show_wave_modal(
                     if icon_button(ui, Icon::Close, 28.0, colors.text_secondary, colors.bg_hover, "Закрыть")
                         .clicked()
                     {
-                        close_clicked = true;
+                        state.close_all_overlays();
                     }
                 });
             });
@@ -131,8 +125,8 @@ pub fn show_wave_modal(
                     // Источник музыки (horizontal tabs with Brand SVG + purple underline)
                     ui.label(FontRole::Micro.text("Источник музыки", colors.text_muted));
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(14.0, 6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
                         for (id, lbl) in [
                             ("all", "Все площадки"),
                             ("yandex", "Яндекс Музыка"),
@@ -251,28 +245,23 @@ pub fn show_wave_modal(
                         Stroke::new(1.0_f32, colors.border),
                         egui::StrokeKind::Inside,
                     );
-                    let sw_r = Rect::from_center_size(
-                        Pos2::new(ai_r.right() - 34.0, ai_r.center().y),
-                        Vec2::new(40.0, 22.0),
-                    );
-                    let ai_text_clip = Rect::from_min_max(
-                        Pos2::new(ai_r.left() + 16.0, ai_r.top() + 4.0),
-                        Pos2::new((sw_r.left() - 12.0).max(ai_r.left() + 80.0), ai_r.bottom() - 4.0),
-                    );
-                    let tp = ui.painter().with_clip_rect(ai_text_clip);
-                    tp.text(
-                        Pos2::new(ai_text_clip.left(), ai_r.top() + 18.0),
+                    ui.painter().text(
+                        Pos2::new(ai_r.left() + 16.0, ai_r.top() + 18.0),
                         Align2::LEFT_CENTER,
                         "Скрывать ИИ-треки",
                         FontRole::Card.font_id(),
                         colors.text_primary,
                     );
-                    tp.text(
-                        Pos2::new(ai_text_clip.left(), ai_r.top() + 36.0),
+                    ui.painter().text(
+                        Pos2::new(ai_r.left() + 16.0, ai_r.top() + 36.0),
                         Align2::LEFT_CENTER,
-                        "Отсеивать Suno, Udio, ИИ-каверы и сгенерированный слоп",
+                        "Отсеивать Suno, Udio, ИИ-каверы и сгенерированный нейросетями слоп",
                         FontRole::Micro.font_id(),
                         colors.text_muted,
+                    );
+                    let sw_r = Rect::from_center_size(
+                        Pos2::new(ai_r.right() - 34.0, ai_r.center().y),
+                        Vec2::new(40.0, 22.0),
                     );
                     let sw_t = MotionSpec::animate_bool(
                         ui,
@@ -338,29 +327,8 @@ pub fn show_wave_modal(
             });
         });
 
-    if state.wave_settings.mood != prev_wave_settings.mood
-        || state.wave_settings.activity != prev_wave_settings.activity
-        || state.wave_settings.character != prev_wave_settings.character
-        || state.wave_settings.genre != prev_wave_settings.genre
-        || state.wave_settings.language != prev_wave_settings.language
-        || state.wave_settings.source != prev_wave_settings.source
-        || state.hide_ai_tracks != prev_hide_ai
-    {
-        settings_dirty = true;
-        state.save_wave_settings(backend);
-        ctx.data_mut(|d| d.insert_temp(Id::new("wave_modal_dirty"), true));
-    }
-
-    let was_dirty: bool = ctx
-        .data(|d| d.get_temp(Id::new("wave_modal_dirty")))
-        .unwrap_or(false);
-
-    if launch || (close_clicked && (was_dirty || settings_dirty)) {
-        ctx.data_mut(|d| d.insert_temp(Id::new("wave_modal_dirty"), false));
-        state.save_wave_settings(backend);
+    if launch {
         state.close_all_overlays();
         state.start_wave(false, backend);
-    } else if close_clicked {
-        state.close_all_overlays();
     }
 }

@@ -23,19 +23,15 @@ impl ScrollKind {
         match self {
             ScrollKind::Vertical => ScrollArea::vertical()
                 .id_salt(id)
-                .animated(true)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded),
             ScrollKind::VerticalClean | ScrollKind::Lyrics => ScrollArea::vertical()
                 .id_salt(id)
-                .animated(true)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden),
             ScrollKind::Horizontal => ScrollArea::horizontal()
                 .id_salt(id)
-                .animated(true)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden),
             ScrollKind::Modal => ScrollArea::vertical()
                 .id_salt(id)
-                .animated(true)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded),
         }
     }
@@ -112,7 +108,7 @@ impl FontRole {
             FontRole::Hero => FontId::new(32.0, FontFamily::Name("bold".into())),
             FontRole::Title => FontId::new(22.0, FontFamily::Name("bold".into())),
             FontRole::Section => FontId::new(18.0, FontFamily::Name("semibold".into())),
-            FontRole::Card => FontId::new(14.0, FontFamily::Name("medium".into())),
+            FontRole::Card => FontId::new(14.0, FontFamily::Name("semibold".into())),
             FontRole::Body => FontId::new(14.0, FontFamily::Proportional),
             FontRole::Caption => FontId::new(12.5, FontFamily::Proportional),
             FontRole::Micro => FontId::new(11.5, FontFamily::Proportional),
