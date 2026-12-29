@@ -40,7 +40,7 @@ pub fn show_titlebar(
 
         // Small rounded app logo (18x18) first — clean titlebar left anchor
         let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-        if let Some(tex) = images.get_app_icon(ui.ctx()) {
+        if let Some(tex) = images.get_app_icon_variant(ui.ctx(), &state.app_icon_id) {
             ui.painter().image(
                 tex.id(),
                 logo_r,

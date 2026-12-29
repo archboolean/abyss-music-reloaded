@@ -656,7 +656,7 @@ Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue
 /// в `filesDir`, проверяет ZIP/APK-сигнатуру `PK` и возвращает путь для системного установщика.
 #[cfg(target_os = "android")]
 pub fn download_android_update(
-    app: &AppHandle,
+    bus: &EventBus,
     download_url: &str,
     latest_version: &str,
     app_dir: &std::path::Path,

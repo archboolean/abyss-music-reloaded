@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use crate::events::{BackendEvent, EventBus};
 use crate::db::{
-    AbyssSyncSnapshot, CloudPlaylistRowData, CloudUserPrefsData, SyncArtistStatRow,
-    SyncPlayHistoryRow,
+    AbyssSyncSnapshot, CloudPlaylistRowData, CloudUserPrefsData, FrontendSyncPrefs,
+    SyncArtistStatRow, SyncDislikedRow, SyncImportSummary, SyncPlayHistoryRow,
 };
 use crate::models::{PlaylistItem, TrackItem};
 use crate::providers;
@@ -32,13 +32,6 @@ pub struct DiscoveredSyncDevice {
     pub ip: String,
     pub port: u16,
     pub platform: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LanSyncEvent {
-    pub state: String,
-    pub peer: String,
 }
 
 struct ActiveSyncHost {
@@ -655,6 +648,9 @@ struct SupabaseUserPrefsRow {
     play_history: Vec<SyncPlayHistoryRow>,
     #[serde(default)]
     artist_stats: Vec<SyncArtistStatRow>,
+    #[serde(default)]
+    disliked_tracks: Vec<SyncDislikedRow>,
+    hide_ai_tracks: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1103,6 +1099,8 @@ pub fn cloud_pull_v2(yandex_token: &str, uid: &str) -> Result<CloudV2PullResult,
         crossfade_ms: r.crossfade_ms,
         play_history: r.play_history,
         artist_stats: r.artist_stats,
+        disliked_tracks: r.disliked_tracks,
+        hide_ai_tracks: r.hide_ai_tracks,
     });
 
     if let Ok(mut guard) = last_v2_stamp_slot().lock() {
@@ -1138,4 +1136,115 @@ pub fn cloud_wipe_account(
     )?;
     clear_cloud_sync_caches();
     Ok(())
+}
+
+pub fn build_cloud_user_prefs(
+    conn: &rusqlite::Connection,
+    frontend_prefs: &FrontendSyncPrefs,
+) -> CloudUserPrefsData {
+    let eq_gains = crate::db::get_setting(conn, "eq_gains")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<[f32; 5]>(&s).ok());
+    let crossfade_ms = crate::db::get_setting(conn, "crossfade_ms")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u32>().ok());
+    let play_history = crate::db::get_play_history_rows(conn).unwrap_or_default();
+    let artist_stats = crate::db::get_artist_stats_rows(conn).unwrap_or_default();
+    let disliked_tracks = crate::db::get_disliked_track_rows(conn).unwrap_or_default();
+    let hide_ai_tracks = crate::db::get_setting(conn, "hide_ai_tracks")
+        .ok()
+        .flatten()
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+
+    CloudUserPrefsData {
+        theme_id: frontend_prefs.theme_id.clone(),
+        is_night_mode: frontend_prefs.is_night_mode,
+        wave_settings: frontend_prefs.wave_settings.clone(),
+        liked_artists: frontend_prefs.liked_artists.clone(),
+        eq_gains,
+        crossfade_ms,
+        play_history,
+        artist_stats,
+        disliked_tracks,
+        hide_ai_tracks,
+    }
+}
+
+pub fn push_all_v2_from_db(
+    yandex_token: &str,
+    uid: &str,
+    fav_tracks: &[TrackItem],
+    playlists: &[(PlaylistItem, Vec<TrackItem>)],
+    prefs: &CloudUserPrefsData,
+) -> Result<(), String> {
+    cloud_push_favorites_batch(yandex_token, uid, fav_tracks)?;
+    for (pl, tracks) in playlists {
+        cloud_push_playlist(yandex_token, uid, pl, tracks, false)?;
+    }
+    cloud_push_user_prefs(yandex_token, uid, prefs)?;
+    Ok(())
+}
+
+pub fn cloud_sync_pull(
+    db: &Mutex<rusqlite::Connection>,
+    yandex_token: &str,
+) -> Result<Option<SyncImportSummary>, String> {
+    let token = yandex_token.trim();
+    if token.is_empty() {
+        return Ok(None);
+    }
+    let uid = providers::get_yandex_account_uid(token)?;
+    let pull_result = cloud_pull_v2(token, &uid)?;
+
+    match pull_result {
+        CloudV2PullResult::UpToDate => Ok(None),
+        CloudV2PullResult::Updated {
+            favs,
+            favs_fetched,
+            playlists,
+            prefs,
+        } => {
+            let mut conn = db.lock().unwrap_or_else(|e| e.into_inner());
+            let summary = crate::db::apply_cloud_v2_to_cache(
+                &mut conn,
+                &favs,
+                favs_fetched,
+                &playlists,
+                prefs.as_ref(),
+            )?;
+            Ok(Some(summary))
+        }
+        CloudV2PullResult::EmptyInCloud => {
+            let Some(legacy) = cloud_pull_snapshot(token, &uid)? else {
+                return Ok(None);
+            };
+            let (summary, fav_tracks, playlists, cloud_prefs) = {
+                let mut conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                let summary = crate::db::import_sync_snapshot(&mut conn, &legacy)?;
+                let mut favs = crate::db::get_all_favorite_tracks(&conn)?;
+                for t in &summary.frontend_prefs.online_favs {
+                    if !favs.iter().any(|existing| existing.id == t.id) {
+                        favs.push(t.clone());
+                    }
+                }
+                let playlists = crate::db::get_all_playlists_with_tracks(&conn)?;
+                let cloud_prefs = build_cloud_user_prefs(&conn, &summary.frontend_prefs);
+                (summary, favs, playlists, cloud_prefs)
+            };
+            let token_seed = token.to_string();
+            let uid_seed = uid;
+            thread::spawn(move || {
+                let _ = push_all_v2_from_db(
+                    &token_seed,
+                    &uid_seed,
+                    &fav_tracks,
+                    &playlists,
+                    &cloud_prefs,
+                );
+            });
+            Ok(Some(summary))
+        }
+    }
 }

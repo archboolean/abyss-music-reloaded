@@ -4,34 +4,24 @@ use egui::{Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke,
 
 use crate::backend::models::TrackItem;
 use crate::backend::Backend;
-use crate::state::{ActiveOverlay, AppState, NavTab};
-use crate::ui::design_system::{BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken, ScrollKind};
+use crate::state::{ActiveOverlay, AppState, NavTab, SettingsTab};
+use crate::ui::design_system::{
+    BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken, ScrollKind,
+};
 use crate::ui::icons::{
     draw_brand_icon_tinted, draw_icon, draw_track_source_badge, BrandIcon, Icon,
 };
 use crate::ui::images::ImageCache;
 use crate::ui::shaders::{paint_wave_hero_shader, SharedShaders};
 use crate::ui::theme::{blend, with_alpha, AbyssColors};
+use crate::ui::views::{
+    action_pill_button, format_ru_tracks_count, show_load_more_button, INITIAL_RENDER_LIMIT,
+};
 use crate::ui::widgets::{
-    draw_cover_art, track_row, track_table_header, TrackRowAction,
+    accent_button, draw_cover_art, track_row, track_table_header, TrackRowAction,
 };
 
-fn format_ru_tracks_count(n: usize) -> String {
-    let m10 = n % 10;
-    let m100 = n % 100;
-    let word = if (11..=14).contains(&m100) {
-        "треков"
-    } else if m10 == 1 {
-        "трек"
-    } else if (2..=4).contains(&m10) {
-        "трека"
-    } else {
-        "треков"
-    };
-    format!("{} {}", n, word)
-}
-
-/// Exact 1:1 Home View ported line-for-line from `src/views/home_view.tsx` + `src/styles/global.css`
+/// Exact 1:1 Home View ported from `src/views/home_view.tsx`
 pub fn show_home_view(
     ui: &mut Ui,
     state: &mut AppState,
@@ -60,9 +50,11 @@ pub fn show_home_view(
         }
     }
 
-    // ── 1. `.wave-hero` (flat `var(--bg-surface)`, 1px border, top specular) ─
+    let time = ui.ctx().input(|i| i.time) as f32;
+
+    // ── 1. `.wave-hero` card with 2 decorative background Bezier curves ──────
     let hero_w = ui.available_width();
-    let hero_h_px = if active_tags.is_empty() { 184.0 } else { 208.0 };
+    let hero_h_px = if active_tags.is_empty() { 186.0 } else { 212.0 };
     let (hero_r, hero_resp) = ui.allocate_exact_size(Vec2::new(hero_w, hero_h_px), Sense::hover());
     let hero_h = MotionSpec::animate_bool(
         ui,
@@ -71,13 +63,18 @@ pub fn show_home_view(
         MotionPreset::InteractivePress,
     );
 
+    let wave_audio = if state.is_wave_active && state.playback.is_playing {
+        state.playback.audio_level
+    } else {
+        0.0
+    };
     paint_wave_hero_shader(
         ui.painter(),
         hero_r,
         shaders,
-        0.0,
+        time,
         RadiusToken::Lg.px(),
-        0.0,
+        wave_audio,
         colors.bg_surface,
         colors.accent,
         colors.accent2,
@@ -85,11 +82,43 @@ pub fn show_home_view(
         colors.is_light,
     );
 
-    // `.source-filter-bar.is-wave` (`padding-right: 26px; border-right: 1px solid var(--border-subtle)`)
+    // 2 subtle decorative Bezier curves in background (`home_view.tsx:136-152`)
+    {
+        let hero_clipped = ui.painter().with_clip_rect(hero_r);
+        let sx = |nx: f32| hero_r.left() + (nx / 340.0) * hero_r.width();
+        let sy = |ny: f32| hero_r.top() + (ny / 240.0) * hero_r.height();
+        hero_clipped.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            [
+                Pos2::new(sx(-20.0), sy(190.0)),
+                Pos2::new(sx(80.0), sy(110.0)),
+                Pos2::new(sx(170.0), sy(250.0)),
+                Pos2::new(sx(360.0), sy(120.0)),
+            ],
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(1.5_f32, with_alpha(colors.accent, 22)),
+        ));
+        hero_clipped.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            [
+                Pos2::new(sx(-20.0), sy(140.0)),
+                Pos2::new(sx(110.0), sy(60.0)),
+                Pos2::new(sx(210.0), sy(210.0)),
+                Pos2::new(sx(360.0), sy(70.0)),
+            ],
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(1.5_f32, with_alpha(colors.accent, 22)),
+        ));
+    }
+
+    // `.source-filter-bar.is-wave` on left: 4 platform pills (`Все`, `Яндекс Музыка`, `Spotify`, `SoundCloud`)
     let left_col_w = 202.0;
     let div_x = hero_r.left() + left_col_w;
     ui.painter().line_segment(
-        [Pos2::new(div_x, hero_r.top() + 24.0), Pos2::new(div_x, hero_r.bottom() - 24.0)],
+        [
+            Pos2::new(div_x, hero_r.top() + 24.0),
+            Pos2::new(div_x, hero_r.bottom() - 24.0),
+        ],
         Stroke::new(1.0_f32, colors.border),
     );
 
@@ -111,7 +140,10 @@ pub fn show_home_view(
         let icon_slot_w = if *id == "soundcloud" { 30.0 } else { 24.0 };
         let pill_w = icon_slot_w + 10.0 + galley.size().x + 4.0;
         let row_y = hero_r.top() + 22.0 + i as f32 * 36.0;
-        let pill_r = Rect::from_min_size(Pos2::new(hero_r.left() + 26.0, row_y), Vec2::new(pill_w, 32.0));
+        let pill_r = Rect::from_min_size(
+            Pos2::new(hero_r.left() + 26.0, row_y),
+            Vec2::new(pill_w, 32.0),
+        );
 
         let resp = ui.interact(pill_r, Id::new("wave_src").with(id), Sense::click());
         let ht = MotionSpec::animate_bool(
@@ -127,12 +159,7 @@ pub fn show_home_view(
             MotionPreset::FadeUp,
         );
 
-        // Exact CSS `.source-filter-pill`: `opacity: 0.6` -> `0.95` hover -> `1.0` active!
-        let opacity = if active {
-            1.0
-        } else {
-            0.60 + 0.35 * ht
-        };
+        let opacity = if active { 1.0 } else { 0.60 + 0.35 * ht };
         let alpha_u8 = (255.0 * opacity).round() as u8;
         let brand_tint = Color32::from_rgba_unmultiplied(255, 255, 255, alpha_u8);
         let text_col = if active {
@@ -181,7 +208,6 @@ pub fn show_home_view(
             text_col,
         );
 
-        // Exact `.source-filter-pill::after`: full button width `left: 0; right: 0`, `scaleX(0.3 -> 1.0)` from left, exact platform color!
         if active_t > 0.01 {
             let scale_x = 0.3 + 0.7 * active_t;
             let ul_w = pill_r.width() * scale_x;
@@ -196,35 +222,47 @@ pub fn show_home_view(
             );
         }
 
-        if resp.clicked() && !active {
+        if resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+            && !active
+        {
             clicked_source = Some(id.to_string());
         }
     }
 
     if let Some(new_src) = clicked_source {
         state.wave_settings.source = new_src;
-        // Exact match to App.tsx:3906 — if wave is active, restart immediately with new source!
         if state.is_wave_active {
             state.start_wave(false, backend);
         }
     }
 
-    // `.wave-controls` on right: `52x52` `.wave-play-btn` + `40px` `.wave-settings-btn` (`radius: 10px`)
+    // `.wave-controls` on right: `52x52` `.wave-play-btn` + `40px` `.wave-settings-btn`
     let settings_w = 166.0;
     let controls_total_w = 52.0 + 12.0 + settings_w;
     let right_x = (hero_r.right() - controls_total_w - 28.0).max(div_x + 220.0);
 
-    // `.wave-hero-content` in center
+    // `.wave-hero-content` in center: shimmer/crisp «Моя волна» title + dynamic subtitle + active filter chips
     let center_rect = Rect::from_min_max(
-        Pos2::new(div_x + 28.0, hero_r.top() + 34.0),
-        Pos2::new((right_x - 20.0).max(div_x + 180.0), hero_r.bottom() - 20.0),
+        Pos2::new(div_x + 28.0, hero_r.top() + 30.0),
+        Pos2::new(
+            (right_x - 20.0).max(div_x + 180.0),
+            hero_r.bottom() - 18.0,
+        ),
     );
     let mut center_ui = ui.new_child(egui::UiBuilder::new().max_rect(center_rect));
-    center_ui.label(FontRole::Hero.text("Моя волна", colors.text_primary));
+    let shimmer_pulse = ((time * 1.4).sin() * 0.5 + 0.5) * 0.16;
+    let title_col = blend(colors.text_primary, colors.accent, shimmer_pulse);
+    center_ui.label(FontRole::Hero.text("Моя волна", title_col));
     center_ui.add_space(6.0);
     let subtitle = match state.wave_settings.source.as_str() {
-        "spotify" => "Бесконечный поток из каталога Spotify — похожие артисты, мировые релизы и хиты",
-        "soundcloud" => "Бесконечный поток SoundCloud — андеграунд, ремиксы и треки, которых нет в ЯМ",
+        "spotify" => {
+            "Бесконечный поток из каталога Spotify — похожие артисты, мировые релизы и хиты"
+        }
+        "soundcloud" => {
+            "Бесконечный поток SoundCloud — андеграунд, ремиксы и треки, которых нет в ЯМ"
+        }
         "yandex" => {
             if state.yandex_authorized {
                 "Бесконечный поток Яндекс Музыки — подбирает треки по одному без повторов"
@@ -248,18 +286,18 @@ pub fn show_home_view(
             ui.spacing_mut().item_spacing = Vec2::splat(8.0);
             for tag in &active_tags {
                 egui::Frame::NONE
-                    .fill(colors.bg_elevated)
-                    .stroke(Stroke::new(1.0_f32, colors.border))
-                    .corner_radius(CornerRadius::same(6))
+                    .fill(with_alpha(colors.accent, 26))
+                    .stroke(Stroke::new(1.0_f32, with_alpha(colors.accent, 85)))
+                    .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
-                        ui.label(FontRole::Caption.text(tag, colors.text_secondary));
+                        ui.label(FontRole::Caption.text(tag, colors.text_primary));
                     });
             }
         });
     }
 
-    // `.wave-play-btn` (`52x52px`)
+    // `.wave-play-btn` (`52x52px`) with orbiting spinning dot when `state.wave_loading`
     let play_center = Pos2::new(right_x + 26.0, hero_r.center().y);
     let play_r = Rect::from_center_size(play_center, Vec2::splat(52.0));
     let play_resp = ui.interact(play_r, Id::new("wave_hero_play"), Sense::click());
@@ -280,10 +318,42 @@ pub fn show_home_view(
     draw_icon(
         ui.painter(),
         play_r.shrink(15.0),
-        if is_wave_playing { Icon::Pause } else { Icon::Play },
+        if is_wave_playing {
+            Icon::Pause
+        } else {
+            Icon::Play
+        },
         colors.contrast_btn_fg,
     );
-    if play_resp.clicked() && !state.wave_loading {
+
+    if state.wave_loading {
+        // Orbiting ring + spinning dot around 52px circle
+        let orbit_r = 28.5;
+        ui.painter().circle_stroke(
+            play_center,
+            orbit_r,
+            Stroke::new(1.5_f32, with_alpha(colors.accent, 65)),
+        );
+        let angle = time * 4.8;
+        let dot_pos = Pos2::new(
+            play_center.x + angle.cos() * orbit_r,
+            play_center.y + angle.sin() * orbit_r,
+        );
+        let trail_pos = Pos2::new(
+            play_center.x + (angle - 0.35).cos() * orbit_r,
+            play_center.y + (angle - 0.35).sin() * orbit_r,
+        );
+        ui.painter()
+            .circle_filled(trail_pos, 2.5, with_alpha(colors.accent, 130));
+        ui.painter().circle_filled(dot_pos, 4.0, colors.accent);
+        ui.ctx().request_repaint();
+    }
+
+    if play_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+        && !state.wave_loading
+    {
         if state.is_wave_active && state.current_track.is_some() {
             state.toggle_play_pause(backend);
         } else {
@@ -316,7 +386,10 @@ pub fn show_home_view(
     );
     draw_icon(
         ui.painter(),
-        Rect::from_center_size(Pos2::new(cfg_r.left() + 22.0, cfg_r.center().y), Vec2::splat(15.0)),
+        Rect::from_center_size(
+            Pos2::new(cfg_r.left() + 22.0, cfg_r.center().y),
+            Vec2::splat(15.0),
+        ),
         Icon::Sliders,
         colors.text_primary,
     );
@@ -327,12 +400,15 @@ pub fn show_home_view(
         FontId::proportional(13.5),
         colors.text_primary,
     );
-    if cfg_resp.clicked() {
+    if cfg_resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
         state.open_overlay(ActiveOverlay::WaveModal);
     }
 
     // ── 2. Wave Loading Box OR «Сейчас в потоке волны» (`home_view.tsx:215-318`) ──
-    if state.wave_loading {
+    if state.wave_loading && state.current_track.is_none() {
         ui.add_space(24.0);
         egui::Frame::NONE
             .fill(colors.bg_surface)
@@ -353,10 +429,13 @@ pub fn show_home_view(
     } else if state.is_wave_active {
         if let Some(cur) = state.current_track.clone() {
             ui.add_space(24.0);
-            ui.label(FontRole::Section.text("Сейчас в потоке волны", colors.text_primary));
+            ui.label(FontRole::Section.text(
+                "Сейчас в потоке волны",
+                colors.text_primary,
+            ));
             ui.add_space(10.0);
 
-            let next_wave = state.queue.get(state.queue_index + 1).cloned();
+            let next_wave = state.next_wave_track().cloned();
             let cols = if next_wave.is_some() && ui.available_width() > 620.0 {
                 2
             } else {
@@ -418,35 +497,60 @@ pub fn show_home_view(
                     &cur,
                     colors.text_muted,
                 );
+                let art_x1 = clip1.left() + bw1 + 6.0;
+                let art_resp1 = ui.interact(
+                    Rect::from_min_max(
+                        Pos2::new(art_x1, r1.top() + 46.0),
+                        Pos2::new(clip1.right(), r1.bottom() - 4.0),
+                    ),
+                    Id::new("wave_now_artist"),
+                    Sense::click(),
+                );
                 p1.text(
-                    Pos2::new(clip1.left() + bw1 + 6.0, r1.top() + 55.0),
+                    Pos2::new(art_x1, r1.top() + 55.0),
                     Align2::LEFT_CENTER,
                     &cur.artist,
                     FontRole::Caption.font_id(),
-                    colors.text_secondary,
+                    if art_resp1.hovered() {
+                        colors.text_primary
+                    } else {
+                        colors.text_secondary
+                    },
                 );
+                if art_resp1.clicked() {
+                    state.navigate(
+                        NavTab::Artist {
+                            name: cur.artist.clone(),
+                            id: cur.artist_id.clone(),
+                        },
+                        backend,
+                    );
+                }
 
-                let dis_r =
-                    Rect::from_center_size(Pos2::new(r1.right() - 24.0, r1.center().y), Vec2::splat(30.0));
+                let dis_r = Rect::from_center_size(
+                    Pos2::new(r1.right() - 24.0, r1.center().y),
+                    Vec2::splat(30.0),
+                );
                 let dis_resp = ui.interact(dis_r, Id::new("wave_now_dislike"), Sense::click());
                 draw_icon(
                     ui.painter(),
                     dis_r.shrink(7.5),
                     Icon::ThumbsDown,
                     if dis_resp.hovered() {
-                        colors.text_primary
+                        colors.danger
                     } else {
                         colors.text_muted
                     },
                 );
                 if dis_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Не нравится — убрать из Моей волны")
                     .clicked()
                 {
                     state.dislike_track(cur.clone(), backend);
                 }
 
-                // Card 2: ДАЛЕЕ В ВОЛНЕ + SkipForward
+                // Card 2: ДАЛЕЕ В ВОЛНЕ (clickable to skip to next!)
                 if let Some(nxt) = next_wave {
                     let (r2, resp2) = ui.allocate_exact_size(Vec2::new(cw, 74.0), Sense::click());
                     let ht2 = MotionSpec::animate_bool(
@@ -466,7 +570,8 @@ pub fn show_home_view(
                         BorderKind::Glow.stroke(colors, ht2),
                         egui::StrokeKind::Inside,
                     );
-                    let cov2 = Rect::from_min_size(r2.min + Vec2::new(10.0, 11.0), Vec2::splat(52.0));
+                    let cov2 =
+                        Rect::from_min_size(r2.min + Vec2::new(10.0, 11.0), Vec2::splat(52.0));
                     draw_cover_art(
                         ui,
                         cov2,
@@ -515,11 +620,22 @@ pub fn show_home_view(
                     );
                     draw_icon(
                         ui.painter(),
-                        Rect::from_center_size(Pos2::new(r2.right() - 24.0, r2.center().y), Vec2::splat(16.0)),
+                        Rect::from_center_size(
+                            Pos2::new(r2.right() - 24.0, r2.center().y),
+                            Vec2::splat(16.0),
+                        ),
                         Icon::Next,
-                        colors.text_muted,
+                        if resp2.hovered() {
+                            colors.text_primary
+                        } else {
+                            colors.text_muted
+                        },
                     );
-                    if resp2.on_hover_text("Переключить на следующий трек волны").clicked() {
+                    if resp2
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Переключить на следующий трек волны")
+                        .clicked()
+                    {
                         state.play_next(false, backend);
                     }
                 }
@@ -527,13 +643,79 @@ pub fn show_home_view(
         }
     }
 
-    // ── 3. «Недавно слушали» (`home_view.tsx:341-380`) ──────────────────────
+    // ── 2b. Empty Library Welcome Card (`home_view.tsx:319-339`) ─────────────
+    let is_empty_onboarding = !state.wave_loading
+        && state.tracks.is_empty()
+        && state.favorite_ids.is_empty()
+        && state.recent_tracks.is_empty()
+        && !state.is_wave_active
+        && !state.yandex_authorized;
+    if is_empty_onboarding {
+        ui.add_space(24.0);
+        egui::Frame::NONE
+            .fill(colors.bg_surface)
+            .stroke(Stroke::new(1.0_f32, colors.border))
+            .corner_radius(RadiusToken::Lg.corner())
+            .inner_margin(egui::Margin::symmetric(24, 26))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                    draw_icon(ui.painter(), ic_r, Icon::Folder, colors.accent);
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("Медиатека пока пуста")
+                            .font(FontId::new(16.5, egui::FontFamily::Name("semibold".into())))
+                            .color(colors.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(FontRole::Caption.text(
+                        "Запусти «Мою волну» сверху или выбери папку с локальными треками на компьютере.",
+                        colors.text_secondary,
+                    ));
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        let total_btns_w = 212.0 + 12.0 + 218.0;
+                        let pad = ((ui.available_width() - total_btns_w) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        if accent_button(ui, "Войти через Яндекс ID", Some(Icon::LogIn), colors)
+                            .clicked()
+                        {
+                            state.settings_tab = SettingsTab::Account;
+                            state.open_overlay(ActiveOverlay::Settings);
+                        }
+                        if action_pill_button(
+                            ui,
+                            "empty_pick_folder",
+                            "Выбрать папку с музыкой",
+                            Some(Icon::Folder),
+                            false,
+                            colors,
+                        )
+                        .clicked()
+                        {
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_title("Выберите папку с музыкой")
+                                .pick_folder()
+                            {
+                                backend.scan_folder_async(folder.to_string_lossy().to_string());
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    // ── 3. «Недавно слушали» (up to 8 compact horizontal cards) ──────────────
     if !state.recent_tracks.is_empty() {
         ui.add_space(26.0);
         ui.horizontal(|ui| {
             let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::hover());
             draw_icon(ui.painter(), ic_r, Icon::Clock, colors.accent);
-            ui.label(FontRole::Section.text("Недавно слушали", colors.text_primary));
+            ui.label(FontRole::Section.text(
+                "Недавно слушали",
+                colors.text_primary,
+            ));
         });
         ui.add_space(10.0);
 
@@ -552,8 +734,8 @@ pub fn show_home_view(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(gap);
             for track in &recent {
-                let is_cur = state.current_track.as_ref().map(|t| t.id.as_str())
-                    == Some(track.id.as_str());
+                let is_cur =
+                    state.current_track.as_ref().map(|t| t.id.as_str()) == Some(track.id.as_str());
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, 66.0), Sense::click());
                 let ht = MotionSpec::animate_bool(
                     ui,
@@ -599,7 +781,11 @@ pub fn show_home_view(
                     Align2::LEFT_CENTER,
                     &track.title,
                     FontRole::Card.font_id(),
-                    colors.text_primary,
+                    if is_cur {
+                        colors.accent
+                    } else {
+                        colors.text_primary
+                    },
                 );
                 p.text(
                     Pos2::new(clip.left(), rect.top() + 43.0),
@@ -609,45 +795,61 @@ pub fn show_home_view(
                     colors.text_secondary,
                 );
 
-                if resp.clicked() {
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     if is_cur {
                         state.toggle_play_pause(backend);
                     } else {
                         state.is_wave_active = false;
-                        state.play_track_in_queue(track.clone(), Some(recent.clone()), false, backend);
+                        state.play_track_in_queue(
+                            track.clone(),
+                            Some(recent.clone()),
+                            false,
+                            backend,
+                        );
                     }
                 }
             }
         });
     }
 
-    // ── 4. «Плейлисты для тебя» (`home_view.tsx:382-436`) ───────────────────
+    // ── 4. «Плейлисты для тебя» (`state.daily_mix` «Плейлист дня» + `state.curated_playlists`) ──
     ui.add_space(26.0);
     ui.horizontal(|ui| {
         let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::hover());
         draw_icon(ui.painter(), ic_r, Icon::Sparkles, colors.accent);
-        ui.label(FontRole::Section.text("Плейлисты для тебя", colors.text_primary));
+        ui.label(FontRole::Section.text(
+            "Плейлисты для тебя",
+            colors.text_primary,
+        ));
     });
     ui.add_space(10.0);
 
-    let mut cards = vec![state.daily_mix.clone()];
+    let mut daily_card = state.daily_mix.clone();
+    if daily_card.title == "Микс дня" || daily_card.title.trim().is_empty() {
+        daily_card.title = "Плейлист дня".to_string();
+    }
+    let mut cards = vec![daily_card];
     cards.extend(state.curated_playlists.clone());
 
     let avail_w = ui.available_width();
-    let cols = if avail_w > 1020.0 {
-        5
-    } else if avail_w > 780.0 {
+    let total_cards = cards.len().max(1);
+    let cols = if avail_w > 1040.0 {
+        total_cards.clamp(4, 5)
+    } else if avail_w > 760.0 {
         4
     } else {
         2
     };
     let gap = 12.0;
-    let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(150.0, 184.0);
-    let card_h = card_w + 50.0;
+    let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(150.0, 196.0);
+    let card_h = card_w + 52.0;
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(gap);
-        for pl in cards.iter().take(4) {
+        for pl in &cards {
             let (base_rect, resp) =
                 ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
             let ht = MotionSpec::animate_bool(
@@ -659,7 +861,8 @@ pub fn show_home_view(
             let rect = base_rect.translate(Vec2::new(0.0, -3.0 * ht));
 
             let bg = blend(colors.bg_elevated, colors.bg_surface, 0.25);
-            ui.painter().rect_filled(rect, RadiusToken::Md.corner(), bg);
+            ui.painter()
+                .rect_filled(rect, RadiusToken::Md.corner(), bg);
             ui.painter().rect_stroke(
                 rect,
                 RadiusToken::Md.corner(),
@@ -667,7 +870,8 @@ pub fn show_home_view(
                 egui::StrokeKind::Inside,
             );
 
-            let cov_r = Rect::from_min_size(rect.min + Vec2::new(9.0, 9.0), Vec2::splat(card_w - 18.0));
+            let cov_r =
+                Rect::from_min_size(rect.min + Vec2::new(9.0, 9.0), Vec2::splat(card_w - 18.0));
             draw_cover_art(
                 ui,
                 cov_r,
@@ -682,18 +886,16 @@ pub fn show_home_view(
                 colors,
             );
 
-            let badge_txt = match pl.cover_key.as_str() {
-                "daily" => "Для тебя",
-                "winter" => "Сезонный",
-                "viral" | "tiktok" => "Вирусное",
-                "night" => "Атмосфера",
-                _ => &pl.badge,
+            // Badge pill top-left
+            let badge_txt = if pl.is_daily {
+                "ДЛЯ ТЕБЯ"
+            } else {
+                pl.badge.as_str()
             };
-            let bg_galley = ui.painter().layout_no_wrap(
-                badge_txt.to_string(),
-                FontId::new(10.5, egui::FontFamily::Name("semibold".into())),
-                Color32::WHITE,
-            );
+            let badge_font = FontId::new(10.5, egui::FontFamily::Name("semibold".into()));
+            let bg_galley =
+                ui.painter()
+                    .layout_no_wrap(badge_txt.to_string(), badge_font.clone(), Color32::WHITE);
             let badge_r = Rect::from_min_size(
                 cov_r.min + Vec2::new(8.0, 8.0),
                 Vec2::new(bg_galley.size().x + 16.0, 22.0),
@@ -701,20 +903,26 @@ pub fn show_home_view(
             ui.painter().rect_filled(
                 badge_r,
                 CornerRadius::same(11),
-                Color32::from_rgba_unmultiplied(12, 12, 16, 195),
+                Color32::from_rgba_unmultiplied(12, 12, 16, 200),
+            );
+            ui.painter().rect_stroke(
+                badge_r,
+                CornerRadius::same(11),
+                Stroke::new(1.0_f32, with_alpha(Color32::WHITE, 26)),
+                egui::StrokeKind::Inside,
             );
             ui.painter().text(
                 badge_r.center(),
                 Align2::CENTER_CENTER,
                 badge_txt,
-                FontId::new(10.5, egui::FontFamily::Name("semibold".into())),
+                badge_font,
                 Color32::WHITE,
             );
 
-            // Compact circular Play button — clicking plays curated tracks immediately!
+            // Floating accent Play circle bottom-right
             let pb = Rect::from_center_size(
                 Pos2::new(cov_r.right() - 23.0, cov_r.bottom() - 23.0),
-                Vec2::splat(34.0),
+                Vec2::splat(36.0),
             );
             let pb_resp = ui.interact(pb, Id::new("cur_play").with(&pl.id), Sense::click());
             let pb_h = MotionSpec::animate_bool(
@@ -724,8 +932,8 @@ pub fn show_home_view(
                 MotionPreset::InteractivePress,
             );
             ui.painter()
-                .circle_filled(pb.center(), 17.0 * (1.0 + pb_h * 0.06), colors.accent);
-            draw_icon(ui.painter(), pb.shrink(10.0), Icon::Play, colors.accent_on);
+                .circle_filled(pb.center(), 18.0 * (1.0 + pb_h * 0.08), colors.accent);
+            draw_icon(ui.painter(), pb.shrink(10.5), Icon::Play, colors.accent_on);
 
             let clip = Rect::from_min_max(
                 Pos2::new(rect.left() + 10.0, cov_r.bottom() + 7.0),
@@ -733,44 +941,48 @@ pub fn show_home_view(
             );
             let p = ui.painter().with_clip_rect(clip);
             p.text(
-                Pos2::new(clip.left(), clip.top() + 9.0),
+                Pos2::new(clip.left(), clip.top() + 10.0),
                 Align2::LEFT_CENTER,
                 &pl.title,
                 FontRole::Card.font_id(),
                 colors.text_primary,
             );
             p.text(
-                Pos2::new(clip.left(), clip.top() + 27.0),
+                Pos2::new(clip.left(), clip.top() + 28.0),
                 Align2::LEFT_CENTER,
                 &pl.subtitle,
                 FontRole::Caption.font_id(),
                 colors.text_muted,
             );
 
-            if pb_resp.clicked() {
+            if pb_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
                 if let Some(first) = pl.tracks.first().cloned() {
                     state.is_wave_active = false;
                     state.play_track_in_queue(first, Some(pl.tracks.clone()), false, backend);
                 }
-            } else if resp.clicked() {
+            } else if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
                 state.navigate(NavTab::Curated(pl.id.clone()), backend);
             }
         }
     });
 
-    // ── 5. «Исполнители» & «Альбомы» derived from library/favorites (`home_view.tsx:438-496`) ──
-    let mut artist_map: BTreeMap<String, (String, Option<String>, Option<String>, usize, usize)> =
+    // ── 5. «Исполнители» & «Альбомы» (deterministic BTreeMap, zero HashMap!) ─
+    // Artist map: key = lowercase name -> (display_name, artist_id, cover_url, count)
+    let mut artist_map: BTreeMap<String, (String, Option<String>, Option<String>, usize)> =
         BTreeMap::new();
+    // Album map: key = lowercase album -> (album_title, artist_name, cover_url, count)
     let mut album_map: BTreeMap<String, (String, String, Option<String>, usize)> = BTreeMap::new();
-    for (seq, tr) in state
-        .tracks
-        .iter()
-        .chain(state.favorite_online.iter())
-        .enumerate()
-    {
+
+    for tr in state.tracks.iter().chain(state.favorite_online.iter()) {
         let primary = tr
             .artist
-            .split(',')
+            .split(&[',', ';'][..])
             .next()
             .unwrap_or(&tr.artist)
             .trim()
@@ -778,6 +990,7 @@ pub fn show_home_view(
         if !primary.is_empty()
             && primary != "Неизвестный исполнитель"
             && primary != "Локальный исполнитель"
+            && !primary.eq_ignore_ascii_case("unknown artist")
         {
             let key = primary.to_lowercase();
             let entry = artist_map.entry(key).or_insert_with(|| {
@@ -786,10 +999,12 @@ pub fn show_home_view(
                     tr.artist_id.clone(),
                     tr.cover_url.clone(),
                     0,
-                    seq,
                 )
             });
             entry.3 += 1;
+            if entry.1.is_none() && tr.artist_id.is_some() {
+                entry.1 = tr.artist_id.clone();
+            }
             if entry.2.is_none() && tr.cover_url.is_some() {
                 entry.2 = tr.cover_url.clone();
             }
@@ -798,14 +1013,30 @@ pub fn show_home_view(
         let alb = tr.album.trim();
         if !alb.is_empty() && alb != "Яндекс Музыка" && alb != "Локальная медиатека" {
             let akey = alb.to_lowercase();
-            album_map
-                .entry(akey)
-                .or_insert_with(|| (alb.to_string(), primary.clone(), tr.cover_url.clone(), seq));
+            let aentry = album_map.entry(akey).or_insert_with(|| {
+                (
+                    alb.to_string(),
+                    if primary.is_empty() {
+                        tr.artist.clone()
+                    } else {
+                        primary.clone()
+                    },
+                    tr.cover_url.clone(),
+                    0,
+                )
+            });
+            aentry.3 += 1;
+            if aentry.2.is_none() && tr.cover_url.is_some() {
+                aentry.2 = tr.cover_url.clone();
+            }
         }
     }
 
-    let mut home_artists: Vec<_> = artist_map.into_values().collect();
-    home_artists.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.4.cmp(&b.4)));
+    // Sort artists deterministically: count DESC, then lowercase name ASC
+    let mut home_artists: Vec<(String, (String, Option<String>, Option<String>, usize))> =
+        artist_map.into_iter().collect();
+    home_artists.sort_by(|(ka, va), (kb, vb)| vb.3.cmp(&va.3).then_with(|| ka.cmp(kb)));
+
     if !home_artists.is_empty() {
         ui.add_space(26.0);
         ui.label(FontRole::Section.text("Исполнители", colors.text_primary));
@@ -815,7 +1046,7 @@ pub fn show_home_view(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    for (name, aid, cov, count, _) in home_artists.into_iter().take(12) {
+                    for (_key, (name, aid, cov, count)) in home_artists.into_iter().take(12) {
                         let (r, resp) =
                             ui.allocate_exact_size(Vec2::new(138.0, 178.0), Sense::click());
                         let ht = MotionSpec::animate_bool(
@@ -869,7 +1100,10 @@ pub fn show_home_view(
                             FontRole::Micro.font_id(),
                             colors.text_muted,
                         );
-                        if resp.clicked() {
+                        if resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             state.navigate(NavTab::Artist { name, id: aid }, backend);
                         }
                     }
@@ -877,8 +1111,11 @@ pub fn show_home_view(
             });
     }
 
-    let mut home_albums: Vec<_> = album_map.into_values().collect();
-    home_albums.sort_by_key(|a| a.3);
+    // Sort albums deterministically: count DESC, then lowercase album name ASC
+    let mut home_albums: Vec<(String, (String, String, Option<String>, usize))> =
+        album_map.into_iter().collect();
+    home_albums.sort_by(|(ka, va), (kb, vb)| vb.3.cmp(&va.3).then_with(|| ka.cmp(kb)));
+
     if !home_albums.is_empty() {
         ui.add_space(26.0);
         ui.label(FontRole::Section.text("Альбомы", colors.text_primary));
@@ -888,7 +1125,9 @@ pub fn show_home_view(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
-                    for (alb_name, art_name, cov, _) in home_albums.into_iter().take(12) {
+                    for (_key, (alb_name, art_name, cov, _count)) in
+                        home_albums.into_iter().take(12)
+                    {
                         let (r, resp) =
                             ui.allocate_exact_size(Vec2::new(146.0, 190.0), Sense::click());
                         let ht = MotionSpec::animate_bool(
@@ -942,7 +1181,10 @@ pub fn show_home_view(
                             FontRole::Micro.font_id(),
                             colors.text_muted,
                         );
-                        if resp.clicked() {
+                        if resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             state.navigate(
                                 NavTab::Album {
                                     name: alb_name,
@@ -957,7 +1199,7 @@ pub fn show_home_view(
             });
     }
 
-    // ── 6. «Локальная коллекция (N)» (`home_view.tsx:498-525`) ──────────────
+    // ── 6. «Локальная коллекция (N)» (`INITIAL_RENDER_LIMIT = 40`, `+40` Показать ещё) ──
     if !state.tracks.is_empty() {
         ui.add_space(28.0);
         ui.label(FontRole::Section.text(
@@ -965,32 +1207,20 @@ pub fn show_home_view(
             colors.text_primary,
         ));
         ui.add_space(10.0);
-        let limit = state.home_render_limit.min(state.tracks.len());
-        let visible: Vec<_> = state.tracks[..limit].to_vec();
+        let eff_limit = state
+            .home_render_limit
+            .max(INITIAL_RENDER_LIMIT)
+            .min(state.tracks.len());
+        let visible: Vec<_> = state.tracks[..eff_limit].to_vec();
         render_track_list(ui, &visible, false, None, state, backend, images, colors);
-        if state.tracks.len() > limit {
-            ui.add_space(14.0);
-            ui.vertical_centered(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(FontRole::Caption.text(
-                            format!("Показать ещё ({})", state.tracks.len() - limit),
-                            colors.text_primary,
-                        ))
-                        .fill(colors.bg_elevated)
-                        .corner_radius(CornerRadius::same(10))
-                        .min_size(Vec2::new(170.0, 36.0)),
-                    )
-                    .clicked()
-                {
-                    state.home_render_limit += 40;
-                }
-            });
+        let remaining = state.tracks.len().saturating_sub(eff_limit);
+        if show_load_more_button(ui, remaining, colors) {
+            state.home_render_limit = state.home_render_limit.max(INITIAL_RENDER_LIMIT) + 40;
         }
     }
 }
 
-/// Shared 5-column Track Table renderer used across all views
+/// Shared 5-column Track Table renderer used across all views (exact signature preserved!)
 pub fn render_track_list(
     ui: &mut Ui,
     list: &[TrackItem],

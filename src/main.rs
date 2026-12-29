@@ -11,22 +11,28 @@ pub use backend::{
     scanner, sync, updater,
 };
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::time::Duration;
 
 use backend::Backend;
 use events::{BackendEvent, EventBus};
 use ui::AbyssApp;
 
-fn load_window_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(ui::images::APP_ICON_BYTES)
-        .ok()?
-        .to_rgba8();
-    let (w, h) = img.dimensions();
-    Some(egui::IconData {
-        rgba: img.into_raw(),
-        width: w,
-        height: h,
-    })
+const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47829";
+
+#[cfg(target_os = "windows")]
+fn set_windows_aumid() {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+    }
+
+    let wide: Vec<u16> = "com.abyssmusic.player\0".encode_utf16().collect();
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -81,7 +87,49 @@ fn init_tray_icon(bus: EventBus) -> Option<tray_icon::TrayIcon> {
 }
 
 fn main() {
+    let single_instance_listener = match TcpListener::bind(SINGLE_INSTANCE_ADDR) {
+        Ok(listener) => listener,
+        Err(_) => {
+            if let Ok(addr) = SINGLE_INSTANCE_ADDR.parse::<SocketAddr>() {
+                if let Ok(mut stream) =
+                    TcpStream::connect_timeout(&addr, Duration::from_millis(500))
+                {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+                    let _ = stream.write_all(b"ABYSS_MUSIC_SHOW_V1\n");
+                    let _ = stream.flush();
+                    let mut ack = [0u8; 16];
+                    let _ = stream.read(&mut ack);
+                }
+            }
+            std::process::exit(0);
+        }
+    };
+
+    #[cfg(target_os = "windows")]
+    set_windows_aumid();
+
     let (bus, events_rx) = EventBus::new();
+
+    {
+        let bus_si = bus.clone();
+        std::thread::spawn(move || {
+            for mut stream in single_instance_listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+                let mut buf = [0u8; 64];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                if buf[..n].starts_with(b"ABYSS_MUSIC_SHOW_V1") {
+                    let _ = stream.write_all(b"ABYSS_OK\n");
+                    let _ = stream.flush();
+                    drop(stream);
+                    bus_si.send(BackendEvent::TrayShow);
+                }
+            }
+        });
+    }
 
     #[cfg(target_os = "windows")]
     let _tray_guard = init_tray_icon(bus.clone());
@@ -97,11 +145,12 @@ fn main() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Abyss Music Reloaded")
         .with_inner_size([1160.0, 740.0])
-        .with_min_inner_size([640.0, 460.0])
+        .with_min_inner_size([420.0, 460.0])
         .with_decorations(false)
         .with_transparent(false);
 
-    if let Some(icon) = load_window_icon() {
+    let saved_icon = backend.get_setting("app_icon");
+    if let Some(icon) = Backend::load_app_icon_data(saved_icon.as_deref().unwrap_or("silver")) {
         viewport = viewport.with_icon(Arc::new(icon));
     }
 

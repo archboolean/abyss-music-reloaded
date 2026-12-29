@@ -68,8 +68,8 @@ pub enum BrandIcon {
 
 fn lucide_svg(icon: Icon) -> &'static str {
     match icon {
-        Icon::Play => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#FFFFFF"><path d="M7.2 4.6c-.8-.48-1.7.1-1.7 1.03v12.74c0 .93.9 1.51 1.7 1.03l10.85-6.37c.78-.46.78-1.6 0-2.06L7.2 4.6Z"/></svg>"##,
-        Icon::Pause => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#FFFFFF"><rect x="6" y="4.5" width="4.2" height="15" rx="1.4"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.4"/></svg>"##,
+        Icon::Play => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#FFFFFF"><path d="M6.2 3.8c-.9-.54-2.0.12-2.0 1.18v14.04c0 1.06 1.1 1.72 2.0 1.18l12.2-7.02c.9-.52.9-1.84 0-2.36L6.2 3.8Z"/></svg>"##,
+        Icon::Pause => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#FFFFFF"><rect x="5.5" y="4.25" width="5.2" height="15.5" rx="1.6"/><rect x="13.3" y="4.25" width="5.2" height="15.5" rx="1.6"/></svg>"##,
         Icon::Next => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 5 16 12 6 19 6 5"/><line x1="18.5" y1="5.5" x2="18.5" y2="18.5"/></svg>"##,
         Icon::Prev => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polygon points="18 19 8 12 18 5 18 19"/><line x1="5.5" y1="18.5" x2="5.5" y2="5.5"/></svg>"##,
         Icon::Heart => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>"##,

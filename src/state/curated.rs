@@ -1,3 +1,6 @@
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::Deserialize;
 
 use crate::backend::models::TrackItem;
@@ -81,12 +84,11 @@ fn url_encode_simple(s: &str) -> String {
     out
 }
 
-pub fn load_bundled_curated_playlists() -> Vec<CuratedPlaylist> {
+pub fn parse_curated_playlists_json(json_str: &str) -> Vec<CuratedPlaylist> {
     let parsed: Vec<RawPlaylistSpec> =
-        if let Ok(file) = serde_json::from_str::<RawPlaylistsFile>(BUNDLED_PLAYLISTS_JSON) {
+        if let Ok(file) = serde_json::from_str::<RawPlaylistsFile>(json_str) {
             file.playlists
-        } else if let Ok(list) = serde_json::from_str::<Vec<RawPlaylistSpec>>(BUNDLED_PLAYLISTS_JSON)
-        {
+        } else if let Ok(list) = serde_json::from_str::<Vec<RawPlaylistSpec>>(json_str) {
             list
         } else {
             Vec::new()
@@ -94,11 +96,18 @@ pub fn load_bundled_curated_playlists() -> Vec<CuratedPlaylist> {
 
     parsed
         .into_iter()
+        .filter(|spec| {
+            !spec.id.trim().is_empty()
+                && !spec.title.trim().is_empty()
+                && !spec.tracks.is_empty()
+        })
         .map(|spec| {
-            let slug = spec.id.clone();
-            let tracks = spec
+            let slug = spec.id.trim().to_string();
+            let title_clean = spec.title.trim().to_string();
+            let tracks: Vec<TrackItem> = spec
                 .tracks
                 .into_iter()
+                .filter(|t| !t.artist.trim().is_empty() && !t.title.trim().is_empty())
                 .map(|t| {
                     let artist = t.artist.trim().to_string();
                     let title = t.title.trim().to_string();
@@ -110,7 +119,8 @@ pub fn load_bundled_curated_playlists() -> Vec<CuratedPlaylist> {
                     ));
                     let audio_url = t
                         .audio_url
-                        .filter(|u| !u.trim().is_empty())
+                        .map(|u| u.trim().to_string())
+                        .filter(|u| !u.is_empty())
                         .unwrap_or_else(|| {
                             format!(
                                 "sp://track/{}?a={}&t={}&d={}",
@@ -122,9 +132,10 @@ pub fn load_bundled_curated_playlists() -> Vec<CuratedPlaylist> {
                         });
                     let id = t
                         .id
-                        .filter(|i| !i.trim().is_empty())
+                        .map(|i| i.trim().to_string())
+                        .filter(|i| !i.is_empty())
                         .unwrap_or_else(|| format!("cur-{}-{}", slug, num_id));
-                    let origin = t.origin_source.unwrap_or_else(|| {
+                    let raw_origin = t.origin_source.unwrap_or_else(|| {
                         if audio_url.starts_with("ym://") {
                             "yandex".to_string()
                         } else if audio_url.starts_with("sc://") {
@@ -133,39 +144,149 @@ pub fn load_bundled_curated_playlists() -> Vec<CuratedPlaylist> {
                             "spotify".to_string()
                         }
                     });
-                    let source_type = t.source_type.unwrap_or_else(|| origin.clone());
+                    let origin = match raw_origin.as_str() {
+                        "yandex" | "spotify" | "soundcloud" | "local" => raw_origin,
+                        _ => "spotify".to_string(),
+                    };
+                    let raw_source = t.source_type.unwrap_or_else(|| origin.clone());
+                    let source_type = match raw_source.as_str() {
+                        "yandex" | "spotify" | "soundcloud" | "local" => raw_source,
+                        _ => origin.clone(),
+                    };
+                    let primary_artist = artist
+                        .split(',')
+                        .next()
+                        .unwrap_or(&artist)
+                        .trim()
+                        .to_string();
                     TrackItem {
                         id,
                         title,
                         artist,
-                        album: t.album.unwrap_or_else(|| spec.title.clone()),
+                        album: t
+                            .album
+                            .map(|a| a.trim().to_string())
+                            .filter(|a| !a.is_empty())
+                            .unwrap_or_else(|| "Подборка Abyss".to_string()),
                         duration_seconds: dur,
                         source_type,
                         audio_url,
-                        cover_url: t.cover_url,
+                        cover_url: t
+                            .cover_url
+                            .map(|c| c.trim().to_string())
+                            .filter(|c| !c.is_empty()),
                         is_favorite: false,
                         favorited_at: None,
-                        artist_id: None,
+                        artist_id: Some(format!("sp-artist-name:{}", primary_artist)),
                         origin_source: Some(origin),
                         is_explicit: false,
                     }
                 })
                 .collect();
 
+            let subtitle = spec
+                .subtitle
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Подборка Abyss Music".to_string());
+            let description = spec
+                .description
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| subtitle.clone());
+            let cover_url = spec
+                .cover_url
+                .map(|u| u.trim().to_string())
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+
             CuratedPlaylist {
-                id: spec.id,
-                title: spec.title,
-                subtitle: spec.subtitle.unwrap_or_else(|| "Подборка Abyss".to_string()),
-                description: spec.description.unwrap_or_default(),
-                badge: spec.badge.unwrap_or_else(|| "ПОДБОРКА".to_string()),
-                cover_key: spec.cover_key.unwrap_or_else(|| "winter".to_string()),
-                cover_url: spec.cover_url,
-                accent_hex: spec.accent.unwrap_or_else(|| "#a855f7".to_string()),
+                id: slug,
+                title: title_clean,
+                subtitle,
+                description,
+                badge: spec
+                    .badge
+                    .map(|b| b.trim().to_string())
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| "Подборка".to_string()),
+                cover_key: spec
+                    .cover_key
+                    .map(|k| k.trim().to_lowercase())
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or_else(|| "winter".to_string()),
+                cover_url,
+                accent_hex: spec
+                    .accent
+                    .map(|a| a.trim().to_string())
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or_else(|| "#a855f7".to_string()),
                 is_daily: false,
                 tracks,
             }
         })
+        .filter(|pl| !pl.tracks.is_empty())
         .collect()
+}
+
+pub fn load_bundled_curated_playlists() -> Vec<CuratedPlaylist> {
+    parse_curated_playlists_json(BUNDLED_PLAYLISTS_JSON)
+}
+
+fn strip_brackets_for_dedup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0i32;
+    for ch in raw.chars() {
+        match ch {
+            '(' | '[' => {
+                depth += 1;
+                out.push(' ');
+            }
+            ')' | ']' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                out.push(' ');
+            }
+            _ => {
+                if depth == 0 {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn norm_alnum(raw: &str) -> String {
+    raw.to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn track_dedup_key(t: &TrackItem) -> String {
+    let primary_art = t.artist.split(',').next().unwrap_or(&t.artist);
+    let art = norm_alnum(primary_art);
+    let ttl = norm_alnum(&strip_brackets_for_dedup(&t.title));
+    if !art.is_empty() && !ttl.is_empty() {
+        format!("{}|{}", ttl, art)
+    } else {
+        t.id.clone()
+    }
+}
+
+fn seeded_shuffle(mut arr: Vec<TrackItem>, seed_str: &str) -> Vec<TrackItem> {
+    if arr.len() <= 1 {
+        return arr;
+    }
+    let mut s = stable_hash_num(seed_str) as u32;
+    for i in (1..arr.len()).rev() {
+        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let j = (s as usize) % (i + 1);
+        arr.swap(i, j);
+    }
+    arr
 }
 
 pub fn build_daily_mix(
@@ -173,36 +294,101 @@ pub fn build_daily_mix(
     recent: &[TrackItem],
     curated: &[CuratedPlaylist],
 ) -> CuratedPlaylist {
-    let mut pool = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    build_daily_mix_seeded(favorites, recent, curated, 0)
+}
 
-    for t in favorites.iter().take(10).chain(recent.iter().take(10)) {
-        if seen.insert(t.id.clone()) {
-            pool.push(t.clone());
+pub fn build_daily_mix_seeded(
+    favorites: &[TrackItem],
+    recent: &[TrackItem],
+    curated: &[CuratedPlaylist],
+    salt: u64,
+) -> CuratedPlaylist {
+    let days = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0);
+    let date_seed = format!("{}:{}", days, salt);
+
+    let mut familiar_raw: Vec<TrackItem> = Vec::with_capacity(favorites.len() + recent.len());
+    familiar_raw.extend_from_slice(favorites);
+    familiar_raw.extend_from_slice(recent);
+    let familiar_pool = seeded_shuffle(familiar_raw, &format!("fam:{}", date_seed));
+
+    let fresh_raw: Vec<TrackItem> = curated
+        .iter()
+        .flat_map(|p| p.tracks.iter().cloned())
+        .collect();
+    let fresh_pool = seeded_shuffle(fresh_raw, &format!("fresh:{}", date_seed));
+
+    let target_len = 22usize;
+    let mut out: Vec<TrackItem> = Vec::with_capacity(target_len);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+
+    let try_push = |t: &TrackItem,
+                    max_per_artist: usize,
+                    out: &mut Vec<TrackItem>,
+                    seen: &mut HashSet<String>,
+                    artist_counts: &mut HashMap<String, usize>|
+     -> bool {
+        let key = track_dedup_key(t);
+        if seen.contains(&key) {
+            return false;
         }
-    }
-    for pl in curated {
-        for t in pl.tracks.iter().take(6) {
-            if pool.len() >= 24 {
+        let art = t
+            .artist
+            .split(',')
+            .next()
+            .unwrap_or(&t.artist)
+            .trim()
+            .to_lowercase();
+        let cnt = artist_counts.get(&art).copied().unwrap_or(0);
+        if cnt >= max_per_artist {
+            return false;
+        }
+        seen.insert(key);
+        artist_counts.insert(art, cnt + 1);
+        out.push(t.clone());
+        true
+    };
+
+    let mut f_idx = 0usize;
+    let mut d_idx = 0usize;
+
+    // Interleave: 1 familiar (~40%) -> 2 fresh discoveries (~60%), max 2 tracks per primary artist
+    while out.len() < target_len && (f_idx < familiar_pool.len() || d_idx < fresh_pool.len()) {
+        if f_idx < familiar_pool.len() && out.len() < target_len {
+            let mut added = false;
+            while f_idx < familiar_pool.len() && !added {
+                let candidate = &familiar_pool[f_idx];
+                f_idx += 1;
+                added = try_push(candidate, 2, &mut out, &mut seen, &mut artist_counts);
+            }
+        }
+        for _ in 0..2 {
+            if d_idx >= fresh_pool.len() || out.len() >= target_len {
                 break;
             }
-            if seen.insert(t.id.clone()) {
-                pool.push(t.clone());
+            let mut added = false;
+            while d_idx < fresh_pool.len() && !added {
+                let candidate = &fresh_pool[d_idx];
+                d_idx += 1;
+                added = try_push(candidate, 2, &mut out, &mut seen, &mut artist_counts);
             }
         }
     }
 
     CuratedPlaylist {
         id: "daily-mix".to_string(),
-        title: "Микс дня".to_string(),
-        subtitle: "Обновляется каждый день".to_string(),
-        description: "Персональный микс из ваших любимых треков, истории прослушиваний и актуальных хитов.".to_string(),
-        badge: "МИКС ДНЯ".to_string(),
+        title: "Плейлист дня".to_string(),
+        subtitle: "Собран для тебя • обновляется каждый день".to_string(),
+        description: "Персональная подборка на сегодня: твои любимые треки вперемешку со свежими рекомендациями, обновляется каждый день.".to_string(),
+        badge: "Для тебя".to_string(),
         cover_key: "daily".to_string(),
         cover_url: None,
         accent_hex: "#a855f7".to_string(),
         is_daily: true,
-        tracks: pool,
+        tracks: out,
     }
 }
 

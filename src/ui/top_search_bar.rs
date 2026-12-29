@@ -18,8 +18,9 @@ pub fn show_top_search_bar(
     colors: &AbyssColors,
 ) {
     let total_w = ui.available_width();
+    let is_narrow = total_w < 560.0;
     let right_btns_w = 42.0 * 2.0 + 10.0 * 2.0;
-    let search_w = (total_w - right_btns_w).max(200.0);
+    let search_w = (total_w - right_btns_w).max(120.0);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -49,17 +50,29 @@ pub fn show_top_search_bar(
         draw_icon(ui.painter(), ic_r, Icon::Search, colors.text_muted);
 
         // Actual text input positioned dead-center vertically inside 42px pill (child UI preserves horizontal cursor!)
+        let right_pad = if !state.search_query.is_empty() {
+            38.0
+        } else if is_narrow {
+            16.0
+        } else {
+            64.0
+        };
         let edit_rect = Rect::from_min_max(
             Pos2::new(bar_r.left() + 38.0, bar_r.center().y - 10.5),
-            Pos2::new(bar_r.right() - 64.0, bar_r.center().y + 11.5),
+            Pos2::new((bar_r.right() - right_pad).max(bar_r.left() + 60.0), bar_r.center().y + 11.5),
         );
         let mut query_edit = state.search_query.clone();
         let mut edit_child = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
+        let hint = if is_narrow {
+            "Поиск треков и артистов..."
+        } else {
+            "Поиск треков в Яндекс Музыке и локальной медиатеке..."
+        };
         let edit_resp = edit_child.add_sized(
             edit_rect.size(),
             egui::TextEdit::singleline(&mut query_edit)
                 .frame(false)
-                .hint_text("Поиск треков в Яндекс Музыке и локальной медиатеке...")
+                .hint_text(hint)
                 .font(FontId::proportional(13.5))
                 .text_color(colors.text_primary),
         );
@@ -102,7 +115,7 @@ pub fn show_top_search_bar(
                 state.search_artists.clear();
                 state.pending_search_query = None;
             }
-        } else {
+        } else if !is_narrow {
             let kbd_r = Rect::from_center_size(
                 Pos2::new(bar_r.right() - 34.0, bar_r.center().y),
                 Vec2::new(46.0, 22.0),

@@ -14,6 +14,7 @@ pub const fn hex(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// Exact 1:1 24 presets matching `src/shared/themes.ts`
 pub const THEME_PRESETS: &[ThemePreset] = &[
     ThemePreset { id: "obsidian", name: "Obsidian", accent: hex(0xff, 0xff, 0xff), accent2: hex(0x8e, 0x8e, 0x9e), bg_base: hex(0x09, 0x09, 0x0b), sidebar_top: hex(0x13, 0x13, 0x16) },
     ThemePreset { id: "abyss-violet", name: "Abyss Violet", accent: hex(0xa8, 0x55, 0xf7), accent2: hex(0x63, 0x66, 0xf1), bg_base: hex(0x0a, 0x08, 0x10), sidebar_top: hex(0x15, 0x11, 0x20) },
@@ -42,11 +43,159 @@ pub const THEME_PRESETS: &[ThemePreset] = &[
 ];
 
 pub fn preset_by_id(id: &str) -> ThemePreset {
+    let migrated = if id == "night-oled" { "obsidian" } else { id };
     THEME_PRESETS
         .iter()
         .copied()
-        .find(|t| t.id == id)
+        .find(|t| t.id == migrated)
         .unwrap_or(THEME_PRESETS[1])
+}
+
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let rn = r / 255.0;
+    let gn = g / 255.0;
+    let bn = b / 255.0;
+    let max = rn.max(gn).max(bn);
+    let min = rn.min(gn).min(bn);
+    let mut h = 0.0;
+    let mut s = 0.0;
+    let l = (max + min) * 0.5;
+    if (max - min).abs() > f32::EPSILON {
+        let d = max - min;
+        s = if l > 0.5 {
+            d / (2.0 - max - min)
+        } else {
+            d / (max + min)
+        };
+        if (max - rn).abs() <= f32::EPSILON {
+            h = (gn - bn) / d + if gn < bn { 6.0 } else { 0.0 };
+        } else if (max - gn).abs() <= f32::EPSILON {
+            h = (bn - rn) / d + 2.0;
+        } else {
+            h = (rn - gn) / d + 4.0;
+        }
+        h /= 6.0;
+    }
+    (h, s, l)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    if s <= 0.0 {
+        let v = l * 255.0;
+        return (v, v, v);
+    }
+    let hue2rgb = |p: f32, q: f32, mut t: f32| -> f32 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            return p + (q - p) * 6.0 * t;
+        }
+        if t < 0.5 {
+            return q;
+        }
+        if t < 2.0 / 3.0 {
+            return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        }
+        p
+    };
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    (
+        hue2rgb(p, q, h + 1.0 / 3.0) * 255.0,
+        hue2rgb(p, q, h) * 255.0,
+        hue2rgb(p, q, h - 1.0 / 3.0) * 255.0,
+    )
+}
+
+fn rgb_f32_to_color(r: f32, g: f32, b: f32) -> Color32 {
+    Color32::from_rgb(
+        r.round().clamp(0.0, 255.0) as u8,
+        g.round().clamp(0.0, 255.0) as u8,
+        b.round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn rel_lum_rgb(r: f32, g: f32, b: f32) -> f32 {
+    let ch = |v: f32| -> f32 {
+        let n = (v / 255.0).clamp(0.0, 1.0);
+        if n <= 0.03928 {
+            n / 12.92
+        } else {
+            ((n + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+}
+
+fn clamp_hsl_luminance_for_light(mut h: f32, s: f32, l: f32, orig: Color32) -> Color32 {
+    let deg = h * 360.0;
+    let hue_shifted = (46.0..=66.0).contains(&deg);
+    if hue_shifted {
+        h = 40.0 / 360.0;
+    }
+    let target_s = s.min(0.86);
+    let max_lum = 0.21;
+    if !hue_shifted
+        && (target_s - s).abs() < 1e-4
+        && rel_lum_rgb(orig.r() as f32, orig.g() as f32, orig.b() as f32) <= max_lum
+    {
+        return orig;
+    }
+    let (cr, cg, cb) = hsl_to_rgb(h, target_s, l);
+    if rel_lum_rgb(cr, cg, cb) <= max_lum {
+        return rgb_f32_to_color(cr, cg, cb);
+    }
+
+    let mut lo = 0.12_f32;
+    let mut hi = l;
+    for _ in 0..18 {
+        let mid = (lo + hi) * 0.5;
+        let (mr, mg, mb) = hsl_to_rgb(h, target_s, mid);
+        if rel_lum_rgb(mr, mg, mb) > max_lum {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let (fr, fg, fb) = hsl_to_rgb(h, target_s, lo);
+    rgb_f32_to_color(fr, fg, fb)
+}
+
+/// Exact 1:1 port of `getLightSafeAccent` from `src/utils/theme_color.ts`
+pub fn get_light_safe_accent(accent: Color32, fallback: Color32) -> Color32 {
+    let (h, s, l) = rgb_to_hsl(accent.r() as f32, accent.g() as f32, accent.b() as f32);
+    if s < 0.08 {
+        let (fh, fs, _) = rgb_to_hsl(fallback.r() as f32, fallback.g() as f32, fallback.b() as f32);
+        if fs >= 0.14 {
+            let seeded_s = fs.max(0.48).min(0.76);
+            let (sr, sg, sb) = hsl_to_rgb(fh, seeded_s, 0.42);
+            let seeded = rgb_f32_to_color(sr, sg, sb);
+            return clamp_hsl_luminance_for_light(fh, seeded_s, 0.42, seeded);
+        }
+        return if l > 0.72 {
+            hex(0x18, 0x18, 0x1b)
+        } else {
+            hex(0x3f, 0x3f, 0x46)
+        };
+    }
+    clamp_hsl_luminance_for_light(h, s, l, accent)
+}
+
+/// Exact 1:1 port of `computeAccentContrast` from `src/utils/theme_color.ts`
+pub fn compute_accent_contrast(accent: Color32) -> Color32 {
+    if rel_lum_rgb(accent.r() as f32, accent.g() as f32, accent.b() as f32) > 0.34 {
+        hex(0x09, 0x09, 0x0b)
+    } else {
+        hex(0xff, 0xff, 0xff)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,32 +224,18 @@ pub struct AbyssColors {
 
 impl AbyssColors {
     pub fn from_preset(preset: ThemePreset, is_light: bool) -> Self {
-        let luma = (preset.accent.r() as f32 * 0.299
-            + preset.accent.g() as f32 * 0.587
-            + preset.accent.b() as f32 * 0.114)
-            / 255.0;
-        let accent_on = if luma > 0.62 {
-            Color32::from_rgb(14, 14, 18)
-        } else {
-            Color32::WHITE
-        };
-
         if is_light {
-            let eff_accent = if luma > 0.78 {
-                blend(preset.accent, hex(0x18, 0x18, 0x24), 0.48)
-            } else {
-                preset.accent
-            };
-            let eff_luma = (eff_accent.r() as f32 * 0.299
-                + eff_accent.g() as f32 * 0.587
-                + eff_accent.b() as f32 * 0.114)
-                / 255.0;
+            let safe_accent = get_light_safe_accent(preset.accent, preset.accent2);
+            let safe_accent2 = get_light_safe_accent(preset.accent2, preset.accent);
+            let bg_base = blend(hex(0xf8, 0xf8, 0xfa), safe_accent, 0.045);
+            let bg_sidebar = blend(hex(0xf1, 0xf2, 0xf5), safe_accent, 0.09);
+            let bg_elevated = blend(hex(0xf0, 0xf1, 0xf4), safe_accent, 0.045);
             Self {
-                bg_base: hex(0xf8, 0xf8, 0xfa),
-                bg_sidebar: hex(0xf1, 0xf2, 0xf5),
+                bg_base,
+                bg_sidebar,
                 bg_surface: hex(0xff, 0xff, 0xff),
-                bg_elevated: hex(0xf0, 0xf1, 0xf4),
-                bg_glass: Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+                bg_elevated,
+                bg_glass: Color32::from_rgba_unmultiplied(255, 255, 255, 238),
                 bg_hover: Color32::from_rgba_unmultiplied(17, 17, 22, 13),
                 specular_top: Color32::from_rgba_unmultiplied(255, 255, 255, 220),
                 border: Color32::from_rgba_unmultiplied(17, 17, 22, 22),
@@ -108,13 +243,9 @@ impl AbyssColors {
                 text_primary: hex(0x14, 0x14, 0x17),
                 text_secondary: hex(0x52, 0x52, 0x5b),
                 text_muted: hex(0x71, 0x71, 0x7a),
-                accent: eff_accent,
-                accent2: preset.accent2,
-                accent_on: if eff_luma > 0.62 {
-                    Color32::from_rgb(14, 14, 18)
-                } else {
-                    Color32::WHITE
-                },
+                accent: safe_accent,
+                accent2: safe_accent2,
+                accent_on: compute_accent_contrast(safe_accent),
                 contrast_btn_bg: hex(0x14, 0x14, 0x17),
                 contrast_btn_fg: Color32::WHITE,
                 danger: hex(0xe1, 0x1d, 0x48),
@@ -122,28 +253,19 @@ impl AbyssColors {
                 is_light: true,
             }
         } else {
-            // Exact authentic theme palette matching original Abyss Music `src/shared/themes.ts`
+            // Exact authentic dark palette matching `src/shared/themes.ts` (zero gray washout!)
             let bg_base = preset.bg_base;
-            let bg_sidebar = blend(preset.sidebar_top, preset.bg_base, 0.28);
-            let bg_surface = blend(
-                blend(preset.bg_base, preset.sidebar_top, 0.65),
-                Color32::WHITE,
-                0.032,
-            );
-            let bg_elevated = blend(preset.sidebar_top, Color32::WHITE, 0.068);
-            let bg_glass = Color32::from_rgba_unmultiplied(
-                bg_surface.r(),
-                bg_surface.g(),
-                bg_surface.b(),
-                232,
-            );
+            let bg_sidebar = preset.sidebar_top;
+            let bg_surface = blend(preset.bg_base, preset.sidebar_top, 0.60);
+            let bg_elevated = blend(preset.sidebar_top, Color32::WHITE, 0.055);
+            let bg_glass = with_alpha(bg_surface, 244);
             let tinted_border = blend(
                 Color32::from_rgba_unmultiplied(255, 255, 255, 16),
                 Color32::from_rgba_unmultiplied(
                     preset.accent.r(),
                     preset.accent.g(),
                     preset.accent.b(),
-                    28,
+                    30,
                 ),
                 0.35,
             );
@@ -162,7 +284,7 @@ impl AbyssColors {
                 text_muted: hex(0x84, 0x84, 0x8e),
                 accent: preset.accent,
                 accent2: preset.accent2,
-                accent_on,
+                accent_on: compute_accent_contrast(preset.accent),
                 contrast_btn_bg: hex(0xf4, 0xf4, 0xf7),
                 contrast_btn_fg: hex(0x11, 0x11, 0x13),
                 danger: hex(0xf4, 0x3f, 0x5e),
@@ -265,36 +387,40 @@ pub fn load_bundled_fonts(ctx: &egui::Context) {
         egui::FontData::from_static(include_bytes!("../../assets/fonts/Geologica-800.ttf")).into(),
     );
 
+    let fallbacks: Vec<String> = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    let with_fallbacks = |primary: &str| -> Vec<String> {
+        let mut list = Vec::with_capacity(1 + fallbacks.len());
+        list.push(primary.to_owned());
+        list.extend(fallbacks.iter().cloned());
+        list
+    };
+
     fonts
         .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(0, "geologica_medium".to_owned());
+        .insert(egui::FontFamily::Proportional, with_fallbacks("geologica_medium"));
     fonts
         .families
-        .entry(egui::FontFamily::Name("regular".into()))
-        .or_default()
-        .push("geologica_regular".to_owned());
+        .insert(egui::FontFamily::Name("regular".into()), with_fallbacks("geologica_regular"));
     fonts
         .families
-        .entry(egui::FontFamily::Name("semibold".into()))
-        .or_default()
-        .push("geologica_semibold".to_owned());
+        .insert(egui::FontFamily::Name("medium".into()), with_fallbacks("geologica_medium"));
     fonts
         .families
-        .entry(egui::FontFamily::Name("bold".into()))
-        .or_default()
-        .push("geologica_bold".to_owned());
+        .insert(egui::FontFamily::Name("semibold".into()), with_fallbacks("geologica_semibold"));
     fonts
         .families
-        .entry(egui::FontFamily::Name("extrabold".into()))
-        .or_default()
-        .push("geologica_extrabold".to_owned());
+        .insert(egui::FontFamily::Name("bold".into()), with_fallbacks("geologica_bold"));
     fonts
         .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default()
-        .insert(0, "geologica_medium".to_owned());
+        .insert(egui::FontFamily::Name("extrabold".into()), with_fallbacks("geologica_extrabold"));
+    fonts
+        .families
+        .insert(egui::FontFamily::Monospace, with_fallbacks("geologica_medium"));
 
     ctx.set_fonts(fonts);
 }

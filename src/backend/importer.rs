@@ -5201,10 +5201,13 @@ pub fn wave_soundcloud(
             if providers::is_wave_track_disliked(&tr.id, &tr.artist, &tr.title) {
                 return;
             }
-            if !ignore_exclude
-                && (exclude_ids.contains(&tr.id)
-                    || providers::is_wave_track_seen(&tr.id, &tr.artist, &tr.title))
-            {
+            if !ignore_exclude {
+                if exclude_ids.contains(&tr.id)
+                    || providers::is_wave_track_seen(&tr.id, &tr.artist, &tr.title)
+                {
+                    return;
+                }
+            } else if providers::is_wave_track_in_cooldown(&tr.id, &tr.artist, &tr.title) {
                 return;
             }
             let canon = providers::canonical_wave_meta_key(&tr.artist, &tr.title);
@@ -5461,6 +5464,7 @@ pub fn wave_soundcloud(
         if ranked.len() >= 30 {
             break;
         }
+        let offset_str = (((tick + idx * 3) % 5) * 20).to_string();
         let val_opt = if is_new_only {
             let window = if idx < 3 { "last_month" } else { "last_year" };
             sc_api_get_json(
@@ -5469,14 +5473,19 @@ pub fn wave_soundcloud(
                     ("q", q.as_str()),
                     ("filter.created_at", window),
                     ("limit", "30"),
+                    ("offset", offset_str.as_str()),
                 ],
-                8,
+                5,
             )
         } else {
             sc_api_get_json(
                 "https://api-v2.soundcloud.com/search/tracks",
-                &[("q", q.as_str()), ("limit", "20")],
-                8,
+                &[
+                    ("q", q.as_str()),
+                    ("limit", "20"),
+                    ("offset", offset_str.as_str()),
+                ],
+                5,
             )
         };
         if let Some(val) = val_opt {
@@ -5508,6 +5517,7 @@ pub fn wave_soundcloud(
             vec!["hip hop electronic indie hits", "top rap pop"]
         };
         let prev_year = cur_year.saturating_sub(1);
+        let allow_relax_seen = ranked.len() < 6;
         for fb_q in fallback_queries {
             if ranked.len() >= 14 {
                 break;
@@ -5520,19 +5530,18 @@ pub fn wave_soundcloud(
                         ("filter.created_at", "last_year"),
                         ("limit", "35"),
                     ],
-                    8,
+                    5,
                 )
             } else {
                 sc_api_get_json(
                     "https://api-v2.soundcloud.com/search/tracks",
                     &[("q", fb_q), ("limit", "30")],
-                    8,
+                    5,
                 )
             };
             if let Some(val) = val_opt {
                 if let Some(arr) = val.get("collection").and_then(|v| v.as_array()) {
                     let relaxed_year = if is_new_only { Some(prev_year) } else { None };
-                    let allow_relax_seen = ranked.len() < 4;
                     for item in arr {
                         push_sc_item(
                             item,
@@ -5654,10 +5663,13 @@ pub fn wave_spotify(
         if providers::is_wave_track_disliked(&tr.id, &tr.artist, &tr.title) {
             return;
         }
-        if !ignore_exclude
-            && (exclude_ids.contains(&tr.id)
-                || providers::is_wave_track_seen(&tr.id, &tr.artist, &tr.title))
-        {
+        if !ignore_exclude {
+            if exclude_ids.contains(&tr.id)
+                || providers::is_wave_track_seen(&tr.id, &tr.artist, &tr.title)
+            {
+                return;
+            }
+        } else if providers::is_wave_track_in_cooldown(&tr.id, &tr.artist, &tr.title) {
             return;
         }
         if !matches_wave_language_filter(&tr.title, &tr.artist, language, trusted_lang) {
@@ -5995,9 +6007,7 @@ pub fn wave_spotify(
         } else {
             None
         };
-        let fallback_q = if let Some((first_q, _)) = playlist_queries.first() {
-            first_q.clone()
-        } else if is_new_only {
+        let fallback_q = if is_new_only {
             if is_rus {
                 format!("русские новинки {}", cur_year)
             } else {
@@ -6012,20 +6022,20 @@ pub fn wave_spotify(
         } else {
             "top hits".to_string()
         };
-        let allow_relax_seen = ranked.is_empty();
+        let allow_relax_seen = ranked.len() < 6;
         if is_instrumental && !is_new_only {
             let idx_str = ((tick % 5) * 25).to_string();
             if let Ok(resp) = client
                 .get("https://api.deezer.com/search")
                 .query(&[("q", fallback_q.as_str()), ("limit", "30"), ("index", idx_str.as_str())])
                 .header("User-Agent", BROWSER_UA)
-                .timeout(Duration::from_secs(7))
+                .timeout(Duration::from_secs(5))
                 .send()
             {
                 if let Ok(val) = resp.json::<Value>() {
                     if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
                         for item in arr {
-                            push_dz(item, false, allow_relax_seen, relaxed_year, is_new_only, &mut ranked, &mut seen_keys);
+                            push_dz(item, false, allow_relax_seen, relaxed_year, false, &mut ranked, &mut seen_keys);
                         }
                     }
                 }
@@ -6034,7 +6044,7 @@ pub fn wave_spotify(
             .get("https://api.deezer.com/search/playlist")
             .query(&[("q", fallback_q.as_str()), ("limit", "10")])
             .header("User-Agent", BROWSER_UA)
-            .timeout(Duration::from_secs(7))
+            .timeout(Duration::from_secs(5))
             .send()
         {
             if let Ok(val) = resp.json::<Value>() {
@@ -6053,7 +6063,7 @@ pub fn wave_spotify(
                             .get(&tr_url)
                             .query(&[("limit", "50")])
                             .header("User-Agent", BROWSER_UA)
-                            .timeout(Duration::from_secs(7))
+                            .timeout(Duration::from_secs(5))
                             .send()
                         {
                             if let Ok(tr_val) = tr_resp.json::<Value>() {
@@ -6065,7 +6075,7 @@ pub fn wave_spotify(
                                             if is_instrumental { false } else { pl_rus_ok },
                                             allow_relax_seen,
                                             relaxed_year,
-                                            is_new_only,
+                                            false,
                                             &mut ranked,
                                             &mut seen_keys,
                                         );
