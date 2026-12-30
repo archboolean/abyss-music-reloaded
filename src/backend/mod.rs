@@ -10,10 +10,12 @@ pub mod rooms;
 pub mod scanner;
 pub mod sync;
 pub mod updater;
+pub mod wave_engine;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 
 use rusqlite::Connection;
@@ -61,6 +63,36 @@ impl BoundedSeenSet {
 }
 
 static EXTERNAL_WAVE_SEEN: OnceLock<Mutex<BoundedSeenSet>> = OnceLock::new();
+static SC_REACHABLE_CACHE: OnceLock<Mutex<(std::time::Instant, bool)>> = OnceLock::new();
+
+/// Fast cached probe (45s TTL, 1.8s timeout) to check if SoundCloud is reachable
+/// (e.g. VPN/Proxy active). When unreachable, `"all"` Wave skips SoundCloud cleanly
+/// instead of stalling or queuing unplayable `sc://` tracks.
+fn is_soundcloud_reachable() -> bool {
+    let cache = SC_REACHABLE_CACHE.get_or_init(|| {
+        Mutex::new((
+            std::time::Instant::now() - std::time::Duration::from_secs(120),
+            false,
+        ))
+    });
+    if let Ok(g) = cache.lock() {
+        if g.0.elapsed() < std::time::Duration::from_secs(45) {
+            return g.1;
+        }
+    }
+    let ok = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_millis(1800))
+        .connect_timeout(std::time::Duration::from_millis(1200))
+        .build()
+        .ok()
+        .and_then(|c| c.head("https://api-v2.soundcloud.com/").send().ok())
+        .map(|r| r.status().as_u16() < 500)
+        .unwrap_or(false);
+    if let Ok(mut g) = cache.lock() {
+        *g = (std::time::Instant::now(), ok);
+    }
+    ok
+}
 
 #[derive(Debug, Clone)]
 pub struct ResetAccountOptions {
@@ -68,6 +100,14 @@ pub struct ResetAccountOptions {
     pub reset_preferences: bool,
     pub clear_audio_cache: bool,
     pub logout_yandex: bool,
+}
+
+struct AtomicFlagGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
@@ -79,6 +119,15 @@ pub struct Backend {
     pub discord_rpc: Arc<DiscordRpcClient>,
     pub bus: EventBus,
     pub app_dir: PathBuf,
+    status_snapshot: Arc<RwLock<PlaybackStatus>>,
+    device_id: Arc<String>,
+    play_generation: Arc<AtomicU64>,
+    prefetch_tx: crossbeam_channel::Sender<String>,
+    room_poll_in_flight: Arc<AtomicBool>,
+    room_sync_in_flight: Arc<AtomicBool>,
+    cloud_pull_in_flight: Arc<AtomicBool>,
+    cloud_push_pb_in_flight: Arc<AtomicBool>,
+    last_room_display_name: Arc<Mutex<String>>,
 }
 
 impl Backend {
@@ -93,20 +142,8 @@ impl Backend {
         let cache_dir = app_dir.join("audio_cache");
         let _ = std::fs::create_dir_all(&cache_dir);
 
-        let audio_player = AudioPlayer::new(cache_dir)?;
+        // Open SQLite and load saved audio_cache_limit_mb BEFORE starting background cache pruning!
         let conn = db::init_database_at(&app_dir)?;
-
-        // Restore persisted audio DSP settings
-        if let Ok(Some(saved_eq)) = db::get_setting(&conn, "eq_gains") {
-            if let Ok(arr) = serde_json::from_str::<[f32; 5]>(&saved_eq) {
-                audio_player.set_eq_gains(arr);
-            }
-        }
-        if let Ok(Some(saved_cf)) = db::get_setting(&conn, "crossfade_ms") {
-            if let Ok(ms) = saved_cf.parse::<u32>() {
-                audio_player.set_crossfade_ms(ms);
-            }
-        }
         if let Ok(Some(saved_cache_mb)) = db::get_setting(&conn, "audio_cache_limit_mb") {
             if let Ok(mb) = saved_cache_mb.parse::<u64>() {
                 audio::set_max_cache_mb(mb);
@@ -124,6 +161,36 @@ impl Backend {
             }
         }
 
+        let audio_player = AudioPlayer::new(cache_dir.clone())?;
+        let status_snapshot = audio_player.status_snapshot_arc();
+        let prefetch_handle = audio_player.prefetch_handle();
+
+        // Run startup cache pruning in a background thread (with the loaded cache limit!)
+        {
+            let cache_dir_bg = cache_dir.clone();
+            thread::spawn(move || {
+                audio::prune_cache(&cache_dir_bg);
+            });
+        }
+
+        // Restore persisted audio DSP settings (migrating legacy 5-band EQ to 10-band seamlessly)
+        if let Ok(Some(saved_eq)) = db::get_setting(&conn, "eq_gains") {
+            if let Ok(vec) = serde_json::from_str::<Vec<f32>>(&saved_eq) {
+                if let Some(arr) = audio::migrate_eq_gains(&vec) {
+                    audio_player.set_eq_gains(arr);
+                }
+            }
+        }
+        if let Ok(Some(saved_cf)) = db::get_setting(&conn, "crossfade_ms") {
+            if let Ok(ms) = saved_cf.parse::<u32>() {
+                audio_player.set_crossfade_ms(ms);
+            }
+        }
+
+        let device_id = Arc::new(
+            db::get_or_create_device_id(&conn).unwrap_or_else(|_| "abyss-local-user".to_string()),
+        );
+
         // Hydrate My Wave dislike & seen history (including EXTERNAL_WAVE_SEEN 3000-track ring!)
         let (disliked_ids, disliked_meta) = db::load_disliked_tracks(&conn);
         let (seen_ids, seen_meta) = db::load_wave_seen_history(&conn);
@@ -137,18 +204,49 @@ impl Backend {
         }
         providers::hydrate_wave_memory(disliked_ids, disliked_meta, seen_ids, seen_meta);
 
+        let db_arc = Arc::new(Mutex::new(conn));
+
+        // Bounded prefetch worker pool (3 workers, max 200 queued tracks — never spawns 200 OS threads!)
+        let (prefetch_tx, prefetch_rx) = crossbeam_channel::bounded::<String>(200);
+        for _ in 0..3 {
+            let rx = prefetch_rx.clone();
+            let handle = prefetch_handle.clone();
+            let db_worker = Arc::clone(&db_arc);
+            thread::spawn(move || {
+                while let Ok(audio_url) = rx.recv() {
+                    let ym_token = {
+                        let conn = db_worker.lock().unwrap_or_else(|e| e.into_inner());
+                        db::get_setting(&conn, "yandex_token")
+                            .ok()
+                            .flatten()
+                            .filter(|t| !t.trim().is_empty())
+                    };
+                    handle.prefetch_blocking(&audio_url, ym_token.as_deref());
+                }
+            });
+        }
+
         let media = MediaControlsManager::new(bus.clone(), hwnd_ptr);
         let discord_rpc = DiscordRpcClient::new();
         global_hotkeys::start_global_hotkeys(bus.clone());
 
         Ok(Self {
-            db: Arc::new(Mutex::new(conn)),
+            db: db_arc,
             player: Arc::new(Mutex::new(audio_player)),
             active_track: Arc::new(Mutex::new(None)),
             media: Arc::new(media),
             discord_rpc: Arc::new(discord_rpc),
             bus,
             app_dir,
+            status_snapshot,
+            device_id,
+            play_generation: Arc::new(AtomicU64::new(0)),
+            prefetch_tx,
+            room_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            room_sync_in_flight: Arc::new(AtomicBool::new(false)),
+            cloud_pull_in_flight: Arc::new(AtomicBool::new(false)),
+            cloud_push_pb_in_flight: Arc::new(AtomicBool::new(false)),
+            last_room_display_name: Arc::new(Mutex::new(String::new())),
         })
     }
 
@@ -181,8 +279,10 @@ impl Backend {
         if saved_eq.is_some() || saved_cf.is_some() {
             let player = self.player.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(eq_str) = saved_eq {
-                if let Ok(arr) = serde_json::from_str::<[f32; 5]>(&eq_str) {
-                    player.set_eq_gains(arr);
+                if let Ok(vec) = serde_json::from_str::<Vec<f32>>(&eq_str) {
+                    if let Some(arr) = audio::migrate_eq_gains(&vec) {
+                        player.set_eq_gains(arr);
+                    }
                 }
             }
             if let Some(cf_str) = saved_cf {
@@ -212,6 +312,14 @@ impl Backend {
     pub fn set_setting(&self, key: &str, value: &str) {
         let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let _ = db::set_setting(&conn, key, value);
+    }
+
+    pub fn set_setting_async(&self, key: String, value: String) {
+        let db_arc = Arc::clone(&self.db);
+        thread::spawn(move || {
+            let conn = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = db::set_setting(&conn, &key, &value);
+        });
     }
 
     pub fn yandex_token(&self) -> Option<String> {
@@ -276,13 +384,19 @@ impl Backend {
     // ── Direct low-latency playback controls ────────────────────────────────
 
     pub fn playback_status(&self) -> PlaybackStatus {
-        let player = self.player.lock().unwrap_or_else(|e| e.into_inner());
-        player.status()
+        self.status_snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn play_track_async(&self, track: TrackItem, allow_crossfade: bool) {
+        let gen = self.play_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let this = self.clone();
         thread::spawn(move || {
+            if gen != this.play_generation.load(Ordering::Acquire) {
+                return;
+            }
             let ym_token = this.yandex_token();
             let fallback_meta = Some((
                 track.artist.clone(),
@@ -290,18 +404,29 @@ impl Backend {
                 track.duration_seconds,
             ));
 
+            if gen != this.play_generation.load(Ordering::Acquire) {
+                return;
+            }
+
             // Record play & upsert track
             {
                 let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = db::upsert_single_track(&conn, &track);
                 let _ = db::record_play_with_url(&conn, &track.id, Some(&track.audio_url));
             }
+
+            if gen != this.play_generation.load(Ordering::Acquire) {
+                return;
+            }
             {
                 let mut active = this.active_track.lock().unwrap_or_else(|e| e.into_inner());
+                if gen != this.play_generation.load(Ordering::Acquire) {
+                    return;
+                }
                 *active = Some(track.clone());
             }
 
-            // Update OS media metadata immediately
+            // Update OS media metadata immediately (guarded on current generation)
             this.media.set_metadata(
                 track.title.clone(),
                 track.artist.clone(),
@@ -311,7 +436,13 @@ impl Backend {
             );
 
             let prep_rx = {
+                if gen != this.play_generation.load(Ordering::Acquire) {
+                    return;
+                }
                 let player = this.player.lock().unwrap_or_else(|e| e.into_inner());
+                if gen != this.play_generation.load(Ordering::Acquire) {
+                    return;
+                }
                 player.play_file_async_prep(
                     &track.audio_url,
                     ym_token.as_deref(),
@@ -320,19 +451,45 @@ impl Backend {
                 )
             };
 
-            let res = match prep_rx {
+            match prep_rx {
                 Ok(rx) => match rx.recv() {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(e)) => Err(e),
-                    Err(e) => Err(format!("Аудиопоток прерван: {}", e)),
+                    Ok(Ok(true)) => {
+                        if gen == this.play_generation.load(Ordering::Acquire) {
+                            this.bus.send(BackendEvent::PlaybackStarted {
+                                track_id: track.id,
+                                ok: Ok(()),
+                            });
+                        }
+                    }
+                    Ok(Ok(false)) => {
+                        // Cancelled by a newer track or stop() — do not emit PlaybackStarted!
+                    }
+                    Ok(Err(e)) => {
+                        if gen == this.play_generation.load(Ordering::Acquire) {
+                            this.bus.send(BackendEvent::PlaybackStarted {
+                                track_id: track.id,
+                                ok: Err(e),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if gen == this.play_generation.load(Ordering::Acquire) {
+                            this.bus.send(BackendEvent::PlaybackStarted {
+                                track_id: track.id,
+                                ok: Err(format!("Аудиопоток прерван: {}", e)),
+                            });
+                        }
+                    }
                 },
-                Err(e) => Err(e),
-            };
-
-            this.bus.send(BackendEvent::PlaybackStarted {
-                track_id: track.id,
-                ok: res,
-            });
+                Err(e) => {
+                    if gen == this.play_generation.load(Ordering::Acquire) {
+                        this.bus.send(BackendEvent::PlaybackStarted {
+                            track_id: track.id,
+                            ok: Err(e),
+                        });
+                    }
+                }
+            }
         });
     }
 
@@ -347,6 +504,7 @@ impl Backend {
     }
 
     pub fn stop(&self) {
+        self.play_generation.fetch_add(1, Ordering::AcqRel);
         let player = self.player.lock().unwrap_or_else(|e| e.into_inner());
         player.stop();
         self.media.set_stopped();
@@ -368,12 +526,10 @@ impl Backend {
     }
 
     pub fn prefetch_track_async(&self, audio_url: String) {
-        let this = self.clone();
-        thread::spawn(move || {
-            let ym_token = this.yandex_token();
-            let player = this.player.lock().unwrap_or_else(|e| e.into_inner());
-            player.prefetch_track(&audio_url, ym_token.as_deref());
-        });
+        if audio_url.trim().is_empty() {
+            return;
+        }
+        let _ = self.prefetch_tx.try_send(audio_url);
     }
 
     pub fn load_vocal_envelope_async(&self, audio_url: String) {
@@ -397,7 +553,31 @@ impl Backend {
 
     // ── DSP / Equalizer / Cache ─────────────────────────────────────────────
 
-    pub fn set_eq_gains(&self, gains: [f32; 5]) {
+    pub fn set_eq_gains_live(&self, gains: [f32; audio::EQ_BANDS]) {
+        let player = self.player.lock().unwrap_or_else(|e| e.into_inner());
+        player.set_eq_gains(gains);
+    }
+
+    pub fn persist_eq_gains_async(&self, gains: [f32; audio::EQ_BANDS], prefs: FrontendSyncPrefs) {
+        let this = self.clone();
+        thread::spawn(move || {
+            if let Ok(json_str) = serde_json::to_string(&gains) {
+                let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = db::set_setting(&conn, "eq_gains", &json_str);
+            }
+            if let Some(token) = this.yandex_token() {
+                let cloud_prefs = {
+                    let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
+                    sync::build_cloud_user_prefs(&conn, &prefs)
+                };
+                if let Ok(uid) = providers::get_yandex_account_uid(&token) {
+                    let _ = sync::cloud_push_user_prefs(&token, &uid, &cloud_prefs);
+                }
+            }
+        });
+    }
+
+    pub fn set_eq_gains(&self, gains: [f32; audio::EQ_BANDS]) {
         {
             let player = self.player.lock().unwrap_or_else(|e| e.into_inner());
             player.set_eq_gains(gains);
@@ -405,6 +585,18 @@ impl Backend {
         if let Ok(json_str) = serde_json::to_string(&gains) {
             self.set_setting("eq_gains", &json_str);
         }
+    }
+
+    pub fn refresh_cache_size_async(&self) {
+        let cache_dir = {
+            let player = self.player.lock().unwrap_or_else(|e| e.into_inner());
+            player.cache_dir().to_path_buf()
+        };
+        let bus = self.bus.clone();
+        thread::spawn(move || {
+            let mb_now = audio::get_cache_size_bytes(&cache_dir) as f64 / (1024.0 * 1024.0);
+            bus.send(BackendEvent::CacheSizeUpdated(mb_now));
+        });
     }
 
     pub fn set_crossfade_ms(&self, ms: u32) {
@@ -490,7 +682,6 @@ impl Backend {
         fav_track.favorited_at = ts;
         {
             let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = db::upsert_single_track(&conn, &fav_track);
             let _ = db::set_track_favorite(&conn, &fav_track.id, is_favorite, ts, Some(&fav_track));
         }
         if fav_track.source_type != "local" {
@@ -502,6 +693,35 @@ impl Backend {
                 });
             }
         }
+    }
+
+    pub fn set_track_favorite_async(&self, track: TrackItem, is_fav: bool) {
+        let this = self.clone();
+        thread::spawn(move || {
+            let mut fav_track = track;
+            let ts = if is_fav {
+                Some(fav_track.favorited_at.filter(|&v| v > 0).unwrap_or_else(db::now_unix_ms))
+            } else {
+                None
+            };
+            fav_track.is_favorite = is_fav;
+            fav_track.favorited_at = ts;
+            let token_opt = {
+                let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = db::set_track_favorite(&conn, &fav_track.id, is_fav, ts, Some(&fav_track));
+                db::get_setting(&conn, "yandex_token")
+                    .ok()
+                    .flatten()
+                    .filter(|t| !t.trim().is_empty())
+            };
+            if fav_track.source_type != "local" {
+                if let Some(token) = token_opt {
+                    if let Ok(uid) = providers::get_yandex_account_uid(&token) {
+                        let _ = sync::cloud_push_favorite(&token, &uid, &fav_track, is_fav);
+                    }
+                }
+            }
+        });
     }
 
     fn push_playlist_cloud_bg(&self, playlist_id: &str, deleted_name: Option<String>, deleted: bool) {
@@ -564,6 +784,19 @@ impl Backend {
             self.push_playlist_cloud_bg(id, Some(String::new()), true);
         }
         res
+    }
+
+    pub fn delete_playlist_async(&self, playlist_id: String) {
+        let this = self.clone();
+        thread::spawn(move || {
+            let res = {
+                let mut conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
+                db::delete_playlist(&mut conn, &playlist_id)
+            };
+            if res.is_ok() {
+                this.push_playlist_cloud_bg(&playlist_id, Some(String::new()), true);
+            }
+        });
     }
 
     pub fn add_track_to_playlist(&self, playlist_id: &str, track: &TrackItem) -> Result<(), String> {
@@ -828,15 +1061,48 @@ impl Backend {
     ) {
         let this = self.clone();
         thread::spawn(move || {
-            let source_mode = source.trim().to_lowercase();
+            let norm_opt = |v: Option<String>| -> Option<String> {
+                v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            };
+            let mood = norm_opt(mood);
+            let activity = norm_opt(activity);
+            let character = norm_opt(character);
+            let genre = norm_opt(genre);
+            let language = norm_opt(language).filter(|l| {
+                !l.eq_ignore_ascii_case("любой") && !l.eq_ignore_ascii_case("any")
+            });
+            let source_mode = match source.trim().to_ascii_lowercase().as_str() {
+                "yandex" => "yandex".to_string(),
+                "spotify" => "spotify".to_string(),
+                "soundcloud" => "soundcloud".to_string(),
+                _ => "all".to_string(),
+            };
+
             let (token, seed_artists, seed_sc_ids, fav_candidates) = {
                 let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
+                if !append {
+                    let persisted = serde_json::json!({
+                        "mood": mood,
+                        "activity": activity,
+                        "character": character,
+                        "genre": genre,
+                        "language": language,
+                        "source": source_mode,
+                    });
+                    if let Ok(json_str) = serde_json::to_string(&persisted) {
+                        let _ = db::set_setting(&conn, "abyss_wave_settings", &json_str);
+                    }
+                }
                 let tok = db::get_setting(&conn, "yandex_token")
                     .ok()
                     .flatten()
                     .unwrap_or_default();
                 let (artists, sc_ids) = db::get_wave_seed_context(&conn);
-                let favs = db::get_wave_favorite_candidates(&conn, &source_mode, 36);
+                let favs = if source_mode == "yandex" {
+                    Vec::new()
+                } else {
+                    db::get_wave_favorite_candidates(&conn, &source_mode, 36)
+                };
                 (tok, artists, sc_ids, favs)
             };
 
@@ -864,6 +1130,50 @@ impl Backend {
                 .lock()
                 .map(|g| g.set.clone())
                 .unwrap_or_default();
+            let hide_ai = importer::get_hide_ai_tracks();
+
+            let sanitize_wave = |raw: Vec<TrackItem>| -> Vec<TrackItem> {
+                let mut seen_meta: HashSet<String> = HashSet::new();
+                let mut out: Vec<TrackItem> = Vec::with_capacity(raw.len());
+                for t in raw {
+                    if t.audio_url.trim().is_empty() || t.duration_seconds == 0 {
+                        continue;
+                    }
+                    if t.title.trim().is_empty() || t.artist.trim().is_empty() {
+                        continue;
+                    }
+                    if providers::is_wave_track_disliked(&t.id, &t.artist, &t.title) {
+                        continue;
+                    }
+                    if hide_ai && importer::is_ai_track_item(&t) {
+                        continue;
+                    }
+                    let mk = providers::canonical_wave_meta_key(&t.artist, &t.title);
+                    let dedup = if mk.is_empty() { t.id.clone() } else { mk };
+                    if seen_meta.insert(dedup) {
+                        out.push(t);
+                    }
+                }
+                out
+            };
+
+            let prioritize_unseen = |tracks: Vec<TrackItem>| -> Vec<TrackItem> {
+                let mut fresh = Vec::with_capacity(tracks.len());
+                let mut seen_tail = Vec::new();
+                for t in tracks {
+                    if exclude_ids.contains(&t.id) {
+                        seen_tail.push(t);
+                    } else {
+                        fresh.push(t);
+                    }
+                }
+                if !fresh.is_empty() {
+                    fresh.extend(seen_tail);
+                    fresh
+                } else {
+                    seen_tail
+                }
+            };
 
             let record_seen = |tracks: &[TrackItem]| {
                 if let Ok(mut g) = seen_lock.lock() {
@@ -875,6 +1185,9 @@ impl Backend {
             };
 
             let run_ym_wave = |qid: Option<&str>| -> Result<Vec<TrackItem>, String> {
+                if token.trim().is_empty() {
+                    return Err("Войдите в Яндекс ID, чтобы запустить волну Яндекс Музыки".to_string());
+                }
                 let mut res = providers::wave_yandex(
                     &token,
                     mood.as_deref(),
@@ -895,10 +1208,10 @@ impl Backend {
                         None,
                     );
                 }
-                res
+                res.map(&sanitize_wave)
             };
 
-            let run_sc_wave = |qid: Option<&str>| -> Result<Vec<TrackItem>, String> {
+            let run_sc_wave = |qid: Option<&str>, excl: &HashSet<String>| -> Result<Vec<TrackItem>, String> {
                 let mut res = importer::wave_soundcloud(
                     &seed_artists,
                     &seed_sc_ids,
@@ -908,7 +1221,7 @@ impl Backend {
                     genre.as_deref(),
                     language.as_deref(),
                     qid,
-                    &exclude_ids,
+                    excl,
                 );
                 if qid.is_some() && res.as_ref().map(|v| v.is_empty()).unwrap_or(true) {
                     res = importer::wave_soundcloud(
@@ -920,28 +1233,13 @@ impl Backend {
                         genre.as_deref(),
                         language.as_deref(),
                         None,
-                        &exclude_ids,
+                        excl,
                     );
                 }
-                res
+                res.map(&sanitize_wave)
             };
 
-            let computed: Result<Vec<TrackItem>, String> = if source_mode == "soundcloud" {
-                run_sc_wave(clean_qid.as_deref()).map(|raw| {
-                    let res = importer::blend_favorites_into_wave(
-                        raw,
-                        fav_candidates,
-                        mood.as_deref(),
-                        activity.as_deref(),
-                        character.as_deref(),
-                        genre.as_deref(),
-                        language.as_deref(),
-                        &exclude_ids,
-                    );
-                    record_seen(&res);
-                    res
-                })
-            } else if source_mode == "spotify" {
+            let run_sp_wave = |excl: &HashSet<String>| -> Result<Vec<TrackItem>, String> {
                 importer::wave_spotify(
                     &seed_artists,
                     mood.as_deref(),
@@ -949,10 +1247,19 @@ impl Backend {
                     character.as_deref(),
                     genre.as_deref(),
                     language.as_deref(),
-                    &exclude_ids,
+                    excl,
                 )
-                .map(|raw| {
-                    let res = importer::blend_favorites_into_wave(
+                .map(&sanitize_wave)
+            };
+
+            let computed: Result<Vec<TrackItem>, String> = if source_mode == "soundcloud" {
+                let mut sc_res = run_sc_wave(clean_qid.as_deref(), &exclude_ids);
+                if sc_res.as_ref().map(|v| v.is_empty()).unwrap_or(true) && !exclude_ids.is_empty() {
+                    let empty = HashSet::new();
+                    sc_res = run_sc_wave(None, &empty);
+                }
+                sc_res.and_then(|raw| {
+                    let blended = sanitize_wave(importer::blend_favorites_into_wave(
                         raw,
                         fav_candidates,
                         mood.as_deref(),
@@ -961,17 +1268,52 @@ impl Backend {
                         genre.as_deref(),
                         language.as_deref(),
                         &exclude_ids,
-                    );
-                    record_seen(&res);
-                    res
+                    ));
+                    if blended.is_empty() {
+                        Err("Не удалось подобрать треки SoundCloud для Моей волны".to_string())
+                    } else {
+                        record_seen(&blended);
+                        Ok(blended)
+                    }
+                })
+            } else if source_mode == "spotify" {
+                let mut sp_res = run_sp_wave(&exclude_ids);
+                if sp_res.as_ref().map(|v| v.is_empty()).unwrap_or(true) && !exclude_ids.is_empty() {
+                    let empty = HashSet::new();
+                    sp_res = run_sp_wave(&empty);
+                }
+                sp_res.and_then(|raw| {
+                    let blended = sanitize_wave(importer::blend_favorites_into_wave(
+                        raw,
+                        fav_candidates,
+                        mood.as_deref(),
+                        activity.as_deref(),
+                        character.as_deref(),
+                        genre.as_deref(),
+                        language.as_deref(),
+                        &exclude_ids,
+                    ));
+                    if blended.is_empty() {
+                        Err("Не удалось подобрать треки Spotify для Моей волны".to_string())
+                    } else {
+                        record_seen(&blended);
+                        Ok(blended)
+                    }
                 })
             } else if source_mode == "yandex" {
-                run_ym_wave(clean_qid.as_deref()).map(|res| {
-                    record_seen(&res);
-                    res
+                run_ym_wave(clean_qid.as_deref()).and_then(|res| {
+                    let clean = prioritize_unseen(res);
+                    if clean.is_empty() {
+                        Err("Не удалось подобрать треки Яндекс Музыки для Моей волны".to_string())
+                    } else {
+                        record_seen(&clean);
+                        Ok(clean)
+                    }
                 })
             } else {
-                // Exact "all" mode from original lib.rs: run YM + Spotify + SoundCloud in parallel and interleave!
+                // Parallel multi-source "all" mode: YM + Spotify + SoundCloud (when reachable via VPN/Proxy)
+                // cleanly balanced so YM never crowds out Spotify & SoundCloud!
+                let sc_ok = is_soundcloud_reachable();
                 let (ym_res, sp_res, sc_res) = std::thread::scope(|s| {
                     let h_ym = s.spawn(|| {
                         if token.trim().is_empty() {
@@ -981,17 +1323,28 @@ impl Backend {
                         }
                     });
                     let h_sp = s.spawn(|| {
-                        importer::wave_spotify(
-                            &seed_artists,
-                            mood.as_deref(),
-                            activity.as_deref(),
-                            character.as_deref(),
-                            genre.as_deref(),
-                            language.as_deref(),
-                            &exclude_ids,
-                        )
+                        let mut r = run_sp_wave(&exclude_ids);
+                        if r.as_ref().map(|v| v.is_empty()).unwrap_or(true)
+                            && !exclude_ids.is_empty()
+                        {
+                            let empty = HashSet::new();
+                            r = run_sp_wave(&empty);
+                        }
+                        r
                     });
-                    let h_sc = s.spawn(|| run_sc_wave(clean_qid.as_deref()));
+                    let h_sc = s.spawn(|| {
+                        if !sc_ok {
+                            return Ok(Vec::new());
+                        }
+                        let mut r = run_sc_wave(clean_qid.as_deref(), &exclude_ids);
+                        if r.as_ref().map(|v| v.is_empty()).unwrap_or(true)
+                            && !exclude_ids.is_empty()
+                        {
+                            let empty = HashSet::new();
+                            r = run_sc_wave(None, &empty);
+                        }
+                        r
+                    });
                     (
                         h_ym.join().unwrap_or_else(|_| Ok(Vec::new())),
                         h_sp.join().unwrap_or_else(|_| Ok(Vec::new())),
@@ -999,18 +1352,32 @@ impl Backend {
                     )
                 });
 
-                let mut ym_q = VecDeque::from(ym_res.unwrap_or_default());
-                let mut sp_q = VecDeque::from(sp_res.unwrap_or_default());
-                let mut sc_q = VecDeque::from(sc_res.unwrap_or_default());
+                let ym_list = prioritize_unseen(ym_res.unwrap_or_default());
+                let sp_list = prioritize_unseen(sp_res.unwrap_or_default());
+                let sc_list = if sc_ok {
+                    prioritize_unseen(sc_res.unwrap_or_default())
+                } else {
+                    Vec::new()
+                };
 
-                let mut mixed: Vec<TrackItem> = Vec::with_capacity(24);
+                let mut ym_q = VecDeque::from(ym_list);
+                let mut sp_q = VecDeque::from(sp_list);
+                let mut sc_q = VecDeque::from(sc_list);
+
+                let mut mixed: Vec<TrackItem> = Vec::with_capacity(28);
                 let mut seen_meta: HashSet<String> = HashSet::new();
 
                 let try_push = |q: &mut VecDeque<TrackItem>,
                                 out: &mut Vec<TrackItem>,
                                 seen: &mut HashSet<String>| {
                     while let Some(tr) = q.pop_front() {
+                        if tr.audio_url.trim().is_empty() || tr.duration_seconds == 0 {
+                            continue;
+                        }
                         if providers::is_wave_track_disliked(&tr.id, &tr.artist, &tr.title) {
+                            continue;
+                        }
+                        if hide_ai && importer::is_ai_track_item(&tr) {
                             continue;
                         }
                         let k = providers::canonical_wave_meta_key(&tr.artist, &tr.title);
@@ -1023,10 +1390,17 @@ impl Backend {
                     false
                 };
 
-                let pattern = [0u8, 1, 0, 2, 1, 0, 2];
+                // Balanced multi-platform interleave:
+                // - With SC reachable: ~38% YM, ~34% Spotify, ~28% SC
+                // - Without SC (no VPN): ~50% YM / ~50% Spotify
+                let pattern: &[u8] = if sc_ok {
+                    &[0, 1, 2, 1, 0, 2, 0, 1]
+                } else {
+                    &[0, 1, 1, 0, 1, 0]
+                };
                 let mut step = 0usize;
                 let mut empty_rounds = 0usize;
-                while mixed.len() < 24 && empty_rounds < 4 {
+                while mixed.len() < 26 && empty_rounds < pattern.len() {
                     let slot = pattern[step % pattern.len()];
                     step += 1;
                     let pushed = match slot {
@@ -1040,10 +1414,14 @@ impl Backend {
                         empty_rounds += 1;
                     }
                 }
-                while mixed.len() < 24 {
+                while mixed.len() < 26 {
                     let a = try_push(&mut ym_q, &mut mixed, &mut seen_meta);
                     let b = try_push(&mut sp_q, &mut mixed, &mut seen_meta);
-                    let c = try_push(&mut sc_q, &mut mixed, &mut seen_meta);
+                    let c = if sc_ok {
+                        try_push(&mut sc_q, &mut mixed, &mut seen_meta)
+                    } else {
+                        false
+                    };
                     if !a && !b && !c {
                         break;
                     }
@@ -1052,18 +1430,37 @@ impl Backend {
                 if mixed.is_empty() {
                     Err("Не удалось подобрать треки для Моей волны".to_string())
                 } else {
-                    let mixed = importer::blend_favorites_into_wave(
+                    // Strip unreachable sc:// tracks from favorites when VPN/SC is off,
+                    // and cap favorite injection so >= 30%+ fresh non-favorite tracks stay in pool!
+                    let safe_favs: Vec<TrackItem> = fav_candidates
+                        .into_iter()
+                        .filter(|t| {
+                            if !sc_ok
+                                && (t.source_type == "soundcloud"
+                                    || t.audio_url.starts_with("sc://"))
+                            {
+                                return false;
+                            }
+                            true
+                        })
+                        .take(6)
+                        .collect();
+                    let blended = sanitize_wave(importer::blend_favorites_into_wave(
                         mixed,
-                        fav_candidates,
+                        safe_favs,
                         mood.as_deref(),
                         activity.as_deref(),
                         character.as_deref(),
                         genre.as_deref(),
                         language.as_deref(),
                         &exclude_ids,
-                    );
-                    record_seen(&mixed);
-                    Ok(mixed)
+                    ));
+                    if blended.is_empty() {
+                        Err("Не удалось подобрать треки для Моей волны".to_string())
+                    } else {
+                        record_seen(&blended);
+                        Ok(blended)
+                    }
                 }
             };
 
@@ -1098,66 +1495,186 @@ impl Backend {
         queue_track_id: Option<String>,
         generation: u64,
     ) {
+        self.load_artist_wave_with_append_async(
+            artist_id,
+            artist_name,
+            queue_track_id,
+            false,
+            generation,
+        );
+    }
+
+    pub fn load_artist_wave_with_append_async(
+        &self,
+        artist_id: Option<String>,
+        artist_name: String,
+        queue_track_id: Option<String>,
+        append: bool,
+        generation: u64,
+    ) {
         let this = self.clone();
         thread::spawn(move || {
             let token = this.yandex_token().unwrap_or_default();
+            let hide_ai = importer::get_hide_ai_tracks();
             let is_ext_artist = artist_id
                 .as_deref()
-                .map(|id| id.starts_with("sc-artist") || id.starts_with("sp-artist"))
+                .map(|id| {
+                    let id_l = id.trim().to_ascii_lowercase();
+                    id_l.starts_with("sc-artist")
+                        || id_l.starts_with("sp-artist")
+                        || id_l.starts_with("sc:")
+                        || id_l.starts_with("sp:")
+                        || (!id_l.is_empty() && !id_l.chars().all(|c| c.is_ascii_digit()))
+                })
                 .unwrap_or(false);
 
-            let computed: Result<Vec<TrackItem>, String> = if is_ext_artist || token.trim().is_empty()
-            {
-                let seen_lock =
-                    EXTERNAL_WAVE_SEEN.get_or_init(|| Mutex::new(BoundedSeenSet::new()));
-                let exclude_ids = seen_lock.lock().map(|g| g.set.clone()).unwrap_or_default();
-                let seeds = vec![artist_name.clone()];
-                let ext_res = importer::wave_spotify(&seeds, None, None, None, None, None, &exclude_ids)
-                    .or_else(|_| {
-                        importer::wave_soundcloud(
-                            &seeds,
-                            &[],
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            queue_track_id.as_deref(),
-                            &exclude_ids,
-                        )
-                    });
-                if let Ok(ref res) = ext_res {
-                    if let Ok(mut g) = seen_lock.lock() {
-                        for t in res {
-                            g.insert(t.id.clone());
-                        }
+            let sanitize = |raw: Vec<TrackItem>| -> Vec<TrackItem> {
+                let mut seen_meta: HashSet<String> = HashSet::new();
+                let mut out: Vec<TrackItem> = Vec::with_capacity(raw.len());
+                for t in raw {
+                    if t.audio_url.trim().is_empty() || t.duration_seconds == 0 {
+                        continue;
+                    }
+                    if providers::is_wave_track_disliked(&t.id, &t.artist, &t.title) {
+                        continue;
+                    }
+                    if hide_ai && importer::is_ai_track_item(&t) {
+                        continue;
+                    }
+                    let mk = providers::canonical_wave_meta_key(&t.artist, &t.title);
+                    let dedup = if mk.is_empty() { t.id.clone() } else { mk };
+                    if seen_meta.insert(dedup) {
+                        out.push(t);
                     }
                 }
-                ext_res
-            } else {
-                match providers::get_yandex_artist_wave(
+                out
+            };
+
+            let seen_lock = EXTERNAL_WAVE_SEEN.get_or_init(|| Mutex::new(BoundedSeenSet::new()));
+            let exclude_ids = seen_lock.lock().map(|g| g.set.clone()).unwrap_or_default();
+
+            let mut tracks: Vec<TrackItem> = Vec::new();
+            let mut tried_ym_primary = false;
+
+            // 1) Primary Yandex artist wave when authorized and not an external Spotify/SoundCloud artist ID
+            if !token.trim().is_empty() && !is_ext_artist {
+                tried_ym_primary = true;
+                if let Ok(raw) = providers::get_yandex_artist_wave(
                     &token,
                     artist_id.as_deref(),
                     &artist_name,
                     queue_track_id.as_deref(),
                 ) {
-                    Ok(mut res) => {
-                        if importer::get_hide_ai_tracks() {
-                            res.retain(|t| !importer::is_ai_track_item(t));
-                        }
-                        if res.is_empty() {
-                            Err(format!("Не удалось запустить волну по «{}»", artist_name))
-                        } else {
-                            Ok(res)
+                    tracks = sanitize(raw);
+                }
+            }
+
+            // 2) Robust waterfall fallback: Spotify -> Spotify (no excl) -> SoundCloud -> SoundCloud (no excl) -> YM by name
+            if tracks.is_empty() {
+                let seeds = vec![artist_name.clone()];
+                let empty_excl: HashSet<String> = HashSet::new();
+
+                if let Ok(raw) = importer::wave_spotify(
+                    &seeds,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &exclude_ids,
+                ) {
+                    tracks = sanitize(raw);
+                }
+
+                if tracks.is_empty() && !exclude_ids.is_empty() {
+                    if let Ok(raw) = importer::wave_spotify(
+                        &seeds,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &empty_excl,
+                    ) {
+                        tracks = sanitize(raw);
+                    }
+                }
+
+                if tracks.is_empty() && is_soundcloud_reachable() {
+                    if let Ok(raw) = importer::wave_soundcloud(
+                        &seeds,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        queue_track_id.as_deref(),
+                        &exclude_ids,
+                    ) {
+                        tracks = sanitize(raw);
+                    }
+                }
+
+                if tracks.is_empty() && !exclude_ids.is_empty() && is_soundcloud_reachable() {
+                    if let Ok(raw) = importer::wave_soundcloud(
+                        &seeds,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &empty_excl,
+                    ) {
+                        tracks = sanitize(raw);
+                    }
+                }
+
+                if tracks.is_empty() && !token.trim().is_empty() && (!tried_ym_primary || artist_id.is_some()) {
+                    if let Ok(raw) = providers::get_yandex_artist_wave(
+                        &token,
+                        None,
+                        &artist_name,
+                        None,
+                    ) {
+                        tracks = sanitize(raw);
+                    }
+                }
+            }
+
+            let computed: Result<Vec<TrackItem>, String> = if tracks.is_empty() {
+                Err(format!("Не удалось запустить волну по «{}»", artist_name))
+            } else {
+                // 3) Record external track IDs in EXTERNAL_WAVE_SEEN + wave seen history
+                if let Ok(mut g) = seen_lock.lock() {
+                    for t in &tracks {
+                        if t.source_type != "yandex" && !t.audio_url.starts_with("ym://") {
+                            g.insert(t.id.clone());
                         }
                     }
-                    Err(e) => Err(e),
                 }
+                providers::record_external_wave_seen(&tracks);
+                let seen_batch: Vec<(String, String)> = tracks
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.id.clone(),
+                            providers::canonical_wave_meta_key(&t.artist, &t.title),
+                        )
+                    })
+                    .collect();
+                {
+                    let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
+                    db::record_wave_seen_batch(&conn, &seen_batch);
+                }
+                Ok(tracks)
             };
 
             this.bus.send(BackendEvent::WaveTracksLoaded {
                 generation,
-                append: false,
+                append,
                 result: computed,
             });
         });
@@ -1243,8 +1760,19 @@ impl Backend {
                 )
             });
 
-            let profile =
+            let mut profile =
                 importer::unify_three_platform_profiles(ym_res, sp_res, sc_res, &artist_name);
+
+            if let Ok(ref mut prof) = profile {
+                let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
+                let sec_by_prof = db::get_artist_listening_time(&conn, &prof.name).unwrap_or(0);
+                let sec_by_req = if !prof.name.eq_ignore_ascii_case(&artist_name) {
+                    db::get_artist_listening_time(&conn, &artist_name).unwrap_or(0)
+                } else {
+                    0
+                };
+                prof.listening_sec = sec_by_prof.max(sec_by_req);
+            }
 
             this.bus.send(BackendEvent::ArtistProfileLoaded {
                 generation,
@@ -1334,7 +1862,7 @@ impl Backend {
                 db::get_cached_lyrics(&conn, &cache_key).ok().flatten()
             };
             if let Some((synced, plain, instrumental, _)) = cached {
-                if synced.is_some() || plain.is_some() {
+                if synced.is_some() || plain.is_some() || instrumental {
                     let is_exp = synced
                         .as_deref()
                         .map(db::contains_explicit_text)
@@ -1375,7 +1903,7 @@ impl Backend {
                 instrumental: false,
             });
 
-            if lyrics.synced_lyrics.is_some() || lyrics.plain_lyrics.is_some() {
+            if lyrics.synced_lyrics.is_some() || lyrics.plain_lyrics.is_some() || lyrics.instrumental {
                 let is_exp = lyrics
                     .synced_lyrics
                     .as_deref()
@@ -1536,24 +2064,55 @@ impl Backend {
                 }
             };
             let liked_ids: Vec<String> = liked_pairs.iter().map(|(id, _)| id.clone()).collect();
-            let resolved_liked =
+            let liked_ts_map: HashMap<String, Option<i64>> = liked_pairs
+                .iter()
+                .map(|(raw_id, ts)| {
+                    let clean = raw_id
+                        .trim()
+                        .trim_start_matches("ym-")
+                        .trim_start_matches("ym://")
+                        .split(':')
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    (clean, *ts)
+                })
+                .filter(|(k, _)| !k.is_empty())
+                .collect();
+            let mut resolved_liked =
                 providers::resolve_yandex_tracks_batched(&token, &liked_ids).unwrap_or_default();
 
-            let liked_count = {
+            let (liked_count, cloud_favs_to_push) = {
                 let mut conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = db::upsert_tracks(&mut conn, &resolved_liked);
-                let ordered: Vec<(String, Option<i64>)> = resolved_liked
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| (t.id.clone(), liked_pairs.get(i).and_then(|p| p.1)))
-                    .collect();
+                let actual_ids = db::upsert_tracks(&mut conn, &resolved_liked).unwrap_or_default();
+                let mut ordered: Vec<(String, Option<i64>)> = Vec::with_capacity(resolved_liked.len());
+                for (idx, t) in resolved_liked.iter_mut().enumerate() {
+                    if let Some(actual) = actual_ids.get(idx) {
+                        t.id = actual.clone();
+                    }
+                    let clean_key = t
+                        .id
+                        .trim()
+                        .trim_start_matches("ym-")
+                        .trim_start_matches("ym://")
+                        .split(':')
+                        .next()
+                        .unwrap_or("");
+                    let fav_ts = liked_ts_map.get(clean_key).copied().flatten();
+                    t.is_favorite = true;
+                    if fav_ts.is_some() {
+                        t.favorited_at = fav_ts;
+                    }
+                    ordered.push((t.id.clone(), fav_ts));
+                }
                 let count = ordered.len();
                 let _ = db::mark_tracks_favorite_ordered(&mut conn, &ordered);
-                count
+                (count, resolved_liked)
             };
 
             let mut playlists_created = 0usize;
             let mut playlist_tracks_added = 0usize;
+            let mut created_playlist_ids: Vec<String> = Vec::new();
             if let Ok(ym_playlists) = providers::fetch_yandex_user_playlists(&token) {
                 for (name, tids) in ym_playlists {
                     let resolved =
@@ -1563,11 +2122,12 @@ impl Backend {
                     }
                     let pl_id = format!("ym-pl-{}", db::now_unix_ms() + playlists_created as i64);
                     let mut conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = db::upsert_tracks(&mut conn, &resolved);
+                    let actual_ids = db::upsert_tracks(&mut conn, &resolved).unwrap_or_default();
                     if db::create_playlist(&conn, &pl_id, &name).is_ok() {
                         playlists_created += 1;
-                        for t in &resolved {
-                            if db::add_track_to_playlist(&conn, &pl_id, &t.id).is_ok() {
+                        created_playlist_ids.push(pl_id.clone());
+                        for tid in &actual_ids {
+                            if db::add_track_to_playlist(&conn, &pl_id, tid).is_ok() {
                                 playlist_tracks_added += 1;
                             }
                         }
@@ -1577,6 +2137,17 @@ impl Backend {
 
             if let Ok(uid) = providers::get_yandex_account_uid(&token) {
                 this.set_setting("yandex_migrated_uid", &uid);
+                // Push migrated favorites & playlists to Cloud!
+                let _ = sync::cloud_push_favorites_batch(&token, &uid, &cloud_favs_to_push);
+                for pid in &created_playlist_ids {
+                    let pl_opt = {
+                        let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
+                        db::get_playlist_with_tracks(&conn, pid).ok().flatten()
+                    };
+                    if let Some((pl, tracks)) = pl_opt {
+                        let _ = sync::cloud_push_playlist(&token, &uid, &pl, &tracks, false);
+                    }
+                }
             }
 
             this.bus.send(BackendEvent::YandexMigrationDone {
@@ -1598,6 +2169,17 @@ impl Backend {
         let _ = db::record_listening_time(&conn, track, seconds);
     }
 
+    pub fn record_listening_time_async(&self, track: TrackItem, delta_sec: u64) {
+        if delta_sec == 0 {
+            return;
+        }
+        let db_arc = Arc::clone(&self.db);
+        thread::spawn(move || {
+            let conn = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = db::record_listening_time(&conn, &track, delta_sec);
+        });
+    }
+
     pub fn get_artist_listening_time(&self, artist: &str) -> u64 {
         let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
         db::get_artist_listening_time(&conn, artist).unwrap_or(0)
@@ -1606,12 +2188,29 @@ impl Backend {
     pub fn load_stats_async(&self, year: Option<i32>) {
         let this = self.clone();
         thread::spawn(move || {
-            let overview = {
+            let res = {
                 let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
-                db::get_yearly_listening_stats(&conn, year).ok()
+                let cur_year = db::current_local_year(&conn);
+                db::get_yearly_listening_stats(&conn, year).map_err(|e| (e, cur_year))
             };
-            if let Some(ov) = overview {
-                this.bus.send(BackendEvent::StatsLoaded(ov));
+            match res {
+                Ok(ov) => {
+                    this.bus.send(BackendEvent::StatsLoaded(ov));
+                }
+                Err((err, cur_year)) => {
+                    this.bus.send(BackendEvent::StatsLoaded(db::ListeningStatsOverview {
+                        current_year: cur_year,
+                        selected_year: year.unwrap_or(cur_year),
+                        available_years: vec![cur_year],
+                        total_seconds: 0,
+                        top_artists: Vec::new(),
+                        top_tracks: Vec::new(),
+                    }));
+                    this.bus.send(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("Ошибка загрузки статистики: {}", err),
+                    });
+                }
             }
         });
     }
@@ -1627,6 +2226,20 @@ impl Backend {
         );
     }
 
+    pub fn save_queue_state_async(&self, state: QueueState) {
+        let db_arc = Arc::clone(&self.db);
+        thread::spawn(move || {
+            let conn = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = db::save_queue_state(
+                &conn,
+                &state.track_ids,
+                state.current_track_id.as_deref(),
+                state.position_sec,
+                &state.queue_tracks,
+            );
+        });
+    }
+
     pub fn load_queue_state(&self) -> Option<QueueState> {
         let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
         db::load_queue_state(&conn).ok().flatten()
@@ -1640,6 +2253,10 @@ impl Backend {
         }
     }
 
+    pub fn clear_discord_rpc(&self) {
+        self.discord_rpc.clear();
+    }
+
     pub fn discord_rpc_status(&self) -> String {
         self.discord_rpc.get_status()
     }
@@ -1650,7 +2267,7 @@ impl Backend {
         destination: &str,
         target_playlist_id: Option<String>,
         custom_playlist_name: Option<String>,
-    ) -> Result<importer::ExternalImportResult, String> {
+    ) -> Result<(importer::ExternalImportResult, Option<String>), String> {
         let final_name = custom_playlist_name
             .as_deref()
             .map(str::trim)
@@ -1659,7 +2276,7 @@ impl Backend {
             .to_string();
 
         let now_ms = db::now_unix_ms();
-        match destination {
+        let synced_playlist_id = match destination {
             "favorites" => {
                 for (idx, tr) in imported.tracks.iter_mut().enumerate() {
                     tr.is_favorite = true;
@@ -1675,6 +2292,7 @@ impl Backend {
                     );
                 }
                 tx.commit().map_err(|e| e.to_string())?;
+                None
             }
             "existing_playlist" => {
                 let pid = target_playlist_id
@@ -1690,6 +2308,7 @@ impl Backend {
                     db::add_track_to_playlist(&tx, &pid, &tr.id)?;
                 }
                 tx.commit().map_err(|e| e.to_string())?;
+                Some(pid)
             }
             _ => {
                 let actual_ids = db::upsert_tracks(conn, &imported.tracks)?;
@@ -1702,9 +2321,29 @@ impl Backend {
                 }
                 tx.commit().map_err(|e| e.to_string())?;
                 imported.playlist_name = final_name;
+                Some(new_pid)
             }
+        };
+        Ok((imported, synced_playlist_id))
+    }
+
+    fn push_imported_to_cloud_bg(
+        &self,
+        destination: &str,
+        playlist_id: Option<String>,
+        imported_tracks: Vec<TrackItem>,
+    ) {
+        if destination == "favorites" {
+            if let Some(token) = self.yandex_token() {
+                thread::spawn(move || {
+                    if let Ok(uid) = providers::get_yandex_account_uid(&token) {
+                        let _ = sync::cloud_push_favorites_batch(&token, &uid, &imported_tracks);
+                    }
+                });
+            }
+        } else if let Some(pid) = playlist_id {
+            self.push_playlist_cloud_bg(&pid, None, false);
         }
-        Ok(imported)
     }
 
     pub fn create_playlist_share_async(&self, name: String, tracks: Vec<TrackItem>) {
@@ -1757,7 +2396,7 @@ impl Backend {
             } else {
                 importer::import_external_tracks(&raw_input, &ym_token)
             };
-            let res = import_res.and_then(|imported| {
+            let persisted = import_res.and_then(|imported| {
                 let mut conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
                 Self::persist_imported_tracks(
                     &mut conn,
@@ -1767,10 +2406,16 @@ impl Backend {
                     custom_playlist_name,
                 )
             });
-            let ok = res.is_ok();
-            this.bus.send(BackendEvent::ExternalImportDone(res));
-            if ok {
-                this.load_initial_data_async();
+            match persisted {
+                Ok((imported, playlist_id_opt)) => {
+                    let tracks_for_cloud = imported.tracks.clone();
+                    this.bus.send(BackendEvent::ExternalImportDone(Ok(imported)));
+                    this.push_imported_to_cloud_bg(&destination, playlist_id_opt, tracks_for_cloud);
+                    this.load_initial_data_async();
+                }
+                Err(e) => {
+                    this.bus.send(BackendEvent::ExternalImportDone(Err(e)));
+                }
             }
         });
     }
@@ -1784,7 +2429,7 @@ impl Backend {
     ) {
         let this = self.clone();
         thread::spawn(move || {
-            let res = (|| -> Result<importer::ExternalImportResult, String> {
+            let persisted = (|| -> Result<(importer::ExternalImportResult, Option<String>), String> {
                 let src_path = PathBuf::from(file_path.trim());
                 let ext_ok = src_path
                     .extension()
@@ -1850,10 +2495,16 @@ impl Backend {
                 )
             })();
 
-            let ok = res.is_ok();
-            this.bus.send(BackendEvent::ExternalImportDone(res));
-            if ok {
-                this.load_initial_data_async();
+            match persisted {
+                Ok((imported, playlist_id_opt)) => {
+                    let tracks_for_cloud = imported.tracks.clone();
+                    this.bus.send(BackendEvent::ExternalImportDone(Ok(imported)));
+                    this.push_imported_to_cloud_bg(&destination, playlist_id_opt, tracks_for_cloud);
+                    this.load_initial_data_async();
+                }
+                Err(e) => {
+                    this.bus.send(BackendEvent::ExternalImportDone(Err(e)));
+                }
             }
         });
     }
@@ -1902,9 +2553,15 @@ impl Backend {
                         }
                         sync::stop_lan_host();
                         std::thread::sleep(std::time::Duration::from_millis(220));
-                        std::process::exit(0);
+                        this.bus.send(BackendEvent::TrayQuit);
                     }
                     Err(e) => {
+                        this.bus.send(BackendEvent::AppUpdateProgress {
+                            stage: "error".to_string(),
+                            percent: 0,
+                            downloaded_bytes: 0,
+                            total_bytes: 0,
+                        });
                         this.bus.send(BackendEvent::Toast {
                             kind: ToastKind::Error,
                             message: format!("Ошибка обновления: {}", e),
@@ -1977,20 +2634,21 @@ impl Backend {
         let Some(token) = self.yandex_token() else {
             return;
         };
+        if self.cloud_pull_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let this = self.clone();
         thread::spawn(move || {
+            let _guard = AtomicFlagGuard(Arc::clone(&this.cloud_pull_in_flight));
             if let Ok(Some(summary)) = sync::cloud_sync_pull(&this.db, &token) {
                 this.apply_persisted_audio_settings();
                 this.bus.send(BackendEvent::SyncImported(summary));
                 this.load_initial_data_async();
             }
-            let device_id = {
-                let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
-                db::get_or_create_device_id(&conn).unwrap_or_default()
-            };
+            let device_id = this.device_id.as_str();
             if !device_id.is_empty() {
                 if let Ok(uid) = providers::get_yandex_account_uid(&token) {
-                    if let Ok(pb_opt) = sync::cloud_pull_playback(&token, &uid, &device_id) {
+                    if let Ok(pb_opt) = sync::cloud_pull_playback(&token, &uid, device_id) {
                         this.bus.send(BackendEvent::CloudPlaybackPulled(pb_opt));
                     }
                 }
@@ -2024,12 +2682,13 @@ impl Backend {
         let Some(token) = self.yandex_token() else {
             return;
         };
+        if self.cloud_push_pb_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let this = self.clone();
         thread::spawn(move || {
-            let device_id = {
-                let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
-                db::get_or_create_device_id(&conn).unwrap_or_default()
-            };
+            let _guard = AtomicFlagGuard(Arc::clone(&this.cloud_push_pb_in_flight));
+            let device_id = this.device_id.as_str();
             if device_id.is_empty() {
                 return;
             }
@@ -2038,7 +2697,7 @@ impl Backend {
                 let _ = sync::cloud_push_playback(
                     &token,
                     &uid,
-                    &device_id,
+                    device_id,
                     &device_name,
                     current_track.as_ref(),
                     &queue_tracks,
@@ -2066,7 +2725,7 @@ impl Backend {
             if options.reset_preferences {
                 {
                     let p = this.player.lock().unwrap_or_else(|e| e.into_inner());
-                    p.set_eq_gains([0.0; 5]);
+                    p.set_eq_gains([0.0; audio::EQ_BANDS]);
                     p.set_crossfade_ms(500);
                 }
                 audio::set_loudness_norm(false);
@@ -2117,8 +2776,32 @@ impl Backend {
     // ── Collaborative Listening Rooms ───────────────────────────────────────
 
     fn my_room_uid(&self) -> String {
-        let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
-        db::get_or_create_device_id(&conn).unwrap_or_else(|_| "abyss-local-user".to_string())
+        self.device_id.as_ref().clone()
+    }
+
+    fn remember_room_display_name(&self, display_name: &str) {
+        let trimmed = display_name.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mut g) = self.last_room_display_name.lock() {
+                *g = trimmed.to_string();
+            }
+        }
+    }
+
+    fn cached_room_display_name(&self) -> String {
+        self.last_room_display_name
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(sync::get_device_name)
+    }
+
+    fn trigger_room_repoll_inline(&self, code: &str, uid: &str) {
+        let display_name = self.cached_room_display_name();
+        if let Ok(snap) = rooms::poll_room(code, uid, &display_name, false) {
+            self.bus.send(BackendEvent::RoomSnapshotUpdated(Ok(snap)));
+        }
     }
 
     pub fn room_create_async(
@@ -2130,6 +2813,7 @@ impl Backend {
         position_sec: f64,
         is_playing: bool,
     ) {
+        self.remember_room_display_name(&display_name);
         let this = self.clone();
         thread::spawn(move || {
             let uid = this.my_room_uid();
@@ -2147,6 +2831,7 @@ impl Backend {
     }
 
     pub fn room_join_async(&self, code: String, display_name: String) {
+        self.remember_room_display_name(&display_name);
         let this = self.clone();
         thread::spawn(move || {
             let uid = this.my_room_uid();
@@ -2156,8 +2841,13 @@ impl Backend {
     }
 
     pub fn room_poll_async(&self, code: String, display_name: String, is_host: bool) {
+        self.remember_room_display_name(&display_name);
+        if self.room_poll_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let this = self.clone();
         thread::spawn(move || {
+            let _guard = AtomicFlagGuard(Arc::clone(&this.room_poll_in_flight));
             let uid = this.my_room_uid();
             let res = rooms::poll_room(&code, &uid, &display_name, is_host);
             this.bus.send(BackendEvent::RoomSnapshotUpdated(res));
@@ -2171,10 +2861,20 @@ impl Backend {
         position_sec: f64,
         is_playing: bool,
     ) {
+        if self.room_sync_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let this = self.clone();
         thread::spawn(move || {
+            let _guard = AtomicFlagGuard(Arc::clone(&this.room_sync_in_flight));
             let uid = this.my_room_uid();
-            let _ = rooms::sync_room_playback(&code, &uid, current_track, position_sec, is_playing);
+            match rooms::sync_room_playback(&code, &uid, current_track, position_sec, is_playing) {
+                Ok(()) => this.trigger_room_repoll_inline(&code, &uid),
+                Err(e) => this.bus.send(BackendEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: format!("Ошибка синхронизации комнаты: {}", e),
+                }),
+            }
         });
     }
 
@@ -2182,7 +2882,13 @@ impl Backend {
         let this = self.clone();
         thread::spawn(move || {
             let uid = this.my_room_uid();
-            let _ = rooms::update_room_queue(&code, &uid, &queue);
+            match rooms::update_room_queue(&code, &uid, &queue) {
+                Ok(()) => this.trigger_room_repoll_inline(&code, &uid),
+                Err(e) => this.bus.send(BackendEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: format!("Ошибка обновления очереди комнаты: {}", e),
+                }),
+            }
         });
     }
 
@@ -2190,15 +2896,28 @@ impl Backend {
         let this = self.clone();
         thread::spawn(move || {
             let uid = this.my_room_uid();
-            let _ = rooms::update_room_permissions(&code, &uid, permissions);
+            match rooms::update_room_permissions(&code, &uid, permissions) {
+                Ok(()) => this.trigger_room_repoll_inline(&code, &uid),
+                Err(e) => this.bus.send(BackendEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: format!("Ошибка обновления прав комнаты: {}", e),
+                }),
+            }
         });
     }
 
     pub fn room_send_message_async(&self, code: String, sender_name: String, text: String) {
+        self.remember_room_display_name(&sender_name);
         let this = self.clone();
         thread::spawn(move || {
             let uid = this.my_room_uid();
-            let _ = rooms::send_room_message(&code, &uid, &sender_name, &text);
+            match rooms::send_room_message(&code, &uid, &sender_name, &text) {
+                Ok(()) => this.trigger_room_repoll_inline(&code, &uid),
+                Err(e) => this.bus.send(BackendEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: format!("Ошибка отправки сообщения в комнату: {}", e),
+                }),
+            }
         });
     }
 
@@ -2206,7 +2925,12 @@ impl Backend {
         let this = self.clone();
         thread::spawn(move || {
             let uid = this.my_room_uid();
-            let _ = rooms::leave_or_close_room(&code, &uid, is_host);
+            if let Err(e) = rooms::leave_or_close_room(&code, &uid, is_host) {
+                this.bus.send(BackendEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: format!("Ошибка выхода из комнаты: {}", e),
+                });
+            }
             this.bus.send(BackendEvent::RoomClosed);
         });
     }

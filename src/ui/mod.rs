@@ -27,7 +27,9 @@ use crate::state::{ActiveOverlay, AppState, NavTab};
 use crate::ui::design_system::{BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken, ScrollKind};
 use crate::ui::icons::{draw_icon, Icon};
 use crate::ui::images::ImageCache;
-use crate::ui::shaders::{paint_glass_surface, paint_seasonal_gpu, ShaderPipeline, SharedShaders};
+use crate::ui::shaders::{
+    paint_glass_surface, paint_seasonal_particles, ShaderPipeline, SharedShaders,
+};
 use crate::ui::theme::{
     apply_egui_style, blend, load_bundled_fonts, preset_by_id, with_alpha, AbyssColors,
 };
@@ -39,9 +41,12 @@ pub struct AbyssApp {
     events_rx: Receiver<BackendEvent>,
     images: ImageCache,
     shaders: SharedShaders,
+    cached_colors: AbyssColors,
     last_theme_sig: (String, bool),
     tray_menu_pos: Option<Pos2>,
     tray_menu_opened_at: Instant,
+    tray_menu_focus_sent: bool,
+    tray_menu_ever_focused: bool,
     window_hidden: bool,
     allow_quit: bool,
     main_scroll_offset_y: f32,
@@ -80,9 +85,12 @@ impl AbyssApp {
             events_rx,
             images: ImageCache::new(),
             shaders,
+            cached_colors: colors,
             last_theme_sig,
             tray_menu_pos: None,
             tray_menu_opened_at: Instant::now(),
+            tray_menu_focus_sent: false,
+            tray_menu_ever_focused: false,
             window_hidden: false,
             allow_quit: false,
             main_scroll_offset_y: 0.0,
@@ -130,12 +138,12 @@ impl AbyssApp {
                     .map(|t| t.duration_seconds)
                     .unwrap_or(0);
                 let target = self.state.playback.position_sec.saturating_add(5);
-                self.backend
-                    .seek(if dur > 0 { target.min(dur) } else { target });
+                let clamped = if dur > 0 { target.min(dur) } else { target };
+                self.state.seek_to(clamped, &self.backend);
             } else if i.key_pressed(Key::ArrowLeft) && self.state.current_track.is_some() {
                 clear_stale_focus = true;
-                self.backend
-                    .seek(self.state.playback.position_sec.saturating_sub(5));
+                let target = self.state.playback.position_sec.saturating_sub(5);
+                self.state.seek_to(target, &self.backend);
             } else if i.key_pressed(Key::M) {
                 self.backend.toggle_mute();
             } else if i.key_pressed(Key::L) {
@@ -654,7 +662,7 @@ impl AbyssApp {
             return;
         };
 
-        let popup_size = Vec2::new(258.0, 214.0);
+        let popup_size = Vec2::new(236.0, 224.0);
         let ppp = ctx.pixels_per_point().max(1.0);
         let logical_x = (anchor.x / ppp - popup_size.x * 0.5).max(8.0);
         let logical_y = (anchor.y / ppp - popup_size.y - 12.0).max(8.0);
@@ -691,12 +699,22 @@ impl AbyssApp {
             .unwrap_or_else(|| "Abyss Music Reloaded".to_string());
         let is_playing = self.state.playback.is_playing;
         let opened_recently = self.tray_menu_opened_at.elapsed() < Duration::from_millis(450);
+        let mut focus_sent = self.tray_menu_focus_sent;
+        let mut ever_focused = self.tray_menu_ever_focused;
 
         ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
-            if !opened_recently && !vctx.input(|i| i.focused) {
-                close_popup = true;
+            if !focus_sent {
+                vctx.send_viewport_cmd(ViewportCommand::Focus);
+                focus_sent = true;
             }
-            if vctx.input(|i| i.key_pressed(Key::Escape)) {
+            let is_focused = vctx.input(|i| i.focused);
+            let has_ptr = vctx.input(|i| i.pointer.has_pointer());
+            if is_focused || has_ptr {
+                ever_focused = true;
+            }
+            if (ever_focused && !is_focused && !has_ptr && !opened_recently)
+                || vctx.input(|i| i.key_pressed(Key::Escape))
+            {
                 close_popup = true;
             }
 
@@ -705,50 +723,51 @@ impl AbyssApp {
                     egui::Frame::NONE
                         .fill(colors.bg_surface)
                         .stroke(Stroke::new(1.0_f32, colors.border_hover))
-                        .inner_margin(egui::Margin::same(12)),
+                        .inner_margin(egui::Margin::same(10)),
                 )
                 .show(vctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     ui.label(
                         egui::RichText::new("ABYSS MUSIC")
-                            .font(FontId::new(10.5, egui::FontFamily::Name("extrabold".into())))
+                            .font(FontId::new(10.0, egui::FontFamily::Name("extrabold".into())))
                             .color(colors.accent),
                     );
-                    ui.add_space(2.0);
-                    let clip_r = Rect::from_min_size(ui.cursor().min, Vec2::new(230.0, 34.0));
-                    let _ = ui.allocate_exact_size(Vec2::new(230.0, 34.0), Sense::hover());
+                    let clip_w = ui.available_width();
+                    let clip_r = Rect::from_min_size(ui.cursor().min, Vec2::new(clip_w, 32.0));
+                    let _ = ui.allocate_exact_size(Vec2::new(clip_w, 32.0), Sense::hover());
                     let p = ui.painter().with_clip_rect(clip_r);
                     p.text(
-                        Pos2::new(clip_r.left(), clip_r.top() + 9.0),
+                        Pos2::new(clip_r.left(), clip_r.top() + 8.0),
                         Align2::LEFT_CENTER,
                         &track_title,
                         FontRole::Card.font_id(),
                         colors.text_primary,
                     );
                     p.text(
-                        Pos2::new(clip_r.left(), clip_r.top() + 26.0),
+                        Pos2::new(clip_r.left(), clip_r.top() + 24.0),
                         Align2::LEFT_CENTER,
                         &track_artist,
                         FontRole::Micro.font_id(),
                         colors.text_muted,
                     );
 
-                    ui.add_space(6.0);
-
                     let (tr_r, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 34.0),
+                        Vec2::new(ui.available_width(), 28.0),
                         Sense::hover(),
                     );
                     ui.painter()
-                        .rect_filled(tr_r, CornerRadius::same(10), colors.bg_elevated);
+                        .rect_filled(tr_r, CornerRadius::same(9), colors.bg_elevated);
                     let cx = tr_r.center().x;
                     let cy = tr_r.center().y;
 
                     let prev_r =
-                        Rect::from_center_size(Pos2::new(cx - 46.0, cy), Vec2::splat(28.0));
-                    let prev_resp = ui.interact(prev_r, Id::new("tray_prev"), Sense::click());
+                        Rect::from_center_size(Pos2::new(cx - 44.0, cy), Vec2::splat(24.0));
+                    let prev_resp = ui
+                        .interact(prev_r, Id::new("tray_prev"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     draw_icon(
                         ui.painter(),
-                        prev_r.shrink(6.0),
+                        prev_r.shrink(5.0),
                         Icon::Prev,
                         if prev_resp.hovered() {
                             colors.text_primary
@@ -760,13 +779,15 @@ impl AbyssApp {
                         do_prev = true;
                     }
 
-                    let play_r = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(28.0));
-                    let play_resp = ui.interact(play_r, Id::new("tray_play"), Sense::click());
+                    let play_r = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(24.0));
+                    let play_resp = ui
+                        .interact(play_r, Id::new("tray_play"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     ui.painter()
-                        .circle_filled(play_r.center(), 13.0, colors.accent);
+                        .circle_filled(play_r.center(), 11.5, colors.accent);
                     draw_icon(
                         ui.painter(),
-                        play_r.shrink(7.0),
+                        play_r.shrink(6.0),
                         if is_playing { Icon::Pause } else { Icon::Play },
                         colors.accent_on,
                     );
@@ -775,11 +796,13 @@ impl AbyssApp {
                     }
 
                     let next_r =
-                        Rect::from_center_size(Pos2::new(cx + 46.0, cy), Vec2::splat(28.0));
-                    let next_resp = ui.interact(next_r, Id::new("tray_next"), Sense::click());
+                        Rect::from_center_size(Pos2::new(cx + 44.0, cy), Vec2::splat(24.0));
+                    let next_resp = ui
+                        .interact(next_r, Id::new("tray_next"), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     draw_icon(
                         ui.painter(),
-                        next_r.shrink(6.0),
+                        next_r.shrink(5.0),
                         Icon::Next,
                         if next_resp.hovered() {
                             colors.text_primary
@@ -791,7 +814,7 @@ impl AbyssApp {
                         do_next = true;
                     }
 
-                    ui.add_space(8.0);
+                    ui.add_space(2.0);
 
                     if tray_menu_row(
                         ui,
@@ -815,6 +838,9 @@ impl AbyssApp {
                 });
         });
 
+        self.tray_menu_focus_sent = focus_sent;
+        self.tray_menu_ever_focused = ever_focused;
+
         if do_prev {
             self.state.play_prev(&self.backend);
         }
@@ -834,11 +860,14 @@ impl AbyssApp {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
         if do_quit {
-            self.backend.stop();
-            std::process::exit(0);
+            self.state.flush_before_exit(&self.backend);
+            self.allow_quit = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         if close_popup {
             self.tray_menu_pos = None;
+            self.tray_menu_focus_sent = false;
+            self.tray_menu_ever_focused = false;
         }
     }
 }
@@ -851,7 +880,7 @@ fn tray_menu_row(
     danger: bool,
     colors: &AbyssColors,
 ) -> bool {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
     if resp.hovered() {
         let hover_bg = if danger {
             with_alpha(colors.danger, 36)
@@ -905,33 +934,45 @@ impl eframe::App for AbyssApp {
                 BackendEvent::TrayToggleMenu { x, y } => {
                     if self.tray_menu_pos.is_some() {
                         self.tray_menu_pos = None;
+                        self.tray_menu_focus_sent = false;
+                        self.tray_menu_ever_focused = false;
                     } else {
                         self.tray_menu_pos = Some(Pos2::new(x, y));
                         self.tray_menu_opened_at = Instant::now();
+                        self.tray_menu_focus_sent = false;
+                        self.tray_menu_ever_focused = false;
                     }
                 }
                 BackendEvent::TrayQuit => {
                     self.tray_menu_pos = None;
+                    self.state.flush_before_exit(&self.backend);
                     self.allow_quit = true;
-                    self.backend.stop();
-                    std::process::exit(0);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 other => self.state.handle_event(other, &self.backend),
             }
         }
 
-        self.images.poll_uploads(ctx);
         self.state.tick(&self.backend);
+
+        // Early-return when minimized to tray with no tray popup visible
+        if self.window_hidden && self.tray_menu_pos.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+            return;
+        }
+
+        self.images.poll_uploads(ctx);
         self.handle_keyboard_hotkeys(ctx);
 
-        let preset = preset_by_id(&self.state.theme_id);
-        let colors = AbyssColors::from_preset(preset, self.state.is_light_theme);
         if self.last_theme_sig.0 != self.state.theme_id
             || self.last_theme_sig.1 != self.state.is_light_theme
         {
-            apply_egui_style(ctx, &colors);
+            let preset = preset_by_id(&self.state.theme_id);
+            self.cached_colors = AbyssColors::from_preset(preset, self.state.is_light_theme);
+            apply_egui_style(ctx, &self.cached_colors);
             self.last_theme_sig = (self.state.theme_id.clone(), self.state.is_light_theme);
         }
+        let colors = self.cached_colors;
 
         // Custom Abyss dark tray popup (rendered as independent viewport above taskbar!)
         self.show_custom_tray_popup(ctx, &colors);
@@ -953,251 +994,275 @@ impl eframe::App for AbyssApp {
 
         let is_compact = ctx.screen_rect().width() <= player_bar::COMPACT_UI_MAX_WIDTH;
 
-        // 2. Desktop 248px Left Sidebar OR Responsive Mobile TopBar + 5-Tab Bottom Nav
-        if !is_compact {
-            egui::SidePanel::left("abyss_sidebar")
-                .exact_width(248.0)
-                .resizable(false)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(colors.bg_sidebar)
-                        .inner_margin(egui::Margin::symmetric(12, 8)),
-                )
-                .show(ctx, |ui| {
-                    sidebar::show_sidebar(
-                        ui,
-                        &mut self.state,
-                        &self.backend,
-                        &self.shaders,
-                        &colors,
-                    );
-                });
-
-            // Paint ONE single hairline border strictly on the outer right edge of the 248px sidebar
-            {
-                let screen = ctx.screen_rect();
-                let fg = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Background,
-                    Id::new("sidebar_outer_divider"),
-                ));
-                let line_col = if colors.is_light {
-                    Color32::from_rgba_unmultiplied(17, 17, 22, 18)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 13)
-                };
-                fg.line_segment(
-                    [
-                        Pos2::new(screen.left() + 248.0, screen.top() + 34.0),
-                        Pos2::new(screen.left() + 248.0, screen.bottom()),
-                    ],
-                    Stroke::new(1.0_f32, line_col),
-                );
-            }
-        } else {
-            // Top compact bar (`ABYSS` shimmer, account chip, Room w/ badge, Import, EQ, Settings)
-            egui::TopBottomPanel::top("abyss_mobile_top_bar")
-                .exact_height(48.0)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(colors.bg_sidebar)
-                        .stroke(Stroke::new(1.0_f32, colors.border))
-                        .inner_margin(egui::Margin::symmetric(10, 6)),
-                )
-                .show(ctx, |ui| {
-                    sidebar::show_mobile_top_bar(
-                        ui,
-                        &mut self.state,
-                        &self.backend,
-                        &self.shaders,
-                        &colors,
-                    );
-                });
-
-            // Bottom 5-tab nav (`Главная`, `Поиск`, `Мне нравится`, `Статистика`, `Коллекция`)
-            egui::TopBottomPanel::bottom("abyss_compact_nav")
-                .exact_height(58.0)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(colors.bg_sidebar)
-                        .stroke(Stroke::new(1.0_f32, colors.border))
-                        .inner_margin(egui::Margin::symmetric(8, 6)),
-                )
-                .show(ctx, |ui| {
-                    let is_collection_active = matches!(
-                        self.state.active_tab,
-                        NavTab::Library | NavTab::Playlist(_)
-                    );
-                    let tabs = [
-                        (
-                            NavTab::Home,
-                            Icon::Home,
-                            "Главная",
-                            self.state.active_tab == NavTab::Home,
-                        ),
-                        (
-                            NavTab::Search,
-                            Icon::Search,
-                            "Поиск",
-                            self.state.active_tab == NavTab::Search,
-                        ),
-                        (
-                            NavTab::Favorites,
-                            if self.state.active_tab == NavTab::Favorites {
-                                Icon::HeartFilled
-                            } else {
-                                Icon::Heart
-                            },
-                            "Мне нравится",
-                            self.state.active_tab == NavTab::Favorites,
-                        ),
-                        (
-                            NavTab::Stats,
-                            Icon::Stats,
-                            "Статистика",
-                            self.state.active_tab == NavTab::Stats,
-                        ),
-                        (
-                            NavTab::Library,
-                            Icon::Library,
-                            "Коллекция",
-                            is_collection_active,
-                        ),
-                    ];
-                    let item_w = ui.available_width() / tabs.len() as f32;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        for (tab, ic, lbl, active) in tabs {
-                            let (r, resp) =
-                                ui.allocate_exact_size(Vec2::new(item_w, 46.0), Sense::click());
-                            let col = if active {
-                                colors.accent
-                            } else if resp.hovered() {
-                                colors.text_primary
-                            } else {
-                                colors.text_muted
-                            };
-                            draw_icon(
-                                ui.painter(),
-                                Rect::from_center_size(
-                                    Pos2::new(r.center().x, r.top() + 14.0),
-                                    Vec2::splat(18.0),
-                                ),
-                                ic,
-                                col,
-                            );
-                            ui.painter().text(
-                                Pos2::new(r.center().x, r.bottom() - 8.0),
-                                Align2::CENTER_CENTER,
-                                lbl,
-                                FontRole::Micro.font_id(),
-                                col,
-                            );
-                            if resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.state.navigate(tab, &self.backend);
-                            }
-                        }
-                    });
-                });
-        }
-
-        // 3. Main Workspace (with TopSearchBar + ScrollKind::Vertical)
-        let side_pad = if is_compact { 12 } else { 26 };
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(colors.bg_base)
-                    .inner_margin(egui::Margin {
-                        left: side_pad,
-                        right: side_pad,
-                        top: 8,
-                        bottom: 0,
-                    }),
+        // Detect fullscreen occlusion (NowPlaying settled at >= 0.999 or opaque Splash)
+        let np_raw = if self.state.current_track.is_some() {
+            ctx.animate_bool_with_time(
+                Id::new("now_playing_anim"),
+                self.state.now_playing_open,
+                MotionSpec::BASE_SEC,
             )
-            .show(ctx, |ui| {
-                top_search_bar::show_top_search_bar(
-                    ui,
-                    &mut self.state,
-                    &self.backend,
-                    &self.shaders,
-                    &colors,
-                );
-                ui.add_space(if is_compact { 10.0 } else { 16.0 });
+        } else {
+            0.0
+        };
+        let np_anim = MotionSpec::ease_standard(np_raw);
+        let np_animating = np_raw > 0.001 && np_raw < 0.999;
+        let occluded_by_fullscreen = (self.state.now_playing_open
+            && self.state.current_track.is_some()
+            && np_anim >= 0.999)
+            || self.state.splash_alpha >= 0.999;
 
-                let mut scroll_area = ScrollKind::Vertical
-                    .area("main_content_scroll")
-                    .auto_shrink([false, false]);
-                if self.scroll_to_top_requested {
-                    scroll_area = scroll_area.vertical_scroll_offset(0.0);
-                    self.scroll_to_top_requested = false;
-                }
-
-                let scroll_out = scroll_area.show(ui, |ui| {
-                    let elapsed = self.state.tab_changed_at.elapsed().as_secs_f32();
-                    let t = MotionSpec::ease_standard(
-                        (elapsed / MotionSpec::BASE_SEC).clamp(0.0, 1.0),
-                    );
-                    let slide_y = (1.0 - t) * 10.0;
-                    if slide_y > 0.1 {
-                        ui.add_space(slide_y);
-                    }
-
-                    views::show_active_view(
-                        ui,
-                        &mut self.state,
-                        &self.backend,
-                        &mut self.images,
-                        &self.shaders,
-                        &colors,
-                    );
-                    ui.add_space(if is_compact { 148.0 } else { 116.0 });
-                });
-                self.main_scroll_offset_y = scroll_out.state.offset.y;
-            });
-
-        // 3b. Full-window GPU Seasonal Effects overlay (non-interactive, below modals & dock)
         let is_seasonal = matches!(
             self.state.theme_id.as_str(),
             "winter" | "spring" | "summer" | "autumn"
         );
-        if is_seasonal && !self.state.now_playing_open {
-            let screen = ctx.screen_rect();
-            let s_rect = Rect::from_min_max(
-                Pos2::new(screen.left(), screen.top() + 34.0),
-                screen.max,
-            );
-            let time = ctx.input(|i| i.time) as f32;
-            let sp = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                Id::new("seasonal_gpu_layer"),
-            ));
-            paint_seasonal_gpu(
-                &sp,
-                s_rect,
-                &self.shaders,
-                &self.state.theme_id,
-                time,
-                self.state.is_light_theme,
-            );
-        }
+        let is_seasonal_visible =
+            is_seasonal && !self.state.now_playing_open && !occluded_by_fullscreen;
 
-        // 4. Floating Glass Player Dock + Scroll-to-Top + Floating Update & Handoff Banners
-        player_bar::show_floating_player_dock(
-            ctx,
-            &mut self.state,
-            &self.backend,
-            &mut self.images,
-            &self.shaders,
-            &colors,
-        );
-        self.show_scroll_to_top_button(ctx, is_compact, &colors);
-        self.show_floating_update_banner(ctx, is_compact, &colors);
-        self.show_floating_handoff_banner(ctx, is_compact, &colors);
+        if !occluded_by_fullscreen {
+            // 2. Desktop 248px Left Sidebar OR Responsive Mobile TopBar + 5-Tab Bottom Nav
+            if !is_compact {
+                egui::SidePanel::left("abyss_sidebar")
+                    .exact_width(248.0)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(colors.bg_sidebar)
+                            .inner_margin(egui::Margin::symmetric(12, 8)),
+                    )
+                    .show(ctx, |ui| {
+                        sidebar::show_sidebar(
+                            ui,
+                            &mut self.state,
+                            &self.backend,
+                            &self.shaders,
+                            &colors,
+                        );
+                    });
+
+                // Paint ONE single hairline border strictly on the outer right edge of the 248px sidebar
+                {
+                    let screen = ctx.screen_rect();
+                    let fg = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Middle,
+                        Id::new("sidebar_outer_divider"),
+                    ));
+                    let line_col = if colors.is_light {
+                        Color32::from_rgba_unmultiplied(17, 17, 22, 18)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 13)
+                    };
+                    fg.line_segment(
+                        [
+                            Pos2::new(screen.left() + 248.0, screen.top() + 34.0),
+                            Pos2::new(screen.left() + 248.0, screen.bottom()),
+                        ],
+                        Stroke::new(1.0_f32, line_col),
+                    );
+                }
+            } else {
+                // Top compact bar (`ABYSS` shimmer, account chip, Room w/ badge, Import, EQ, Settings)
+                egui::TopBottomPanel::top("abyss_mobile_top_bar")
+                    .exact_height(48.0)
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(colors.bg_sidebar)
+                            .stroke(Stroke::new(1.0_f32, colors.border))
+                            .inner_margin(egui::Margin::symmetric(10, 6)),
+                    )
+                    .show(ctx, |ui| {
+                        sidebar::show_mobile_top_bar(
+                            ui,
+                            &mut self.state,
+                            &self.backend,
+                            &self.shaders,
+                            &colors,
+                        );
+                    });
+
+                // Bottom 5-tab nav (`Главная`, `Поиск`, `Мне нравится`, `Статистика`, `Коллекция`)
+                egui::TopBottomPanel::bottom("abyss_compact_nav")
+                    .exact_height(58.0)
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(colors.bg_sidebar)
+                            .stroke(Stroke::new(1.0_f32, colors.border))
+                            .inner_margin(egui::Margin::symmetric(8, 6)),
+                    )
+                    .show(ctx, |ui| {
+                        let is_collection_active = matches!(
+                            self.state.active_tab,
+                            NavTab::Library | NavTab::Playlist(_)
+                        );
+                        let tabs = [
+                            (
+                                NavTab::Home,
+                                Icon::Home,
+                                "Главная",
+                                self.state.active_tab == NavTab::Home,
+                            ),
+                            (
+                                NavTab::Search,
+                                Icon::Search,
+                                "Поиск",
+                                self.state.active_tab == NavTab::Search,
+                            ),
+                            (
+                                NavTab::Favorites,
+                                if self.state.active_tab == NavTab::Favorites {
+                                    Icon::HeartFilled
+                                } else {
+                                    Icon::Heart
+                                },
+                                "Мне нравится",
+                                self.state.active_tab == NavTab::Favorites,
+                            ),
+                            (
+                                NavTab::Stats,
+                                Icon::Stats,
+                                "Статистика",
+                                self.state.active_tab == NavTab::Stats,
+                            ),
+                            (
+                                NavTab::Library,
+                                Icon::Library,
+                                "Коллекция",
+                                is_collection_active,
+                            ),
+                        ];
+                        let item_w = ui.available_width() / tabs.len() as f32;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (tab, ic, lbl, active) in tabs {
+                                let (r, resp) =
+                                    ui.allocate_exact_size(Vec2::new(item_w, 46.0), Sense::click());
+                                let col = if active {
+                                    colors.accent
+                                } else if resp.hovered() {
+                                    colors.text_primary
+                                } else {
+                                    colors.text_muted
+                                };
+                                draw_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(
+                                        Pos2::new(r.center().x, r.top() + 14.0),
+                                        Vec2::splat(18.0),
+                                    ),
+                                    ic,
+                                    col,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(r.center().x, r.bottom() - 8.0),
+                                    Align2::CENTER_CENTER,
+                                    lbl,
+                                    FontRole::Micro.font_id(),
+                                    col,
+                                );
+                                if resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.state.navigate(tab, &self.backend);
+                                }
+                            }
+                        });
+                    });
+            }
+
+            // 3. Main Workspace (with TopSearchBar + ScrollKind::Vertical)
+            let side_pad = if is_compact { 12 } else { 26 };
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(colors.bg_base)
+                        .inner_margin(egui::Margin {
+                            left: side_pad,
+                            right: side_pad,
+                            top: 8,
+                            bottom: 0,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    top_search_bar::show_top_search_bar(
+                        ui,
+                        &mut self.state,
+                        &self.backend,
+                        &self.shaders,
+                        &colors,
+                    );
+                    ui.add_space(if is_compact { 10.0 } else { 16.0 });
+
+                    let mut scroll_area = ScrollKind::Vertical
+                        .area("main_content_scroll")
+                        .auto_shrink([false, false]);
+                    if self.scroll_to_top_requested {
+                        scroll_area = scroll_area.vertical_scroll_offset(0.0);
+                        self.scroll_to_top_requested = false;
+                    }
+
+                    let scroll_out = scroll_area.show(ui, |ui| {
+                        let elapsed = self.state.tab_changed_at.elapsed().as_secs_f32();
+                        let t = MotionSpec::ease_standard(
+                            (elapsed / MotionSpec::BASE_SEC).clamp(0.0, 1.0),
+                        );
+                        let slide_y = (1.0 - t) * 10.0;
+                        if slide_y > 0.1 {
+                            ui.add_space(slide_y);
+                        }
+
+                        views::show_active_view(
+                            ui,
+                            &mut self.state,
+                            &self.backend,
+                            &mut self.images,
+                            &self.shaders,
+                            &colors,
+                        );
+                        ui.add_space(if is_compact { 148.0 } else { 116.0 });
+                    });
+                    self.main_scroll_offset_y = scroll_out.state.offset.y;
+                });
+
+            // 3b. Batched native seasonal particles overlay (non-interactive, skipped while room drawer animates)
+            let room_anim_now = ctx
+                .data(|d| d.get_temp::<bool>(Id::new("room_panel_animating")))
+                .unwrap_or(false);
+            if is_seasonal_visible && !room_anim_now {
+                let screen = ctx.screen_rect();
+                let s_rect = Rect::from_min_max(
+                    Pos2::new(screen.left(), screen.top() + 34.0),
+                    screen.max,
+                );
+                let time = ctx.input(|i| i.time) as f32;
+                let sp = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Middle,
+                    Id::new("seasonal_particles_layer"),
+                ));
+                paint_seasonal_particles(
+                    &sp,
+                    s_rect,
+                    &self.state.theme_id,
+                    time,
+                    self.state.is_light_theme,
+                );
+            }
+
+            // 4. Floating Glass Player Dock + Scroll-to-Top + Floating Update & Handoff Banners
+            player_bar::show_floating_player_dock(
+                ctx,
+                &mut self.state,
+                &self.backend,
+                &mut self.images,
+                &self.shaders,
+                &colors,
+            );
+            self.show_scroll_to_top_button(ctx, is_compact, &colors);
+            self.show_floating_update_banner(ctx, is_compact, &colors);
+            self.show_floating_handoff_banner(ctx, is_compact, &colors);
+        }
 
         // 5. Overlays, Drawers, Modals, Toasts & Interactive Undo Toast
         overlays::show_all_overlays(
@@ -1358,23 +1423,50 @@ impl eframe::App for AbyssApp {
             ctx.request_repaint();
         }
 
-        // 8. Smart adaptive repaint scheduler (60 FPS when active/playing/seasonal, ultra-low CPU when idle!)
-        let needs_high_fps = !self.window_hidden
-            && (self.state.playback.is_playing
-                || is_seasonal
+        // 8. Adaptive VSync-locked refresh scheduler (never spins at max Hz when idle or paused)
+        let pointer_moving = ctx.input(|i| i.pointer.delta().length_sq() > 0.01);
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        let room_animating = ctx
+            .data(|d| d.get_temp::<bool>(Id::new("room_panel_animating")))
+            .unwrap_or(false);
+        let queue_animating = ctx
+            .data(|d| d.get_temp::<bool>(Id::new("queue_drawer_animating")))
+            .unwrap_or(false);
+        let karaoke_visible = !is_compact
+            && !self.state.mini_ticker_hidden
+            && self.state.current_track.is_some()
+            && self.state.lyrics.is_synced
+            && !occluded_by_fullscreen;
+        let needs_vsync = !self.window_hidden
+            && (room_animating
+                || queue_animating
+                || np_animating
+                || pointer_down
+                || pointer_moving
+                || (self.state.now_playing_open && self.state.playback.is_playing)
+                || (karaoke_visible && self.state.playback.is_playing)
+                || is_seasonal_visible
                 || self.state.splash_alpha > 0.01
                 || self.state.tab_changed_at.elapsed().as_millis() < 350
                 || self.state.is_loading_stream
                 || self.state.wave_loading
-                || self.state.is_searching
-                || self.tray_menu_pos.is_some());
+                || self.state.is_searching);
 
-        if needs_high_fps {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        if needs_vsync {
+            ctx.request_repaint();
         } else if self.window_hidden {
-            ctx.request_repaint_after(Duration::from_millis(400));
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if self.state.playback.is_playing {
+            ctx.request_repaint_after(Duration::from_millis(66));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(180));
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.state.flush_before_exit(&self.backend);
+        if let Some(gl) = gl {
+            crate::ui::shaders::destroy_shaders(&self.shaders, gl);
         }
     }
 }

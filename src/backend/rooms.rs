@@ -89,11 +89,11 @@ fn edge_room_post(body: &Value) -> Result<Value, String> {
         .map_err(|e| format!("Некорректный JSON от сервера комнат: {}", e))
 }
 
-fn sanitize_pos_sec(position_sec: f64) -> i64 {
+fn sanitize_pos_sec(position_sec: f64) -> f64 {
     if !position_sec.is_finite() || position_sec <= 0.0 {
-        0
+        0.0
     } else {
-        position_sec.min(86_400.0 * 7.0).round() as i64
+        (position_sec.min(86_400.0) * 100.0).round() / 100.0
     }
 }
 

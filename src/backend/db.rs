@@ -296,6 +296,7 @@ pub fn init_database_at(app_dir: &Path) -> Result<Connection, String> {
             seen_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_wave_seen_at ON wave_seen_history(seen_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_wave_seen_track_id ON wave_seen_history(track_id);
         CREATE TABLE IF NOT EXISTS yearly_listening_totals (
             year INTEGER PRIMARY KEY,
             total_seconds INTEGER NOT NULL DEFAULT 0
@@ -385,28 +386,31 @@ pub fn init_database_at(app_dir: &Path) -> Result<Connection, String> {
         let _ = conn.execute("DELETE FROM lyrics_cache", []);
         let _ = set_setting(&conn, "lyrics_cache_v5_migrated", "1");
     }
-    let _ = conn.execute(
-        "UPDATE track_yearly_stats
-         SET artist_id = 'sc-artist-name:' || trim(CASE WHEN instr(artist, ',') > 0 THEN substr(artist, 1, instr(artist, ',') - 1) ELSE artist END)
-         WHERE audio_url LIKE 'sc://%' AND (artist_id IS NULL OR trim(artist_id) = '') AND trim(artist) != ''",
-        [],
-    );
-    let _ = conn.execute(
-        "UPDATE artist_yearly_stats
-         SET artist_id = 'sc-artist-name:' || display_name
-         WHERE (artist_id IS NULL OR trim(artist_id) = '')
-           AND EXISTS (
-               SELECT 1 FROM tracks t
-               WHERE t.audio_url LIKE 'sc://%'
-                 AND lower(trim(CASE WHEN instr(t.artist, ',') > 0 THEN substr(t.artist, 1, instr(t.artist, ',') - 1) ELSE t.artist END)) = artist_yearly_stats.artist_name
-           )
-           AND NOT EXISTS (
-               SELECT 1 FROM tracks t
-               WHERE t.audio_url LIKE 'ym://%'
-                 AND lower(trim(CASE WHEN instr(t.artist, ',') > 0 THEN substr(t.artist, 1, instr(t.artist, ',') - 1) ELSE t.artist END)) = artist_yearly_stats.artist_name
-           )",
-        [],
-    );
+    if get_setting(&conn, "db_startup_backfill_v2")?.as_deref() != Some("1") {
+        let _ = conn.execute(
+            "UPDATE track_yearly_stats
+             SET artist_id = 'sc-artist-name:' || trim(CASE WHEN instr(artist, ',') > 0 THEN substr(artist, 1, instr(artist, ',') - 1) ELSE artist END)
+             WHERE audio_url LIKE 'sc://%' AND (artist_id IS NULL OR trim(artist_id) = '') AND trim(artist) != ''",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE artist_yearly_stats
+             SET artist_id = 'sc-artist-name:' || display_name
+             WHERE (artist_id IS NULL OR trim(artist_id) = '')
+               AND EXISTS (
+                   SELECT 1 FROM tracks t
+                   WHERE t.audio_url LIKE 'sc://%'
+                     AND lower(trim(CASE WHEN instr(t.artist, ',') > 0 THEN substr(t.artist, 1, instr(t.artist, ',') - 1) ELSE t.artist END)) = artist_yearly_stats.artist_name
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM tracks t
+                   WHERE t.audio_url LIKE 'ym://%'
+                     AND lower(trim(CASE WHEN instr(t.artist, ',') > 0 THEN substr(t.artist, 1, instr(t.artist, ',') - 1) ELSE t.artist END)) = artist_yearly_stats.artist_name
+               )",
+            [],
+        );
+        let _ = set_setting(&conn, "db_startup_backfill_v2", "1");
+    }
 
     // Одноразовый перенос накопленной статистики артистов в годовую статистику текущего года
     if get_setting(&conn, "yearly_stats_v1_migrated")?.as_deref() != Some("1") {
@@ -2098,7 +2102,14 @@ pub fn import_sync_snapshot(
     for (k, v) in &snapshot.settings {
         if !matches!(
             k.as_str(),
-            "eq_gains" | "crossfade_ms" | "audio_cache_limit_mb" | "loudness_norm" | "hide_ai_tracks"
+            "eq_gains"
+                | "crossfade_ms"
+                | "audio_cache_limit_mb"
+                | "loudness_norm"
+                | "hide_ai_tracks"
+                | "ui_theme_id"
+                | "ui_night_mode"
+                | "abyss_wave_settings"
         ) {
             continue;
         }
@@ -2108,6 +2119,34 @@ pub fn import_sync_snapshot(
             params![k, v],
         )
         .map_err(|e| e.to_string())?;
+    }
+    if let Some(ref theme_id) = snapshot.frontend_prefs.theme_id {
+        if !theme_id.trim().is_empty() {
+            tx.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('ui_theme_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![theme_id.trim()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(night) = snapshot.frontend_prefs.is_night_mode {
+        tx.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('ui_night_mode', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![if night { "1" } else { "0" }],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if let Some(ref wave) = snapshot.frontend_prefs.wave_settings {
+        if let Ok(json_str) = serde_json::to_string(wave) {
+            tx.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('abyss_wave_settings', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![json_str],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
 
     let mut imported_track_ids = std::collections::HashSet::new();
@@ -2432,7 +2471,7 @@ pub struct CloudUserPrefsData {
     pub wave_settings: Option<serde_json::Value>,
     #[serde(default)]
     pub liked_artists: Vec<String>,
-    pub eq_gains: Option<[f32; 5]>,
+    pub eq_gains: Option<Vec<f32>>,
     pub crossfade_ms: Option<u32>,
     #[serde(default)]
     pub play_history: Vec<SyncPlayHistoryRow>,
@@ -2553,14 +2592,45 @@ pub fn apply_cloud_v2_to_cache(
         frontend_prefs.wave_settings = p.wave_settings.clone();
         frontend_prefs.liked_artists = p.liked_artists.clone();
 
-        if let Some(eq) = p.eq_gains {
-            if let Ok(json) = serde_json::to_string(&eq) {
+        if let Some(ref theme_id) = p.theme_id {
+            if !theme_id.trim().is_empty() {
                 tx.execute(
-                    "INSERT INTO app_settings (key, value) VALUES ('eq_gains', ?1)
+                    "INSERT INTO app_settings (key, value) VALUES ('ui_theme_id', ?1)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![json],
+                    params![theme_id.trim()],
                 )
                 .map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(night) = p.is_night_mode {
+            tx.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('ui_night_mode', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![if night { "1" } else { "0" }],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(ref wave) = p.wave_settings {
+            if let Ok(json_str) = serde_json::to_string(wave) {
+                tx.execute(
+                    "INSERT INTO app_settings (key, value) VALUES ('abyss_wave_settings', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![json_str],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        if let Some(ref raw_eq) = p.eq_gains {
+            if let Some(migrated) = crate::audio::migrate_eq_gains(raw_eq) {
+                if let Ok(json) = serde_json::to_string(&migrated) {
+                    tx.execute(
+                        "INSERT INTO app_settings (key, value) VALUES ('eq_gains', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![json],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
         }
         if let Some(cf) = p.crossfade_ms {

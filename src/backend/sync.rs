@@ -476,7 +476,14 @@ pub fn fetch_lan_snapshot(ip: &str, port: u16, pin: &str) -> Result<AbyssSyncSna
     let addr = SocketAddr::new(parsed_ip, port);
     let url = format!("http://{}/sync?pin={}", addr, clean_pin);
 
-    let resp = providers::shared_http_client()
+    let lan_client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("Ошибка создания LAN HTTP-клиента: {}", e))?;
+
+    let resp = lan_client
         .get(&url)
         .timeout(Duration::from_secs(10))
         .send()
@@ -514,12 +521,12 @@ fn edge_sync_post(
         return Err("Войдите в Яндекс ID для облачной синхронизации".to_string());
     }
 
-    let client = providers::shared_http_client();
     let mut last_err = String::new();
     for attempt in 0..2 {
         if attempt > 0 {
             thread::sleep(Duration::from_millis(450));
         }
+        let client = providers::shared_http_client();
         let resp = match client
             .post(EDGE_API_URL)
             .timeout(Duration::from_secs(timeout_secs))
@@ -531,6 +538,9 @@ fn edge_sync_post(
         {
             Ok(r) => r,
             Err(e) => {
+                if e.is_connect() || e.is_request() {
+                    providers::rebuild_shared_http_client();
+                }
                 last_err = format!("Ошибка сети облака: {}", e);
                 continue;
             }
@@ -642,7 +652,7 @@ struct SupabaseUserPrefsRow {
     wave_settings: Option<serde_json::Value>,
     #[serde(default)]
     liked_artists: Vec<String>,
-    eq_gains: Option<[f32; 5]>,
+    eq_gains: Option<Vec<f32>>,
     crossfade_ms: Option<u32>,
     #[serde(default)]
     play_history: Vec<SyncPlayHistoryRow>,
@@ -855,7 +865,16 @@ pub fn cloud_pull_playback(
     let row: SupabasePlaybackRow = serde_json::from_value(pb_val.clone())
         .map_err(|e| format!("Ошибка разбора playback_state: {}", e))?;
 
-    if row.device_id == my_device_id || row.current_track.is_none() {
+    if row.device_id == my_device_id {
+        return Ok(None);
+    }
+
+    // Another device updated playback in cloud — clear local diff cache so our next push sends full state
+    if let Ok(mut guard) = last_playback_push_slot().lock() {
+        *guard = None;
+    }
+
+    if row.current_track.is_none() {
         return Ok(None);
     }
 
@@ -1145,7 +1164,9 @@ pub fn build_cloud_user_prefs(
     let eq_gains = crate::db::get_setting(conn, "eq_gains")
         .ok()
         .flatten()
-        .and_then(|s| serde_json::from_str::<[f32; 5]>(&s).ok());
+        .and_then(|s| serde_json::from_str::<Vec<f32>>(&s).ok())
+        .and_then(|v| crate::audio::migrate_eq_gains(&v))
+        .map(|arr| arr.to_vec());
     let crossfade_ms = crate::db::get_setting(conn, "crossfade_ms")
         .ok()
         .flatten()

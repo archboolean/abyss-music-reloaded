@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
 
 use egui::{Color32, ColorImage, Painter, Pos2, Rect, TextureHandle, TextureOptions};
 
@@ -56,6 +55,69 @@ pub enum Icon {
     RefreshCw,
     ShieldCheck,
     Check,
+    ArrowUpDown,
+}
+
+impl Icon {
+    pub const COUNT: usize = 52;
+
+    #[inline]
+    pub const fn as_index(self) -> usize {
+        match self {
+            Icon::Play => 0,
+            Icon::Pause => 1,
+            Icon::Next => 2,
+            Icon::Prev => 3,
+            Icon::Heart => 4,
+            Icon::HeartFilled => 5,
+            Icon::Shuffle => 6,
+            Icon::Repeat => 7,
+            Icon::RepeatOne => 8,
+            Icon::Volume => 9,
+            Icon::VolumeMute => 10,
+            Icon::Sliders => 11,
+            Icon::Queue => 12,
+            Icon::Lyrics => 13,
+            Icon::Wave => 14,
+            Icon::Room => 15,
+            Icon::Settings => 16,
+            Icon::Home => 17,
+            Icon::Search => 18,
+            Icon::Library => 19,
+            Icon::Stats => 20,
+            Icon::Plus => 21,
+            Icon::Folder => 22,
+            Icon::Download => 23,
+            Icon::Share => 24,
+            Icon::Trash => 25,
+            Icon::Close => 26,
+            Icon::Minimize => 27,
+            Icon::Maximize => 28,
+            Icon::Back => 29,
+            Icon::Sun => 30,
+            Icon::Moon => 31,
+            Icon::Music => 32,
+            Icon::Expand => 33,
+            Icon::Globe => 34,
+            Icon::Clock => 35,
+            Icon::Sparkles => 36,
+            Icon::ChevronDown => 37,
+            Icon::ThumbsDown => 38,
+            Icon::ListPlus => 39,
+            Icon::HardDrive => 40,
+            Icon::Explicit => 41,
+            Icon::User => 42,
+            Icon::UserCheck => 43,
+            Icon::Palette => 44,
+            Icon::LogIn => 45,
+            Icon::LogOut => 46,
+            Icon::RotateCcw => 47,
+            Icon::RefreshCw => 48,
+            Icon::ShieldCheck => 49,
+            Icon::Check => 50,
+            Icon::ArrowUpDown => 51,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,6 +126,20 @@ pub enum BrandIcon {
     Spotify,
     SoundCloud,
     Telegram,
+}
+
+impl BrandIcon {
+    pub const COUNT: usize = 4;
+
+    #[inline]
+    pub const fn as_index(self) -> usize {
+        match self {
+            BrandIcon::YandexMusic => 0,
+            BrandIcon::Spotify => 1,
+            BrandIcon::SoundCloud => 2,
+            BrandIcon::Telegram => 3,
+        }
+    }
 }
 
 fn lucide_svg(icon: Icon) -> &'static str {
@@ -119,6 +195,7 @@ fn lucide_svg(icon: Icon) -> &'static str {
         Icon::RefreshCw => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>"##,
         Icon::ShieldCheck => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>"##,
         Icon::Check => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"##,
+        Icon::ArrowUpDown => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></svg>"##,
     }
 }
 
@@ -156,41 +233,39 @@ fn rasterize_svg(svg_str: &str, w: u32, h: u32) -> Option<ColorImage> {
     let transform = resvg::tiny_skia::Transform::from_scale(sx, sy);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    // Convert premultiplied RGBA from tiny-skia to unmultiplied RGBA for egui ColorImage
-    let mut rgba = pixmap.take();
-    for px in rgba.chunks_exact_mut(4) {
-        let a = px[3] as u32;
-        if a > 0 && a < 255 {
-            px[0] = ((px[0] as u32 * 255) / a).min(255) as u8;
-            px[1] = ((px[1] as u32 * 255) / a).min(255) as u8;
-            px[2] = ((px[2] as u32 * 255) / a).min(255) as u8;
-        }
-    }
-    Some(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba))
+    Some(ColorImage::from_rgba_premultiplied(
+        [w as usize, h as usize],
+        pixmap.data(),
+    ))
 }
 
-static ICON_TEX_CACHE: OnceLock<Mutex<HashMap<Icon, TextureHandle>>> = OnceLock::new();
-static BRAND_TEX_CACHE: OnceLock<Mutex<HashMap<BrandIcon, TextureHandle>>> = OnceLock::new();
+thread_local! {
+    static ICON_CACHE: RefCell<Vec<Option<TextureHandle>>> = RefCell::new(vec![None; Icon::COUNT]);
+    static BRAND_CACHE: RefCell<Vec<Option<TextureHandle>>> = RefCell::new(vec![None; BrandIcon::COUNT]);
+}
 
 pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
-    let cache = ICON_TEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let tex_id = {
-        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tex) = map.get(&icon) {
-            Some(tex.id())
-        } else if let Some(img) = rasterize_svg(lucide_svg(icon), 64, 64) {
+    let idx = icon.as_index();
+    let tex_id = ICON_CACHE.with(|cell| {
+        if let Some(tex) = cell.borrow().get(idx).and_then(|o| o.as_ref()) {
+            return Some(tex.id());
+        }
+        if let Some(img) = rasterize_svg(lucide_svg(icon), 64, 64) {
             let tex = painter.ctx().load_texture(
                 format!("lucide_{:?}", icon),
                 img,
                 TextureOptions::LINEAR,
             );
             let id = tex.id();
-            map.insert(icon, tex);
+            let mut cache = cell.borrow_mut();
+            if idx < cache.len() {
+                cache[idx] = Some(tex);
+            }
             Some(id)
         } else {
             None
         }
-    };
+    });
 
     if let Some(tid) = tex_id {
         painter.image(
@@ -207,27 +282,28 @@ pub fn draw_brand_icon(painter: &Painter, rect: Rect, brand: BrandIcon) {
 }
 
 pub fn draw_brand_icon_tinted(painter: &Painter, rect: Rect, brand: BrandIcon, tint: Color32) {
-    let cache = BRAND_TEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let tex_id = {
-        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tex) = map.get(&brand) {
-            Some(tex.id())
-        } else {
-            let (svg, w, h) = brand_svg(brand);
-            if let Some(img) = rasterize_svg(svg, w, h) {
-                let tex = painter.ctx().load_texture(
-                    format!("brand_{:?}", brand),
-                    img,
-                    TextureOptions::LINEAR,
-                );
-                let id = tex.id();
-                map.insert(brand, tex);
-                Some(id)
-            } else {
-                None
-            }
+    let idx = brand.as_index();
+    let tex_id = BRAND_CACHE.with(|cell| {
+        if let Some(tex) = cell.borrow().get(idx).and_then(|o| o.as_ref()) {
+            return Some(tex.id());
         }
-    };
+        let (svg, w, h) = brand_svg(brand);
+        if let Some(img) = rasterize_svg(svg, w, h) {
+            let tex = painter.ctx().load_texture(
+                format!("brand_{:?}", brand),
+                img,
+                TextureOptions::LINEAR,
+            );
+            let id = tex.id();
+            let mut cache = cell.borrow_mut();
+            if idx < cache.len() {
+                cache[idx] = Some(tex);
+            }
+            Some(id)
+        } else {
+            None
+        }
+    });
 
     if let Some(tid) = tex_id {
         painter.image(

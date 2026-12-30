@@ -5,7 +5,7 @@ use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use rodio::source::SeekError;
@@ -243,7 +243,7 @@ fn decode_track_source(
     in_flight: &Arc<(Mutex<HashSet<String>>, Condvar)>,
     play_gen: &Arc<AtomicU64>,
     generation: u64,
-    eq_gains: Arc<Mutex<[f32; 5]>>,
+    eq_gains: Arc<Mutex<[f32; EQ_BANDS]>>,
 ) -> Result<EqualizerSource<Decoder<Box<dyn ReadSeek>>>, String> {
     let is_remote = source_path.starts_with("ym://")
         || source_path.starts_with("sc://")
@@ -289,14 +289,22 @@ fn decode_track_source(
 
     let probe_done = Arc::new(AtomicBool::new(false));
     let reader: Box<dyn ReadSeek> = if source_path.starts_with("sc://") {
-        match crate::importer::resolve_soundcloud_audio_source(source_path)? {
+        match crate::importer::resolve_soundcloud_audio_source_cancellable(
+            source_path,
+            Some((play_gen, generation)),
+        )? {
             crate::importer::ResolvedAudioSource::ProgressiveUrl(url) => {
                 let resp = providers::shared_http_client()
                     .get(&url)
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
                     .timeout(Duration::from_secs(300))
                     .send()
-                    .map_err(|e| format!("Ошибка загрузки аудио SoundCloud: {}", e))?
+                    .map_err(|e| {
+                        if e.is_connect() || e.is_request() {
+                            providers::rebuild_shared_http_client();
+                        }
+                        format!("Ошибка загрузки аудио SoundCloud: {}", e)
+                    })?
                     .error_for_status()
                     .map_err(|e| format!("Ошибка сервера SoundCloud: {}", e))?;
                 let cache_target = Some((
@@ -329,100 +337,224 @@ fn decode_track_source(
         }
     } else if source_path.starts_with("sp://") {
         let fb_ref = fallback_meta.map(|(a, t, d)| (a.as_str(), t.as_str(), *d));
-        let bytes = crate::importer::download_spotify_catalog_audio_bytes(
+        match crate::importer::resolve_spotify_catalog_audio_source_cancellable(
             source_path,
             token_opt,
             fb_ref,
-        )?;
-        if generation != play_gen.load(Ordering::Acquire) {
-            return Err("cancelled".to_string());
+            Some((play_gen, generation)),
+        )? {
+            crate::importer::ResolvedAudioSource::ProgressiveUrl(url) => {
+                if generation != play_gen.load(Ordering::Acquire) {
+                    return Err("cancelled".to_string());
+                }
+                let resp = providers::shared_http_client()
+                    .get(&url)
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+                    .timeout(Duration::from_secs(300))
+                    .send()
+                    .map_err(|e| {
+                        if e.is_connect() || e.is_request() {
+                            providers::rebuild_shared_http_client();
+                        }
+                        format!("Ошибка загрузки аудиопотока: {}", e)
+                    })?
+                    .error_for_status()
+                    .map_err(|e| format!("Сервер вернул ошибку потока: {}", e))?;
+                let cache_target = Some((
+                    cache_dir.to_path_buf(),
+                    cache_key_path(cache_dir, source_path),
+                ));
+                Box::new(ProgressiveHttpReader::new(
+                    resp,
+                    MAX_REMOTE_AUDIO_BYTES,
+                    Arc::clone(play_gen),
+                    generation,
+                    cache_target,
+                    Arc::clone(&probe_done),
+                )?)
+            }
+            crate::importer::ResolvedAudioSource::Bytes(bytes) => {
+                if generation != play_gen.load(Ordering::Acquire) {
+                    return Err("cancelled".to_string());
+                }
+                if !bytes.is_empty() {
+                    let cached_path = cache_key_path(cache_dir, source_path);
+                    let cache_dir_bg = cache_dir.to_path_buf();
+                    let bytes_clone = bytes.clone();
+                    thread::spawn(move || {
+                        save_to_cache_lru(&cache_dir_bg, &cached_path, &bytes_clone);
+                    });
+                }
+                Box::new(Cursor::new(bytes))
+            }
         }
-        if !bytes.is_empty() {
-            let cached_path = cache_key_path(cache_dir, source_path);
-            let cache_dir_bg = cache_dir.to_path_buf();
-            let bytes_clone = bytes.clone();
-            thread::spawn(move || {
-                save_to_cache_lru(&cache_dir_bg, &cached_path, &bytes_clone);
-            });
-        }
-        Box::new(Cursor::new(bytes))
-    } else {
-        let resolved_res = if source_path.starts_with("ym://") {
-            let token = token_opt
-                .filter(|t| !t.trim().is_empty())
-                .ok_or_else(|| "Для воспроизведения треков Яндекс Музыки войдите в Яндекс ID".to_string());
-            token.and_then(|t| providers::resolve_yandex_stream_url(t, source_path))
-        } else {
-            Ok(source_path.to_string())
-        };
+    } else if source_path.starts_with("ym://") {
+        let token = token_opt
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| "Для воспроизведения треков Яндекс Музыки войдите в Яндекс ID".to_string());
 
-        if generation != play_gen.load(Ordering::Acquire) {
-            return Err("cancelled".to_string());
-        }
-
-        // Если трек удалён/недоступен на Яндекс Музыке — автоматически подбираем оригинал на SoundCloud
-        let resolved_source = match resolved_res {
-            Ok(url) => url,
-            Err(ym_err) => {
-                if source_path.starts_with("ym://") {
-                    if let Some((fb_artist, fb_title, fb_dur)) = fallback_meta {
-                        if let Some(sc_url) = crate::importer::find_sc_fallback_for_track(
-                            fb_artist,
-                            fb_title,
-                            *fb_dur,
-                        ) {
-                            let bytes = crate::importer::download_soundcloud_audio_bytes(&sc_url)?;
-                            if generation != play_gen.load(Ordering::Acquire) {
-                                return Err("cancelled".to_string());
-                            }
-                            if !bytes.is_empty() {
-                                let cached_path = cache_key_path(cache_dir, source_path);
-                                let cache_dir_bg = cache_dir.to_path_buf();
-                                let bytes_clone = bytes.clone();
-                                thread::spawn(move || {
-                                    save_to_cache_lru(&cache_dir_bg, &cached_path, &bytes_clone);
-                                });
-                            }
-                            let decoded = Decoder::new(
-                                Box::new(Cursor::new(bytes)) as Box<dyn ReadSeek>,
-                            )
-                            .map_err(|e| format!("Ошибка декодирования аудио: {}", e))?;
-                            return Ok(EqualizerSource::new(decoded, eq_gains));
+        let mut ym_reader_opt: Option<Box<dyn ReadSeek>> = None;
+        let mut last_ym_err = String::new();
+        for attempt in 0..2 {
+            if generation != play_gen.load(Ordering::Acquire) {
+                return Err("cancelled".to_string());
+            }
+            let resolved_url = match token
+                .as_ref()
+                .map_err(|e| e.clone())
+                .and_then(|t| providers::resolve_yandex_stream_url(t, source_path))
+            {
+                Ok(u) => u,
+                Err(e) => {
+                    last_ym_err = e;
+                    break;
+                }
+            };
+            if generation != play_gen.load(Ordering::Acquire) {
+                return Err("cancelled".to_string());
+            }
+            match providers::shared_http_client()
+                .get(&resolved_url)
+                .timeout(Duration::from_secs(300))
+                .send()
+            {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if matches!(code, 401 | 403 | 404 | 410) && attempt == 0 {
+                        providers::invalidate_yandex_stream_url(source_path);
+                        continue;
+                    }
+                    match resp.error_for_status() {
+                        Ok(ok_resp) => {
+                            let cache_target = Some((
+                                cache_dir.to_path_buf(),
+                                cache_key_path(cache_dir, source_path),
+                            ));
+                            let stream_reader = ProgressiveHttpReader::new(
+                                ok_resp,
+                                MAX_REMOTE_AUDIO_BYTES,
+                                Arc::clone(play_gen),
+                                generation,
+                                cache_target,
+                                Arc::clone(&probe_done),
+                            )?;
+                            ym_reader_opt = Some(Box::new(stream_reader));
+                            break;
+                        }
+                        Err(e) => {
+                            last_ym_err = format!("Сервер вернул ошибку потока: {}", e);
+                            break;
                         }
                     }
                 }
-                return Err(ym_err);
+                Err(e) => {
+                    if e.is_connect() || e.is_request() {
+                        providers::rebuild_shared_http_client();
+                    }
+                    last_ym_err = format!("Ошибка загрузки потока: {}", e);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    break;
+                }
             }
-        };
-
-        if resolved_source.starts_with("http://") || resolved_source.starts_with("https://") {
-            let resp = providers::shared_http_client()
-                .get(&resolved_source)
-                .timeout(Duration::from_secs(300))
-                .send()
-                .map_err(|e| format!("Ошибка загрузки потока: {}", e))?
-                .error_for_status()
-                .map_err(|e| format!("Сервер вернул ошибку потока: {}", e))?;
-
-            let cache_target = if is_remote {
-                Some((cache_dir.to_path_buf(), cache_key_path(cache_dir, source_path)))
-            } else {
-                None
-            };
-            let stream_reader = ProgressiveHttpReader::new(
-                resp,
-                MAX_REMOTE_AUDIO_BYTES,
-                Arc::clone(play_gen),
-                generation,
-                cache_target,
-                Arc::clone(&probe_done),
-            )?;
-            Box::new(stream_reader)
-        } else {
-            let file = File::open(&resolved_source)
-                .map_err(|e| format!("Не удалось открыть файл: {}", e))?;
-            Box::new(BufReader::with_capacity(64 * 1024, file))
         }
+
+        match ym_reader_opt {
+            Some(r) => r,
+            None => {
+                // Если трек удалён/недоступен на Яндекс Музыке — автоматически подбираем оригинал на SoundCloud
+                if let Some((fb_artist, fb_title, fb_dur)) = fallback_meta {
+                    if generation != play_gen.load(Ordering::Acquire) {
+                        return Err("cancelled".to_string());
+                    }
+                    if let Some(sc_url) = crate::importer::find_sc_fallback_for_track(
+                        fb_artist,
+                        fb_title,
+                        *fb_dur,
+                    ) {
+                        match crate::importer::resolve_soundcloud_audio_source_cancellable(
+                            &sc_url,
+                            Some((play_gen, generation)),
+                        )? {
+                            crate::importer::ResolvedAudioSource::ProgressiveUrl(url) => {
+                                let resp = providers::shared_http_client()
+                                    .get(&url)
+                                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+                                    .timeout(Duration::from_secs(300))
+                                    .send()
+                                    .map_err(|e| {
+                                        if e.is_connect() || e.is_request() {
+                                            providers::rebuild_shared_http_client();
+                                        }
+                                        format!("Ошибка загрузки аудио SoundCloud: {}", e)
+                                    })?
+                                    .error_for_status()
+                                    .map_err(|e| format!("Ошибка сервера SoundCloud: {}", e))?;
+                                let cache_target = Some((
+                                    cache_dir.to_path_buf(),
+                                    cache_key_path(cache_dir, source_path),
+                                ));
+                                Box::new(ProgressiveHttpReader::new(
+                                    resp,
+                                    MAX_REMOTE_AUDIO_BYTES,
+                                    Arc::clone(play_gen),
+                                    generation,
+                                    cache_target,
+                                    Arc::clone(&probe_done),
+                                )?)
+                            }
+                            crate::importer::ResolvedAudioSource::Bytes(bytes) => {
+                                if generation != play_gen.load(Ordering::Acquire) {
+                                    return Err("cancelled".to_string());
+                                }
+                                if !bytes.is_empty() {
+                                    let cached_path = cache_key_path(cache_dir, source_path);
+                                    let cache_dir_bg = cache_dir.to_path_buf();
+                                    let bytes_clone = bytes.clone();
+                                    thread::spawn(move || {
+                                        save_to_cache_lru(&cache_dir_bg, &cached_path, &bytes_clone);
+                                    });
+                                }
+                                Box::new(Cursor::new(bytes))
+                            }
+                        }
+                    } else {
+                        return Err(last_ym_err);
+                    }
+                } else {
+                    return Err(last_ym_err);
+                }
+            }
+        }
+    } else if source_path.starts_with("http://") || source_path.starts_with("https://") {
+        let resp = providers::shared_http_client()
+            .get(source_path)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .map_err(|e| {
+                if e.is_connect() || e.is_request() {
+                    providers::rebuild_shared_http_client();
+                }
+                format!("Ошибка загрузки потока: {}", e)
+            })?
+            .error_for_status()
+            .map_err(|e| format!("Сервер вернул ошибку потока: {}", e))?;
+
+        let cache_target = Some((cache_dir.to_path_buf(), cache_key_path(cache_dir, source_path)));
+        let stream_reader = ProgressiveHttpReader::new(
+            resp,
+            MAX_REMOTE_AUDIO_BYTES,
+            Arc::clone(play_gen),
+            generation,
+            cache_target,
+            Arc::clone(&probe_done),
+        )?;
+        Box::new(stream_reader)
+    } else {
+        let file = File::open(source_path)
+            .map_err(|e| format!("Не удалось открыть файл: {}", e))?;
+        Box::new(BufReader::with_capacity(64 * 1024, file))
     };
 
     if generation != play_gen.load(Ordering::Acquire) {
@@ -450,6 +582,17 @@ struct ProgressiveHttpReader {
     play_gen: Arc<AtomicU64>,
     generation: u64,
     probe_done: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for ProgressiveHttpReader {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut st) = self.shared.0.lock() {
+            st.cancelled = true;
+            self.shared.1.notify_all();
+        }
+    }
 }
 
 impl ProgressiveHttpReader {
@@ -485,9 +628,11 @@ impl ProgressiveHttpReader {
             }),
             Condvar::new(),
         ));
+        let cancelled = Arc::new(AtomicBool::new(false));
 
         let shared_bg = Arc::clone(&shared);
         let gen_bg = Arc::clone(&play_gen);
+        let cancelled_bg = Arc::clone(&cancelled);
         thread::spawn(move || {
             let mut chunk = [0u8; 16 * 1024];
             // Пишем кэш потоково во временный файл, чтобы не дублировать до 150 МБ в RAM при EOF
@@ -520,7 +665,9 @@ impl ProgressiveHttpReader {
             };
 
             loop {
-                if gen_bg.load(Ordering::Acquire) != generation {
+                if cancelled_bg.load(Ordering::Acquire)
+                    || gen_bg.load(Ordering::Acquire) != generation
+                {
                     cleanup_tmp(&mut tmp_cache);
                     if let Ok(mut st) = shared_bg.0.lock() {
                         st.cancelled = true;
@@ -530,6 +677,16 @@ impl ProgressiveHttpReader {
                 }
                 match resp.read(&mut chunk) {
                     Ok(0) => {
+                        if cancelled_bg.load(Ordering::Acquire)
+                            || gen_bg.load(Ordering::Acquire) != generation
+                        {
+                            cleanup_tmp(&mut tmp_cache);
+                            if let Ok(mut st) = shared_bg.0.lock() {
+                                st.cancelled = true;
+                                shared_bg.1.notify_all();
+                            }
+                            return;
+                        }
                         let non_empty = if let Ok(mut st) = shared_bg.0.lock() {
                             st.eof = true;
                             st.total_len = Some(st.data.len() as u64);
@@ -562,6 +719,16 @@ impl ProgressiveHttpReader {
                         return;
                     }
                     Ok(n) => {
+                        if cancelled_bg.load(Ordering::Acquire)
+                            || gen_bg.load(Ordering::Acquire) != generation
+                        {
+                            cleanup_tmp(&mut tmp_cache);
+                            if let Ok(mut st) = shared_bg.0.lock() {
+                                st.cancelled = true;
+                                shared_bg.1.notify_all();
+                            }
+                            return;
+                        }
                         if let Some((_, _, _, ref mut f)) = tmp_cache {
                             use std::io::Write;
                             if f.write_all(&chunk[..n]).is_err() {
@@ -603,6 +770,7 @@ impl ProgressiveHttpReader {
             play_gen,
             generation,
             probe_done,
+            cancelled,
         })
     }
 }
@@ -668,6 +836,12 @@ impl Seek for ProgressiveHttpReader {
                     .0
                     .lock()
                     .map_err(|_| io::Error::new(io::ErrorKind::Other, "stream lock poisoned"))?;
+                if !self.probe_done.load(Ordering::Acquire) && st.total_len.is_none() && !st.eof {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "unknown length during probe",
+                    ));
+                }
                 let total = loop {
                     if self.play_gen.load(Ordering::Acquire) != self.generation || st.cancelled {
                         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
@@ -747,8 +921,43 @@ pub fn get_loudness_norm() -> bool {
 trait ReadSeek: Read + Seek + Send + Sync {}
 impl<T: Read + Seek + Send + Sync> ReadSeek for T {}
 
-const EQ_FREQS: [f32; 5] = [60.0, 230.0, 910.0, 3600.0, 14000.0];
-const EQ_Q: f32 = 1.1;
+pub const EQ_BANDS: usize = 10;
+const EQ_FREQS: [f32; EQ_BANDS] = [
+    32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+const EQ_Q: f32 = 1.4;
+
+/// Converts persisted EQ gains (10-band or legacy 5-band) into 10-band gains.
+pub fn migrate_eq_gains(raw: &[f32]) -> Option<[f32; EQ_BANDS]> {
+    let clean = |v: f32| if v.is_finite() { v.clamp(-12.0, 12.0) } else { 0.0 };
+    if raw.len() == EQ_BANDS {
+        let mut out = [0.0_f32; EQ_BANDS];
+        for (dst, &src) in out.iter_mut().zip(raw.iter()) {
+            *dst = clean(src);
+        }
+        Some(out)
+    } else if raw.len() == 5 {
+        let g0 = clean(raw[0]);
+        let g1 = clean(raw[1]);
+        let g2 = clean(raw[2]);
+        let g3 = clean(raw[3]);
+        let g4 = clean(raw[4]);
+        Some([
+            g0,
+            g0,
+            (g0 + g1) * 0.5,
+            g1,
+            (g1 + g2) * 0.5,
+            g2,
+            (g2 + g3) * 0.5,
+            g3,
+            (g3 + g4) * 0.5,
+            g4,
+        ])
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Copy)]
 struct BiquadCoeffs {
@@ -816,10 +1025,13 @@ impl BiquadState {
 
 struct EqualizerSource<S> {
     inner: S,
-    gains_db: Arc<Mutex<[f32; 5]>>,
-    cached_gains: [f32; 5],
-    coeffs: [BiquadCoeffs; 5],
-    states: Vec<[BiquadState; 5]>,
+    gains_db: Arc<Mutex<[f32; EQ_BANDS]>>,
+    target_gains: [f32; EQ_BANDS],
+    cached_gains: [f32; EQ_BANDS],
+    coeffs: [BiquadCoeffs; EQ_BANDS],
+    states: Vec<[BiquadState; EQ_BANDS]>,
+    was_eq_active: bool,
+    is_primary: Arc<AtomicBool>,
     channel_idx: usize,
     sample_counter: u32,
     local_level: f32,
@@ -833,18 +1045,22 @@ impl<S> EqualizerSource<S>
 where
     S: Source<Item = i16>,
 {
-    fn new(inner: S, gains_db: Arc<Mutex<[f32; 5]>>) -> Self {
+    fn new(inner: S, gains_db: Arc<Mutex<[f32; EQ_BANDS]>>) -> Self {
         let sample_rate = inner.sample_rate().max(8000);
         let channels = inner.channels().max(1);
-        let initial_gains = gains_db.lock().map(|g| *g).unwrap_or([0.0; 5]);
+        let initial_gains = gains_db.lock().map(|g| *g).unwrap_or([0.0; EQ_BANDS]);
         let coeffs = Self::compute_coeffs(sample_rate as f32, &initial_gains);
+        let was_eq_active = initial_gains.iter().any(|g| g.abs() >= 0.05);
 
         Self {
             inner,
             gains_db,
+            target_gains: initial_gains,
             cached_gains: initial_gains,
             coeffs,
-            states: vec![[BiquadState::default(); 5]; channels as usize],
+            states: vec![[BiquadState::default(); EQ_BANDS]; channels as usize],
+            was_eq_active,
+            is_primary: Arc::new(AtomicBool::new(true)),
             channel_idx: 0,
             sample_counter: 0,
             local_level: 0.0,
@@ -853,6 +1069,10 @@ where
             norm_rms: 0.04,
             norm_gain: 1.0,
         }
+    }
+
+    fn primary_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.is_primary)
     }
 
     #[inline]
@@ -866,14 +1086,8 @@ where
         }
     }
 
-    fn compute_coeffs(sr: f32, gains: &[f32; 5]) -> [BiquadCoeffs; 5] {
-        [
-            BiquadCoeffs::peaking(sr, EQ_FREQS[0], EQ_Q, gains[0]),
-            BiquadCoeffs::peaking(sr, EQ_FREQS[1], EQ_Q, gains[1]),
-            BiquadCoeffs::peaking(sr, EQ_FREQS[2], EQ_Q, gains[2]),
-            BiquadCoeffs::peaking(sr, EQ_FREQS[3], EQ_Q, gains[3]),
-            BiquadCoeffs::peaking(sr, EQ_FREQS[4], EQ_Q, gains[4]),
-        ]
+    fn compute_coeffs(sr: f32, gains: &[f32; EQ_BANDS]) -> [BiquadCoeffs; EQ_BANDS] {
+        std::array::from_fn(|i| BiquadCoeffs::peaking(sr, EQ_FREQS[i], EQ_Q, gains[i]))
     }
 }
 
@@ -888,10 +1102,23 @@ where
 
         if self.channel_idx == 0 && (self.sample_counter & 0xFF == 0) {
             if let Ok(g) = self.gains_db.try_lock() {
-                if *g != self.cached_gains {
-                    self.cached_gains = *g;
-                    self.coeffs = Self::compute_coeffs(self.sample_rate as f32, &self.cached_gains);
+                self.target_gains = *g;
+            }
+            let mut moved = false;
+            const MAX_SLEW_STEP_DB: f32 = 0.35;
+            for i in 0..EQ_BANDS {
+                let diff = self.target_gains[i] - self.cached_gains[i];
+                if diff.abs() > 1e-4 {
+                    let step = diff.clamp(-MAX_SLEW_STEP_DB, MAX_SLEW_STEP_DB);
+                    self.cached_gains[i] += step;
+                    if (self.target_gains[i] - self.cached_gains[i]).abs() <= 1e-4 {
+                        self.cached_gains[i] = self.target_gains[i];
+                    }
+                    moved = true;
                 }
+            }
+            if moved {
+                self.coeffs = Self::compute_coeffs(self.sample_rate as f32, &self.cached_gains);
             }
         }
 
@@ -904,38 +1131,56 @@ where
         } else {
             self.local_level * 0.9992 + abs_val * 0.0008
         };
-        // Обновляем атомарный уровень раз в 64 сэмпла, чтобы не нагружать шину на каждом сэмпле
+        // Обновляем атомарный уровень раз в 64 сэмпла, только если этот sink активный (не затухает в crossfade)
         self.sample_counter = self.sample_counter.wrapping_add(1);
-        if self.sample_counter & 63 == 0 {
+        if self.sample_counter & 63 == 0 && self.is_primary.load(Ordering::Relaxed) {
             CURRENT_AUDIO_LEVEL.store(self.local_level.to_bits(), Ordering::Relaxed);
         }
 
         let eq_active = self.cached_gains.iter().any(|g| g.abs() >= 0.05);
+        if eq_active && !self.was_eq_active {
+            for ch_state in &mut self.states {
+                *ch_state = [BiquadState::default(); EQ_BANDS];
+            }
+        }
+        self.was_eq_active = eq_active;
+
         let norm_active = LOUDNESS_NORM_ENABLED.load(Ordering::Relaxed);
         if !eq_active && !norm_active {
             return Some(raw);
         }
 
         if ch >= self.states.len() {
-            self.states.resize(ch + 1, [BiquadState::default(); 5]);
+            self.states.resize(ch + 1, [BiquadState::default(); EQ_BANDS]);
         }
 
         let mut sample = raw as f32 / 32768.0;
         if eq_active {
-            for band in 0..5 {
+            // Автоматический headroom preamp для предотвращения клиппинга при положительном усилении полос
+            let max_pos_gain_db = self
+                .cached_gains
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max);
+            if max_pos_gain_db > 0.05 {
+                let preamp = 10.0_f32.powf((-max_pos_gain_db * 0.45) / 20.0);
+                sample *= preamp;
+            }
+            for band in 0..EQ_BANDS {
                 sample = self.states[ch][band].process(sample, &self.coeffs[band]);
             }
         }
         if norm_active {
-            // Масштабируем константы сглаживания под фактическую частоту дискретизации и число каналов
-            let rate_scale =
-                (44100.0 * 2.0) / ((self.sample_rate.max(8000) as f32) * (self.channels.max(1) as f32));
-            let rms_alpha = (0.0003 * rate_scale).clamp(0.00005, 0.01);
-            let gain_alpha = (0.001 * rate_scale).clamp(0.0001, 0.02);
+            // Медленные временные константы (RMS tau ~2.5s, gain tau ~1.2s) + silence gate (<0.0056) без пампинга
+            let sr_total = (self.sample_rate.max(8000) as f32) * (self.channels.max(1) as f32);
+            let rms_alpha = (1.0 / (2.5 * sr_total)).clamp(1e-6, 0.01);
+            let gain_alpha = (1.0 / (1.2 * sr_total)).clamp(1e-6, 0.02);
             self.norm_rms = self.norm_rms * (1.0 - rms_alpha) + (sample * sample) * rms_alpha;
-            let rms = self.norm_rms.sqrt().max(0.035);
-            let target_gain = (0.20 / rms).clamp(0.45, 1.9);
-            self.norm_gain = self.norm_gain * (1.0 - gain_alpha) + target_gain * gain_alpha;
+            let rms = self.norm_rms.sqrt();
+            if rms >= 0.0056 {
+                let target_gain = (0.18 / rms.max(0.035)).clamp(0.45, 1.85);
+                self.norm_gain = self.norm_gain * (1.0 - gain_alpha) + target_gain * gain_alpha;
+            }
             sample *= self.norm_gain;
         }
 
@@ -966,7 +1211,7 @@ where
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         for ch_state in &mut self.states {
-            *ch_state = [BiquadState::default(); 5];
+            *ch_state = [BiquadState::default(); EQ_BANDS];
         }
         self.channel_idx = 0;
         self.norm_rms = 0.04;
@@ -1024,7 +1269,7 @@ fn prune_cache_dir(cache_dir: &Path) {
     for entry in entries.flatten() {
         let path = entry.path();
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if file_name.contains(".tmp.") {
+        if file_name.ends_with(".tmp") || file_name.contains(".tmp.") {
             // Удаляем только зависшие временные файлы старше 5 минут, не трогая активные загрузки
             let is_stale = entry
                 .metadata()
@@ -1108,51 +1353,182 @@ enum AudioCommand {
         was_paused: bool,
     },
     RebindFailed(u64),
+    OutputDeviceChanged(Option<String>),
     FadeStep(u64),
     PrepareDuck,
     RestoreVolume,
     StopForNewPlay,
     Pause,
     Resume,
-    Seek(u64, Sender<Result<(), String>>),
+    Seek(u64),
     SetVolume(f32),
-    ToggleMute(Sender<bool>),
-    GetStatus(Sender<PlaybackStatus>),
+    SetMuted(bool),
     Shutdown,
+}
+
+#[derive(Clone)]
+pub struct PrefetchHandle {
+    cache_dir: PathBuf,
+    in_flight_prefetch: Arc<(Mutex<HashSet<String>>, Condvar)>,
+}
+
+impl PrefetchHandle {
+    pub fn prefetch_blocking(&self, path: &str, ym_token: Option<&str>) {
+        let is_remote = path.starts_with("ym://")
+            || path.starts_with("sc://")
+            || path.starts_with("sp://")
+            || path.starts_with("http://")
+            || path.starts_with("https://");
+        if !is_remote {
+            return;
+        }
+        let cached_path = cache_key_path(&self.cache_dir, path);
+        if cached_path.exists() {
+            return;
+        }
+        if let Ok(mut set) = self.in_flight_prefetch.0.lock() {
+            if !set.insert(path.to_string()) {
+                return;
+            }
+        } else {
+            return;
+        }
+
+        struct PrefetchGuard {
+            pair: Arc<(Mutex<HashSet<String>>, Condvar)>,
+            key: String,
+        }
+        impl Drop for PrefetchGuard {
+            fn drop(&mut self) {
+                if let Ok(mut s) = self.pair.0.lock() {
+                    s.remove(&self.key);
+                }
+                self.pair.1.notify_all();
+            }
+        }
+        let _cleanup = PrefetchGuard {
+            pair: Arc::clone(&self.in_flight_prefetch),
+            key: path.to_string(),
+        };
+
+        if path.starts_with("sc://") {
+            if let Ok(bytes) = crate::importer::download_soundcloud_audio_bytes(path) {
+                if !bytes.is_empty() {
+                    save_to_cache_lru(&self.cache_dir, &cached_path, &bytes);
+                }
+            }
+            return;
+        }
+        if path.starts_with("sp://") {
+            if let Ok(bytes) = crate::importer::download_spotify_catalog_audio_bytes(
+                path,
+                ym_token,
+                None,
+            ) {
+                if !bytes.is_empty() {
+                    save_to_cache_lru(&self.cache_dir, &cached_path, &bytes);
+                }
+            }
+            return;
+        }
+
+        let resolved = if path.starts_with("ym://") {
+            let Some(token) = ym_token.filter(|t| !t.trim().is_empty()) else {
+                return;
+            };
+            match providers::resolve_yandex_stream_url(token, path) {
+                Ok(u) => u,
+                Err(_) => return,
+            }
+        } else {
+            path.to_string()
+        };
+
+        if resolved.starts_with("http://") || resolved.starts_with("https://") {
+            if let Ok(resp) = providers::shared_http_client()
+                .get(&resolved)
+                .timeout(Duration::from_secs(35))
+                .send()
+            {
+                if matches!(resp.status().as_u16(), 401 | 403 | 404 | 410) && path.starts_with("ym://") {
+                    providers::invalidate_yandex_stream_url(path);
+                    return;
+                }
+                if let Ok(ok_resp) = resp.error_for_status() {
+                    if let Ok(bytes) = read_response_bounded(ok_resp, MAX_REMOTE_AUDIO_BYTES) {
+                        if !bytes.is_empty() {
+                            save_to_cache_lru(&self.cache_dir, &cached_path, &bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct AudioPlayer {
     tx: Sender<AudioCommand>,
-    eq_gains: Arc<Mutex<[f32; 5]>>,
+    eq_gains: Arc<Mutex<[f32; EQ_BANDS]>>,
     crossfade_ms: Arc<AtomicU32>,
     play_generation: Arc<AtomicU64>,
     cache_dir: PathBuf,
     in_flight_prefetch: Arc<(Mutex<HashSet<String>>, Condvar)>,
-    last_status: Arc<Mutex<PlaybackStatus>>,
+    status_snapshot: Arc<RwLock<PlaybackStatus>>,
+    is_muted_atomic: Arc<AtomicBool>,
+    watcher_shutdown: Arc<AtomicBool>,
     active_source: Arc<Mutex<Option<ActiveTrackSource>>>,
 }
 
 impl AudioPlayer {
     pub fn new(cache_dir: PathBuf) -> Result<Self, String> {
         let _ = fs::create_dir_all(&cache_dir);
-        prune_cache_dir(&cache_dir);
         let (cmd_tx, cmd_rx) = mpsc::channel::<AudioCommand>();
-        let eq_gains = Arc::new(Mutex::new([0.0_f32; 5]));
+        let eq_gains = Arc::new(Mutex::new([0.0_f32; EQ_BANDS]));
         let crossfade_ms = Arc::new(AtomicU32::new(500));
         let play_generation = Arc::new(AtomicU64::new(0));
         let in_flight_prefetch = Arc::new((Mutex::new(HashSet::new()), Condvar::new()));
-        let last_status = Arc::new(Mutex::new(PlaybackStatus {
-            is_playing: false,
-            position_sec: 0,
-            position_ms: 0,
-            volume: 0.75,
-            is_muted: false,
-            is_finished: false,
-            audio_level: 0.0,
-        }));
+        let status_snapshot = Arc::new(RwLock::new(PlaybackStatus::default()));
+        let is_muted_atomic = Arc::new(AtomicBool::new(false));
+        let watcher_shutdown = Arc::new(AtomicBool::new(false));
+        let latest_default_device: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        // Выносим опрос WASAPI default_output_device() в отдельный низкоприоритетный фоновый поток (каждые 1.5с),
+        // чтобы полностью убрать 15-80мс COM/WASAPI задержки из цикла аудиокоманд!
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let dev_tx = cmd_tx.clone();
+            let dev_shutdown = Arc::clone(&watcher_shutdown);
+            let dev_latest = Arc::clone(&latest_default_device);
+            thread::spawn(move || {
+                let mut prev = current_default_output_device_name();
+                if let Ok(mut g) = dev_latest.lock() {
+                    *g = prev.clone();
+                }
+                while !dev_shutdown.load(Ordering::Acquire) {
+                    for _ in 0..15 {
+                        if dev_shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    let cur = current_default_output_device_name();
+                    if cur != prev {
+                        prev = cur.clone();
+                        if let Ok(mut g) = dev_latest.lock() {
+                            *g = cur.clone();
+                        }
+                        if dev_tx.send(AudioCommand::OutputDeviceChanged(cur)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+
         let play_gen_thread = Arc::clone(&play_generation);
         let crossfade_thread = Arc::clone(&crossfade_ms);
-        let last_status_thread = Arc::clone(&last_status);
+        let status_snapshot_thread = Arc::clone(&status_snapshot);
+        let latest_dev_thread = Arc::clone(&latest_default_device);
         let active_source = Arc::new(Mutex::new(None::<ActiveTrackSource>));
         let active_source_thread = Arc::clone(&active_source);
         let eq_gains_thread = Arc::clone(&eq_gains);
@@ -1164,25 +1540,93 @@ impl AudioPlayer {
             let mut _stream_guard: Option<OutputStream> = None;
             let mut stream_handle: Option<OutputStreamHandle> = None;
             let mut active_device_name: Option<String> = None;
-            let mut last_device_check = Instant::now();
+            let mut last_stall_check = Instant::now();
             let mut last_pos_watch: Option<(Duration, Instant)> = None;
-            let mut rebinding_until: Option<Instant> = None;
+            let mut rebinding_until: Option<(u64, Instant)> = None;
             let mut pending_rebind_pos: Option<Duration> = None;
 
             let mut sink: Option<Sink> = None;
+            let mut primary_level_flag: Option<Arc<AtomicBool>> = None;
             let mut volume: f32 = 0.75;
             let mut is_muted = false;
             let mut has_started = false;
             let mut fade_in_started: Option<(u64, Instant, u32)> = None;
             let fade_cancel = Arc::new(AtomicBool::new(false));
 
+            let publish_status = |sink_ref: &Option<Sink>,
+                                  rebinding_ref: &mut Option<(u64, Instant)>,
+                                  pending_pos_ref: &mut Option<Duration>,
+                                  has_started_val: bool,
+                                  volume_val: f32,
+                                  is_muted_val: bool| {
+                let cur_gen = play_gen_thread.load(Ordering::Acquire);
+                let is_rebinding = match *rebinding_ref {
+                    Some((r_gen, until)) if r_gen == cur_gen && Instant::now() < until => true,
+                    Some(_) => {
+                        *rebinding_ref = None;
+                        *pending_pos_ref = None;
+                        false
+                    }
+                    None => false,
+                };
+                let status = if is_rebinding && sink_ref.is_none() {
+                    let pos = pending_pos_ref.unwrap_or(Duration::ZERO);
+                    PlaybackStatus {
+                        is_playing: true,
+                        position_sec: pos.as_secs(),
+                        position_ms: pos.as_millis() as u64,
+                        volume: volume_val,
+                        is_muted: is_muted_val,
+                        is_finished: false,
+                        audio_level: 0.0,
+                        has_loaded_source: true,
+                    }
+                } else {
+                    match sink_ref {
+                        Some(s) => {
+                            let empty = s.empty();
+                            let paused = s.is_paused();
+                            let pos = s.get_pos();
+                            PlaybackStatus {
+                                is_playing: !empty && !paused,
+                                position_sec: pos.as_secs(),
+                                position_ms: pos.as_millis() as u64,
+                                volume: volume_val,
+                                is_muted: is_muted_val,
+                                is_finished: has_started_val && empty,
+                                audio_level: if !empty && !paused {
+                                    f32::from_bits(CURRENT_AUDIO_LEVEL.load(Ordering::Relaxed))
+                                } else {
+                                    0.0
+                                },
+                                has_loaded_source: true,
+                            }
+                        }
+                        None => PlaybackStatus {
+                            is_playing: false,
+                            position_sec: 0,
+                            position_ms: 0,
+                            volume: volume_val,
+                            is_muted: is_muted_val,
+                            is_finished: false,
+                            audio_level: 0.0,
+                            has_loaded_source: false,
+                        },
+                    }
+                };
+                if let Ok(mut st) = status_snapshot_thread.write() {
+                    *st = status;
+                }
+            };
+
             // Вспомогательная процедура: пересоздать OutputStream на новом устройстве и бесшовно продолжить трек
             let trigger_rebind = |sink_opt: &mut Option<Sink>,
+                                  primary_flag_opt: &mut Option<Arc<AtomicBool>>,
                                   stream_guard: &mut Option<OutputStream>,
                                   handle_opt: &mut Option<OutputStreamHandle>,
                                   active_dev: &mut Option<String>,
                                   has_started_flag: &mut bool,
-                                  rebinding_flag: &mut Option<Instant>,
+                                  rebinding_flag: &mut Option<(u64, Instant)>,
                                   pending_pos: &mut Option<Duration>,
                                   last_watch: &mut Option<(Duration, Instant)>,
                                   force_resume: bool| {
@@ -1194,6 +1638,9 @@ impl AudioPlayer {
                     }
                 });
 
+                if let Some(old_flag) = primary_flag_opt.take() {
+                    old_flag.store(false, Ordering::Release);
+                }
                 if let Some(old_s) = sink_opt.take() {
                     old_s.stop();
                 }
@@ -1216,7 +1663,7 @@ impl AudioPlayer {
                     if let Some(info) = track_info {
                         let gen_id = play_gen_thread.load(Ordering::Acquire);
                         *has_started_flag = false;
-                        *rebinding_flag = Some(Instant::now() + Duration::from_secs(6));
+                        *rebinding_flag = Some((gen_id, Instant::now() + Duration::from_secs(20)));
                         *pending_pos = Some(saved_pos);
                         let tx_bg = cmd_tx_fade.clone();
                         let cache_bg = cache_dir_thread.clone();
@@ -1251,23 +1698,34 @@ impl AudioPlayer {
                 }
             };
 
+            let mut pending_cmd: Option<AudioCommand> = None;
+
             loop {
-                let cmd_opt = match cmd_rx.recv_timeout(Duration::from_millis(650)) {
-                    Ok(cmd) => Some(cmd),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                let tick_timeout = if sink.is_some() || rebinding_until.is_some() {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(60)
                 };
 
-                // Периодическая проверка смены системного устройства (Windows/macOS) и зависания Oboe/AAudio на Android
+                let cmd_opt = if let Some(pending) = pending_cmd.take() {
+                    Some(pending)
+                } else {
+                    match cmd_rx.recv_timeout(tick_timeout) {
+                        Ok(cmd) => Some(cmd),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                };
+
+                // Проверка зависания аудиопотока (без COM/WASAPI вызовов — только чтение позиции Sink)
                 #[cfg(not(target_os = "ios"))]
-                if last_device_check.elapsed() >= Duration::from_millis(1100) {
-                    last_device_check = Instant::now();
+                if last_stall_check.elapsed() >= Duration::from_millis(1100) {
+                    last_stall_check = Instant::now();
+                    let cur_gen = play_gen_thread.load(Ordering::Acquire);
                     let is_rebinding = rebinding_until
-                        .map(|until| Instant::now() < until)
+                        .map(|(r_gen, until)| r_gen == cur_gen && Instant::now() < until)
                         .unwrap_or(false);
                     if !is_rebinding && stream_handle.is_some() {
-                        let cur_dev = current_default_output_device_name();
-                        let device_changed = cur_dev.is_some() && cur_dev != active_device_name;
                         let mut stalled = false;
                         if let Some(ref s) = sink {
                             if !s.empty() && !s.is_paused() {
@@ -1277,7 +1735,6 @@ impl AudioPlayer {
                                         if pos > prev_pos {
                                             last_pos_watch = Some((pos, Instant::now()));
                                         } else if prev_at.elapsed() >= Duration::from_millis(2400) {
-                                            // Если позиция не двигается >2.4с — WASAPI/Oboe поток отвалился (Bluetooth/звонок/Doze)
                                             let is_cached_or_local = active_source_thread
                                                 .lock()
                                                 .ok()
@@ -1291,6 +1748,7 @@ impl AudioPlayer {
                                                     !is_rem || cache_key_path(&cache_dir_thread, &p).exists()
                                                 })
                                                 .unwrap_or(false);
+                                            let cur_dev = latest_dev_thread.lock().ok().and_then(|g| g.clone());
                                             #[cfg(target_os = "android")]
                                             let android_stalled = true;
                                             #[cfg(not(target_os = "android"))]
@@ -1311,11 +1769,12 @@ impl AudioPlayer {
                             last_pos_watch = None;
                         }
 
-                        if device_changed || stalled {
+                        if stalled {
                             fade_cancel.store(true, Ordering::Release);
                             fade_in_started = None;
                             trigger_rebind(
                                 &mut sink,
+                                &mut primary_level_flag,
                                 &mut _stream_guard,
                                 &mut stream_handle,
                                 &mut active_device_name,
@@ -1330,10 +1789,52 @@ impl AudioPlayer {
                 }
 
                 let Some(cmd) = cmd_opt else {
+                    publish_status(
+                        &sink,
+                        &mut rebinding_until,
+                        &mut pending_rebind_pos,
+                        has_started,
+                        volume,
+                        is_muted,
+                    );
                     continue;
                 };
 
                 match cmd {
+                    AudioCommand::OutputDeviceChanged(new_dev) => {
+                        let cur_gen = play_gen_thread.load(Ordering::Acquire);
+                        let is_rebinding = rebinding_until
+                            .map(|(r_gen, until)| r_gen == cur_gen && Instant::now() < until)
+                            .unwrap_or(false);
+                        if !is_rebinding
+                            && stream_handle.is_some()
+                            && new_dev.is_some()
+                            && new_dev != active_device_name
+                        {
+                            fade_cancel.store(true, Ordering::Release);
+                            fade_in_started = None;
+                            trigger_rebind(
+                                &mut sink,
+                                &mut primary_level_flag,
+                                &mut _stream_guard,
+                                &mut stream_handle,
+                                &mut active_device_name,
+                                &mut has_started,
+                                &mut rebinding_until,
+                                &mut pending_rebind_pos,
+                                &mut last_pos_watch,
+                                false,
+                            );
+                        }
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
+                    }
                     AudioCommand::PrepareDuck => {
                         if let Some(ref s) = sink {
                             if !s.empty() && !s.is_paused() && !is_muted {
@@ -1352,19 +1853,26 @@ impl AudioPlayer {
                     }
                     AudioCommand::StopForNewPlay => {
                         fade_cancel.store(true, Ordering::Release);
+                        if let Some(old_flag) = primary_level_flag.take() {
+                            old_flag.store(false, Ordering::Release);
+                        }
                         if let Some(old_sink) = sink.take() {
                             old_sink.stop();
                         }
                         fade_in_started = None;
                         has_started = false;
+                        rebinding_until = None;
+                        pending_rebind_pos = None;
+                        last_pos_watch = None;
                         CURRENT_AUDIO_LEVEL.store(0.0_f32.to_bits(), Ordering::Relaxed);
-                        if let Ok(mut st) = last_status_thread.lock() {
-                            st.is_playing = false;
-                            st.position_sec = 0;
-                            st.position_ms = 0;
-                            st.is_finished = false;
-                            st.audio_level = 0.0;
-                        }
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
                     }
                     AudioCommand::LoadDecoded {
                         generation,
@@ -1392,6 +1900,11 @@ impl AudioPlayer {
                         let target_vol = effective_sink_volume(volume, is_muted);
                         fade_cancel.store(false, Ordering::Release);
 
+                        // Отключаем запись CURRENT_AUDIO_LEVEL у старого затухающего sink
+                        if let Some(old_flag) = primary_level_flag.take() {
+                            old_flag.store(false, Ordering::Release);
+                        }
+
                         // Если включён crossfade и старый трек играет — быстро и плавно затухаем его в фоне
                         if let Some(old_sink) = sink.take() {
                             if cf_ms > 0 && !old_sink.empty() && !old_sink.is_paused() && target_vol > 0.01 {
@@ -1402,7 +1915,6 @@ impl AudioPlayer {
                                 let cancel_flag = Arc::clone(&fade_cancel);
                                 thread::spawn(move || {
                                     for i in 1..=fade_steps {
-                                        // Если за время затухания нажали паузу или запустили новый трек — останавливаем старый немедленно
                                         if cancel_flag.load(Ordering::Acquire)
                                             || gen_cancel.load(Ordering::Acquire) != generation
                                         {
@@ -1425,11 +1937,10 @@ impl AudioPlayer {
                         pending_rebind_pos = None;
                         last_pos_watch = None;
 
-                        // Если системное устройство вывода сменилось (например, включили Bluetooth-наушники),
-                        // пересоздаём OutputStream до создания нового Sink!
+                        // Используем кэшированное имя устройства из фонового watcher-потока (0 мс WASAPI!)
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
-                            let cur_dev = current_default_output_device_name();
+                            let cur_dev = latest_dev_thread.lock().ok().and_then(|g| g.clone());
                             if stream_handle.is_some() && cur_dev.is_some() && cur_dev != active_device_name {
                                 stream_handle = None;
                                 _stream_guard = None;
@@ -1462,6 +1973,7 @@ impl AudioPlayer {
                             }
                         }
 
+                        let next_primary = source.primary_flag();
                         let res = sink_result.map(|new_sink| {
                             if cf_ms > 0 && !is_muted && volume > 0.01 {
                                 new_sink.set_volume(target_vol * 0.12);
@@ -1490,18 +2002,19 @@ impl AudioPlayer {
                             }
                             new_sink.append(*source);
                             new_sink.play();
+                            primary_level_flag = Some(next_primary);
                             sink = Some(new_sink);
                             has_started = true;
-                            if let Ok(mut st) = last_status_thread.lock() {
-                                st.is_playing = true;
-                                st.position_sec = 0;
-                                st.position_ms = 0;
-                                st.volume = volume;
-                                st.is_muted = is_muted;
-                                st.is_finished = false;
-                            }
                             true
                         });
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
                         let _ = reply.send(res);
                     }
                     AudioCommand::RestoreOnNewDevice {
@@ -1514,6 +2027,14 @@ impl AudioPlayer {
                         pending_rebind_pos = None;
                         last_pos_watch = None;
                         if generation != play_gen_thread.load(Ordering::Acquire) {
+                            publish_status(
+                                &sink,
+                                &mut rebinding_until,
+                                &mut pending_rebind_pos,
+                                has_started,
+                                volume,
+                                is_muted,
+                            );
                             continue;
                         }
                         if stream_handle.is_none() {
@@ -1524,8 +2045,17 @@ impl AudioPlayer {
                             }
                         }
                         let Some(handle) = stream_handle.as_ref() else {
+                            publish_status(
+                                &sink,
+                                &mut rebinding_until,
+                                &mut pending_rebind_pos,
+                                has_started,
+                                volume,
+                                is_muted,
+                            );
                             continue;
                         };
+                        let next_primary = source.primary_flag();
                         if let Ok(new_sink) = Sink::try_new(handle) {
                             new_sink.set_volume(effective_sink_volume(volume, is_muted));
                             new_sink.append(*source);
@@ -1537,15 +2067,18 @@ impl AudioPlayer {
                             } else {
                                 new_sink.play();
                             }
+                            primary_level_flag = Some(next_primary);
                             sink = Some(new_sink);
                             has_started = true;
-                            if let Ok(mut st) = last_status_thread.lock() {
-                                st.is_playing = !was_paused;
-                                st.position_sec = seek_pos.as_secs();
-                                st.position_ms = seek_pos.as_millis() as u64;
-                                st.is_finished = false;
-                            }
                         }
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
                     }
                     AudioCommand::RebindFailed(gen_id) => {
                         if gen_id != play_gen_thread.load(Ordering::Acquire) {
@@ -1555,13 +2088,20 @@ impl AudioPlayer {
                         pending_rebind_pos = None;
                         last_pos_watch = None;
                         has_started = false;
-                        if let Ok(mut st) = last_status_thread.lock() {
-                            st.is_playing = false;
-                            st.audio_level = 0.0;
-                        }
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
                     }
                     AudioCommand::Shutdown => {
                         fade_cancel.store(true, Ordering::Release);
+                        if let Some(old_flag) = primary_level_flag.take() {
+                            old_flag.store(false, Ordering::Release);
+                        }
                         if let Some(old_s) = sink.take() {
                             old_s.stop();
                         }
@@ -1574,7 +2114,6 @@ impl AudioPlayer {
                             }
                             let elapsed = started_at.elapsed().as_millis() as f32;
                             let progress = (elapsed / cf_ms.max(1) as f32).clamp(0.0, 1.0);
-                            // Перцептивная equal-power кривая нарастания — старт слышен сразу, без провала
                             let curved = 0.12 + 0.88 * progress.sqrt();
                             if let Some(ref s) = sink {
                                 let target = effective_sink_volume(volume, is_muted);
@@ -1584,6 +2123,14 @@ impl AudioPlayer {
                                 fade_in_started = None;
                             }
                         }
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
                     }
                     AudioCommand::Pause => {
                         fade_cancel.store(true, Ordering::Release);
@@ -1592,21 +2139,26 @@ impl AudioPlayer {
                             s.pause();
                         }
                         CURRENT_AUDIO_LEVEL.store(0.0_f32.to_bits(), Ordering::Relaxed);
-                        if let Ok(mut st) = last_status_thread.lock() {
-                            st.is_playing = false;
-                            st.audio_level = 0.0;
-                        }
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
                     }
                     AudioCommand::Resume => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
-                            let cur_dev = current_default_output_device_name();
+                            let cur_dev = latest_dev_thread.lock().ok().and_then(|g| g.clone());
                             if stream_handle.is_some()
                                 && cur_dev.is_some()
                                 && cur_dev != active_device_name
                             {
                                 trigger_rebind(
                                     &mut sink,
+                                    &mut primary_level_flag,
                                     &mut _stream_guard,
                                     &mut stream_handle,
                                     &mut active_device_name,
@@ -1616,6 +2168,14 @@ impl AudioPlayer {
                                     &mut last_pos_watch,
                                     true,
                                 );
+                                publish_status(
+                                    &sink,
+                                    &mut rebinding_until,
+                                    &mut pending_rebind_pos,
+                                    has_started,
+                                    volume,
+                                    is_muted,
+                                );
                                 continue;
                             }
                         }
@@ -1623,101 +2183,92 @@ impl AudioPlayer {
                             s.set_volume(effective_sink_volume(volume, is_muted));
                             s.play();
                             last_pos_watch = Some((s.get_pos(), Instant::now()));
-                            if let Ok(mut st) = last_status_thread.lock() {
-                                st.is_playing = !s.empty();
+                        }
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
+                    }
+                    AudioCommand::Seek(mut seconds) => {
+                        // Схлопываем подряд идущие команды перемотки, чтобы мгновенный скраббинг не копил очередь
+                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                            match next_cmd {
+                                AudioCommand::Seek(newer_sec) => {
+                                    seconds = newer_sec;
+                                }
+                                other => {
+                                    pending_cmd = Some(other);
+                                    break;
+                                }
                             }
                         }
+                        if let Some(ref s) = sink {
+                            let _ = s.try_seek(Duration::from_secs(seconds));
+                            last_pos_watch = Some((s.get_pos(), Instant::now()));
+                        }
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
                     }
-                    AudioCommand::Seek(seconds, reply) => {
-                        let res = if let Some(ref s) = sink {
-                            s.try_seek(Duration::from_secs(seconds))
-                                .map_err(|e| format!("Ошибка перемотки: {:?}", e))
-                        } else {
-                            Ok(())
-                        };
-                        let _ = reply.send(res);
-                    }
-                    AudioCommand::SetVolume(vol) => {
+                    AudioCommand::SetVolume(mut vol) => {
+                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                            match next_cmd {
+                                AudioCommand::SetVolume(newer_vol) => {
+                                    if newer_vol.is_finite() {
+                                        vol = newer_vol;
+                                    }
+                                }
+                                other => {
+                                    pending_cmd = Some(other);
+                                    break;
+                                }
+                            }
+                        }
                         if !vol.is_finite() {
                             continue;
                         }
                         fade_in_started = None;
                         volume = vol.clamp(0.0, 1.0);
-                        if volume > 0.0 {
-                            is_muted = false;
-                        } else {
+                        is_muted = false;
+                        if volume <= 0.0 {
                             fade_cancel.store(true, Ordering::Release);
                         }
                         if let Some(ref s) = sink {
                             s.set_volume(effective_sink_volume(volume, is_muted));
                         }
-                        if let Ok(mut st) = last_status_thread.lock() {
-                            st.volume = volume;
-                            st.is_muted = is_muted;
-                        }
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
                     }
-                    AudioCommand::ToggleMute(reply) => {
+                    AudioCommand::SetMuted(muted) => {
                         fade_cancel.store(true, Ordering::Release);
                         fade_in_started = None;
-                        is_muted = !is_muted;
+                        is_muted = muted;
                         if let Some(ref s) = sink {
                             s.set_volume(effective_sink_volume(volume, is_muted));
                         }
-                        if let Ok(mut st) = last_status_thread.lock() {
-                            st.is_muted = is_muted;
-                        }
-                        let _ = reply.send(is_muted);
-                    }
-                    AudioCommand::GetStatus(reply) => {
-                        let is_rebinding = rebinding_until
-                            .map(|until| Instant::now() < until)
-                            .unwrap_or(false);
-                        let status = if is_rebinding && sink.is_none() {
-                            let pos = pending_rebind_pos.unwrap_or(Duration::ZERO);
-                            PlaybackStatus {
-                                is_playing: true,
-                                position_sec: pos.as_secs(),
-                                position_ms: pos.as_millis() as u64,
-                                volume,
-                                is_muted,
-                                is_finished: false,
-                                audio_level: 0.0,
-                            }
-                        } else {
-                            match &sink {
-                                Some(s) => {
-                                    let empty = s.empty();
-                                    let paused = s.is_paused();
-                                    let pos = s.get_pos();
-                                    PlaybackStatus {
-                                        is_playing: !empty && !paused,
-                                        position_sec: pos.as_secs(),
-                                        position_ms: pos.as_millis() as u64,
-                                        volume,
-                                        is_muted,
-                                        is_finished: has_started && empty,
-                                        audio_level: if !empty && !paused {
-                                            f32::from_bits(CURRENT_AUDIO_LEVEL.load(Ordering::Relaxed))
-                                        } else {
-                                            0.0
-                                        },
-                                    }
-                                }
-                                None => PlaybackStatus {
-                                    is_playing: false,
-                                    position_sec: 0,
-                                    position_ms: 0,
-                                    volume,
-                                    is_muted,
-                                    is_finished: false,
-                                    audio_level: 0.0,
-                                },
-                            }
-                        };
-                        if let Ok(mut st) = last_status_thread.lock() {
-                            *st = status.clone();
-                        }
-                        let _ = reply.send(status);
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
                     }
                 }
             }
@@ -1730,106 +2281,34 @@ impl AudioPlayer {
             play_generation,
             cache_dir,
             in_flight_prefetch,
-            last_status,
+            status_snapshot,
+            is_muted_atomic,
+            watcher_shutdown,
             active_source,
         })
     }
 
-    pub fn prefetch_track(&self, path: &str, ym_token: Option<&str>) {
-        let is_remote = path.starts_with("ym://")
-            || path.starts_with("sc://")
-            || path.starts_with("sp://")
-            || path.starts_with("http://")
-            || path.starts_with("https://");
-        if !is_remote {
-            return;
-        }
-        let cached_path = cache_key_path(&self.cache_dir, path);
-        if cached_path.exists() {
-            return;
-        }
-        if let Ok(mut set) = self.in_flight_prefetch.0.lock() {
-            if !set.insert(path.to_string()) {
-                return;
-            }
-        } else {
-            return;
-        }
+    pub fn status_snapshot_arc(&self) -> Arc<RwLock<PlaybackStatus>> {
+        Arc::clone(&self.status_snapshot)
+    }
 
+    pub fn prefetch_handle(&self) -> PrefetchHandle {
+        PrefetchHandle {
+            cache_dir: self.cache_dir.clone(),
+            in_flight_prefetch: Arc::clone(&self.in_flight_prefetch),
+        }
+    }
+
+    pub fn prefetch_track(&self, path: &str, ym_token: Option<&str>) {
+        let handle = self.prefetch_handle();
         let source_path = path.to_string();
         let token_opt = ym_token.map(|t| t.to_string());
-        let cache_dir = self.cache_dir.clone();
-        let in_flight = Arc::clone(&self.in_flight_prefetch);
-
         thread::spawn(move || {
-            struct PrefetchGuard {
-                pair: Arc<(Mutex<HashSet<String>>, Condvar)>,
-                key: String,
-            }
-            impl Drop for PrefetchGuard {
-                fn drop(&mut self) {
-                    if let Ok(mut s) = self.pair.0.lock() {
-                        s.remove(&self.key);
-                    }
-                    self.pair.1.notify_all();
-                }
-            }
-            let _cleanup = PrefetchGuard {
-                pair: in_flight,
-                key: source_path.clone(),
-            };
-            if source_path.starts_with("sc://") {
-                if let Ok(bytes) = crate::importer::download_soundcloud_audio_bytes(&source_path) {
-                    if !bytes.is_empty() {
-                        save_to_cache_lru(&cache_dir, &cached_path, &bytes);
-                    }
-                }
-                return;
-            }
-            if source_path.starts_with("sp://") {
-                if let Ok(bytes) = crate::importer::download_spotify_catalog_audio_bytes(
-                    &source_path,
-                    token_opt.as_deref(),
-                    None,
-                ) {
-                    if !bytes.is_empty() {
-                        save_to_cache_lru(&cache_dir, &cached_path, &bytes);
-                    }
-                }
-                return;
-            }
-
-            let resolved = if source_path.starts_with("ym://") {
-                let Some(token) = token_opt.as_deref().filter(|t| !t.trim().is_empty()) else {
-                    return;
-                };
-                match providers::resolve_yandex_stream_url(token, &source_path) {
-                    Ok(u) => u,
-                    Err(_) => return,
-                }
-            } else {
-                source_path.clone()
-            };
-
-            if resolved.starts_with("http://") || resolved.starts_with("https://") {
-                if let Ok(resp) = providers::shared_http_client()
-                    .get(&resolved)
-                    .timeout(Duration::from_secs(35))
-                    .send()
-                {
-                    if let Ok(ok_resp) = resp.error_for_status() {
-                        if let Ok(bytes) = read_response_bounded(ok_resp, MAX_REMOTE_AUDIO_BYTES) {
-                            if !bytes.is_empty() {
-                                save_to_cache_lru(&cache_dir, &cached_path, &bytes);
-                            }
-                        }
-                    }
-                }
-            }
+            handle.prefetch_blocking(&source_path, token_opt.as_deref());
         });
     }
 
-    pub fn set_eq_gains(&self, gains: [f32; 5]) {
+    pub fn set_eq_gains(&self, gains: [f32; EQ_BANDS]) {
         if let Ok(mut g) = self.eq_gains.lock() {
             for (i, val) in gains.iter().enumerate() {
                 g[i] = if val.is_finite() {
@@ -1841,8 +2320,8 @@ impl AudioPlayer {
         }
     }
 
-    pub fn get_eq_gains(&self) -> [f32; 5] {
-        self.eq_gains.lock().map(|g| *g).unwrap_or([0.0; 5])
+    pub fn get_eq_gains(&self) -> [f32; EQ_BANDS] {
+        self.eq_gains.lock().map(|g| *g).unwrap_or([0.0; EQ_BANDS])
     }
 
     pub fn set_crossfade_ms(&self, ms: u32) {
@@ -1941,6 +2420,10 @@ impl AudioPlayer {
     }
 
     pub fn pause(&self) {
+        if let Ok(mut st) = self.status_snapshot.write() {
+            st.is_playing = false;
+            st.audio_level = 0.0;
+        }
         let _ = self.tx.send(AudioCommand::Pause);
     }
 
@@ -1948,6 +2431,14 @@ impl AudioPlayer {
         self.play_generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut g) = self.active_source.lock() {
             *g = None;
+        }
+        if let Ok(mut st) = self.status_snapshot.write() {
+            st.is_playing = false;
+            st.position_sec = 0;
+            st.position_ms = 0;
+            st.is_finished = false;
+            st.audio_level = 0.0;
+            st.has_loaded_source = false;
         }
         let _ = self.tx.send(AudioCommand::StopForNewPlay);
     }
@@ -1957,60 +2448,58 @@ impl AudioPlayer {
     }
 
     pub fn seek(&self, seconds: u64) -> Result<(), String> {
-        let (reply_tx, reply_rx) = mpsc::channel();
+        if let Ok(mut st) = self.status_snapshot.write() {
+            st.position_sec = seconds;
+            st.position_ms = seconds.saturating_mul(1000);
+            st.is_finished = false;
+        }
         self.tx
-            .send(AudioCommand::Seek(seconds, reply_tx))
-            .map_err(|e| e.to_string())?;
-        reply_rx
-            .recv_timeout(Duration::from_millis(1200))
-            .map_err(|e| e.to_string())?
+            .send(AudioCommand::Seek(seconds))
+            .map_err(|e| e.to_string())
     }
 
     pub fn set_volume(&self, volume: f32) {
-        let _ = self.tx.send(AudioCommand::SetVolume(volume));
+        if !volume.is_finite() {
+            return;
+        }
+        let v = volume.clamp(0.0, 1.0);
+        self.is_muted_atomic.store(false, Ordering::Release);
+        if let Ok(mut st) = self.status_snapshot.write() {
+            st.volume = v;
+            st.is_muted = false;
+        }
+        let _ = self.tx.send(AudioCommand::SetVolume(v));
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.is_muted_atomic.store(muted, Ordering::Release);
+        if let Ok(mut st) = self.status_snapshot.write() {
+            st.is_muted = muted;
+        }
+        let _ = self.tx.send(AudioCommand::SetMuted(muted));
     }
 
     pub fn toggle_mute(&self) -> bool {
-        let fallback = self
-            .last_status
-            .lock()
-            .map(|st| st.is_muted)
-            .unwrap_or(false);
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self.tx.send(AudioCommand::ToggleMute(reply_tx)).is_err() {
-            return fallback;
+        let prev = self.is_muted_atomic.fetch_xor(true, Ordering::AcqRel);
+        let new_muted = !prev;
+        if let Ok(mut st) = self.status_snapshot.write() {
+            st.is_muted = new_muted;
         }
-        reply_rx
-            .recv_timeout(Duration::from_millis(350))
-            .unwrap_or(fallback)
+        let _ = self.tx.send(AudioCommand::SetMuted(new_muted));
+        new_muted
     }
 
     pub fn status(&self) -> PlaybackStatus {
-        let fallback = self
-            .last_status
-            .lock()
-            .map(|st| st.clone())
-            .unwrap_or(PlaybackStatus {
-                is_playing: false,
-                position_sec: 0,
-                position_ms: 0,
-                volume: 0.75,
-                is_muted: false,
-                is_finished: false,
-                audio_level: 0.0,
-            });
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self.tx.send(AudioCommand::GetStatus(reply_tx)).is_err() {
-            return fallback;
-        }
-        reply_rx
-            .recv_timeout(Duration::from_millis(350))
-            .unwrap_or(fallback)
+        self.status_snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
+        self.watcher_shutdown.store(true, Ordering::Release);
         let _ = self.tx.send(AudioCommand::Shutdown);
     }
 }

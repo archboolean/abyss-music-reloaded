@@ -137,28 +137,47 @@ pub fn show_settings_modal(
     shaders: &SharedShaders,
     colors: &AbyssColors,
 ) {
+    let is_open = state.active_overlay.is_settings();
     let raw = ctx.animate_bool_with_time(
         Id::new("settings_modal_anim"),
-        state.active_overlay.is_settings(),
+        is_open,
         MotionSpec::BASE_SEC,
     );
     let anim = MotionSpec::ease_standard(raw);
+    let rst_id = Id::new("settings_reset_ui_state");
     if anim <= 0.01 {
+        if !is_open {
+            ctx.data_mut(|d| {
+                if let Some(mut r) = d.get_temp::<ResetUiState>(rst_id) {
+                    if r.confirm_open {
+                        r.confirm_open = false;
+                        d.insert_temp(rst_id, r);
+                    }
+                }
+            });
+        }
         return;
     }
 
-    let rst_id = Id::new("settings_reset_ui_state");
     let mut rst = ctx
         .data_mut(|d| d.get_temp::<ResetUiState>(rst_id))
         .unwrap_or_default();
+    if !is_open {
+        rst.confirm_open = false;
+    }
 
     let screen = ctx.screen_rect();
-    // Dimmed backdrop
+    let top_y = screen.top() + 34.0;
+    let backdrop_size = Vec2::new(screen.width(), (screen.height() - 34.0).max(100.0));
+    // Dimmed backdrop strictly below 34px frameless titlebar
     egui::Area::new(Id::new("settings_backdrop"))
         .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
+        .constrain(false)
+        .fade_in(false)
+        .default_size(backdrop_size)
+        .fixed_pos(Pos2::new(screen.left(), top_y))
         .show(ctx, |ui| {
-            let (bg_r, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
             ui.painter().rect_filled(
                 bg_r,
                 CornerRadius::ZERO,
@@ -172,15 +191,20 @@ pub fn show_settings_modal(
 
     let card_size = Vec2::new(
         680.0_f32.min(screen.width() - 40.0),
-        680.0_f32.min(screen.height() - 44.0),
+        680.0_f32.min((screen.height() - 56.0).max(260.0)),
     );
-    let card_pos = screen.center() - card_size * 0.5 + Vec2::new(0.0, (1.0 - anim) * 14.0);
+    let card_center = Pos2::new(screen.center().x, top_y + (screen.height() - 34.0) * 0.5);
+    let card_pos = card_center - card_size * 0.5 + Vec2::new(0.0, (1.0 - anim) * 14.0);
 
     egui::Area::new(Id::new("abyss_settings_modal_card"))
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Foreground)
+        .constrain(false)
+        .fade_in(false)
+        .default_size(card_size)
         .fixed_pos(card_pos)
         .show(ctx, |ui| {
-            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::hover());
+            ui.multiply_opacity(anim);
+            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::click());
             paint_glass_surface(
                 ui.painter(),
                 card_r,
@@ -304,67 +328,6 @@ pub fn show_settings_modal(
                 .max_height((card_size.y - 165.0).max(220.0))
                 .show(&mut inner, |ui| match state.settings_tab {
                     SettingsTab::Appearance => {
-                        // «Светлая тема» Toggle Card (WCAG light-safe accents)
-                        let (light_r, light_resp) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 56.0),
-                            Sense::click(),
-                        );
-                        ui.painter().rect_filled(
-                            light_r,
-                            RadiusToken::Md.corner(),
-                            colors.bg_elevated,
-                        );
-                        ui.painter().rect_stroke(
-                            light_r,
-                            RadiusToken::Md.corner(),
-                            Stroke::new(1.0_f32, colors.border),
-                            egui::StrokeKind::Inside,
-                        );
-                        draw_icon(
-                            ui.painter(),
-                            Rect::from_center_size(
-                                Pos2::new(light_r.left() + 24.0, light_r.center().y),
-                                Vec2::splat(16.0),
-                            ),
-                            Icon::Sun,
-                            if state.is_light_theme {
-                                colors.accent
-                            } else {
-                                colors.text_secondary
-                            },
-                        );
-                        ui.painter().text(
-                            Pos2::new(light_r.left() + 44.0, light_r.top() + 20.0),
-                            Align2::LEFT_CENTER,
-                            "Светлая тема",
-                            FontRole::Card.font_id(),
-                            colors.text_primary,
-                        );
-                        ui.painter().text(
-                            Pos2::new(light_r.left() + 44.0, light_r.top() + 38.0),
-                            Align2::LEFT_CENTER,
-                            "Автоматическая адаптация контраста акцентов по стандарту WCAG",
-                            FontRole::Micro.font_id(),
-                            colors.text_muted,
-                        );
-                        let lsw_r = Rect::from_center_size(
-                            Pos2::new(light_r.right() - 36.0, light_r.center().y),
-                            Vec2::new(42.0, 24.0),
-                        );
-                        draw_ui_switch(ui, Id::new("light_sw"), lsw_r, state.is_light_theme, colors);
-                        if light_resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            state.is_light_theme = !state.is_light_theme;
-                            backend.set_setting(
-                                "ui_light_theme",
-                                if state.is_light_theme { "1" } else { "0" },
-                            );
-                        }
-
-                        ui.add_space(10.0);
-
                         // «Тёплый экран» Toggle Card with Moon icon (`step_27_shot_1.png`)
                         let (night_r, night_resp) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), 56.0),
@@ -738,7 +701,16 @@ pub fn show_settings_modal(
                                     )
                                     .clicked()
                                     {
-                                        let _ = open::that("https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d");
+                                        const OAUTH_URL: &str = "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
+                                        if open::that(OAUTH_URL).is_err() {
+                                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                                let _ = cb.set_text(OAUTH_URL.to_string());
+                                            }
+                                            state.push_toast(
+                                                crate::state::ToastKind::Info,
+                                                "Ссылка для входа скопирована в буфер обмена",
+                                            );
+                                        }
                                         rst.oauth_input_open = true;
                                     }
                                 }
@@ -747,23 +719,27 @@ pub fn show_settings_modal(
                             if !state.yandex_authorized && rst.oauth_input_open {
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
-                                    ui.add(
+                                    let tok_resp = ui.add(
                                         egui::TextEdit::singleline(&mut state.yandex_token_input)
                                             .password(true)
                                             .hint_text("Вставьте OAuth-токен Яндекс ID...")
                                             .desired_width(320.0),
                                     );
-                                    if settings_pill_btn(
-                                        ui,
-                                        Id::new("btn_save_tok"),
-                                        "Подключить",
-                                        Some(Icon::Check),
-                                        true,
-                                        false,
-                                        state.yandex_token_input.trim().is_empty(),
-                                        colors,
-                                    )
-                                    .clicked()
+                                    let enter_tok = tok_resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        && !state.yandex_token_input.trim().is_empty();
+                                    if enter_tok
+                                        || settings_pill_btn(
+                                            ui,
+                                            Id::new("btn_save_tok"),
+                                            "Подключить",
+                                            Some(Icon::Check),
+                                            true,
+                                            false,
+                                            state.yandex_token_input.trim().is_empty(),
+                                            colors,
+                                        )
+                                        .clicked()
                                     {
                                         let tok = state.yandex_token_input.trim().to_string();
                                         state.yandex_token_input.clear();
@@ -824,7 +800,7 @@ pub fn show_settings_modal(
                                         )
                                         .clicked()
                                         {
-                                            state.active_overlay = ActiveOverlay::ImportModal;
+                                            state.open_overlay(ActiveOverlay::ImportModal);
                                         }
                                     },
                                 );
@@ -917,12 +893,40 @@ pub fn show_settings_modal(
                                             state.discord_rpc_enabled,
                                             colors,
                                         );
-                                        if sw_resp.clicked() {
+                                        if sw_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
                                             state.discord_rpc_enabled = !state.discord_rpc_enabled;
-                                            backend.set_setting(
-                                                "discord_rpc_enabled",
-                                                if state.discord_rpc_enabled { "1" } else { "0" },
+                                            backend.set_setting_async(
+                                                "discord_rpc_enabled".to_string(),
+                                                if state.discord_rpc_enabled {
+                                                    "1".to_string()
+                                                } else {
+                                                    "0".to_string()
+                                                },
                                             );
+                                            if !state.discord_rpc_enabled {
+                                                backend.clear_discord_rpc();
+                                                state.discord_rpc_status = "Отключено".to_string();
+                                            } else if let Some(ref cur) = state.current_track {
+                                                backend.update_discord_rpc(
+                                                    crate::backend::discord_rpc::DiscordRpcPayload {
+                                                        enabled: true,
+                                                        title: Some(cur.title.clone()),
+                                                        artist: Some(cur.artist.clone()),
+                                                        album: Some(cur.album.clone()),
+                                                        cover_url: cur.cover_url.clone(),
+                                                        is_playing: state.playback.is_playing,
+                                                        position_sec: state.playback.position_sec,
+                                                        duration_sec: cur.duration_seconds,
+                                                        button_url: None,
+                                                        button_label: None,
+                                                    },
+                                                );
+                                            } else {
+                                                backend.clear_discord_rpc();
+                                            }
                                         }
                                     },
                                 );
@@ -952,154 +956,6 @@ pub fn show_settings_modal(
                                 .size(11.0)
                                 .color(colors.text_muted),
                             );
-                        });
-
-                        ui.add_space(10.0);
-
-                        // 4b. LAN Sync Card (Wi-Fi / Local Network Transfer)
-                        card_frame(colors).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_max_width((ui.available_width() - 230.0).max(180.0));
-                                    ui.label(
-                                        egui::RichText::new("Синхронизация по локальной сети")
-                                            .font(FontId::new(
-                                                13.8,
-                                                egui::FontFamily::Name("bold".into()),
-                                            ))
-                                            .color(colors.text_primary),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Перенос медиатеки, лайков, плейлистов и дизлайков напрямую по Wi-Fi по PIN-коду",
-                                        )
-                                        .size(12.0)
-                                        .color(colors.text_secondary),
-                                    );
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if state.lan_host_info.is_some() {
-                                            if settings_pill_btn(
-                                                ui,
-                                                Id::new("btn_lan_stop"),
-                                                "Остановить",
-                                                Some(Icon::Close),
-                                                false,
-                                                true,
-                                                false,
-                                                colors,
-                                            )
-                                            .clicked()
-                                            {
-                                                backend.stop_lan_host();
-                                                state.lan_host_info = None;
-                                            }
-                                        } else {
-                                            if settings_pill_btn(
-                                                ui,
-                                                Id::new("btn_lan_host"),
-                                                "Раздать",
-                                                Some(Icon::Share),
-                                                true,
-                                                false,
-                                                false,
-                                                colors,
-                                            )
-                                            .clicked()
-                                            {
-                                                let prefs = state.frontend_sync_prefs();
-                                                backend.start_lan_host_async(prefs);
-                                            }
-                                            ui.add_space(6.0);
-                                            let scan_lbl = if state.lan_discovering {
-                                                "Поиск..."
-                                            } else {
-                                                "Найти ПК"
-                                            };
-                                            if settings_pill_btn(
-                                                ui,
-                                                Id::new("btn_lan_scan"),
-                                                scan_lbl,
-                                                Some(Icon::RefreshCw),
-                                                false,
-                                                false,
-                                                state.lan_discovering,
-                                                colors,
-                                            )
-                                            .clicked()
-                                                && !state.lan_discovering
-                                            {
-                                                state.lan_discovering = true;
-                                                backend.discover_lan_hosts_async();
-                                            }
-                                        }
-                                    },
-                                );
-                            });
-
-                            if let Some(ref host) = state.lan_host_info {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Хост активен: {}:{}  •  PIN-код: {}",
-                                        host.ip, host.port, host.pin
-                                    ))
-                                    .font(FontId::new(12.5, egui::FontFamily::Name("bold".into())))
-                                    .color(colors.accent),
-                                );
-                            }
-
-                            if !state.lan_devices.is_empty() {
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("PIN:")
-                                            .size(12.0)
-                                            .color(colors.text_secondary),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut state.lan_pin_input)
-                                            .hint_text("0000")
-                                            .desired_width(86.0),
-                                    );
-                                });
-                                ui.add_space(6.0);
-                                let devs = state.lan_devices.clone();
-                                for dev in devs {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} ({}:{})",
-                                                dev.name, dev.ip, dev.port
-                                            ))
-                                            .size(12.0)
-                                            .color(colors.text_primary),
-                                        );
-                                        if settings_pill_btn(
-                                            ui,
-                                            Id::new("btn_lan_pull").with(&dev.ip),
-                                            "Синхронизировать",
-                                            Some(Icon::Download),
-                                            true,
-                                            false,
-                                            state.lan_pin_input.trim().len() < 4,
-                                            colors,
-                                        )
-                                        .clicked()
-                                            && state.lan_pin_input.trim().len() >= 4
-                                        {
-                                            backend.pull_lan_sync_async(
-                                                dev.ip,
-                                                dev.port,
-                                                state.lan_pin_input.trim().to_string(),
-                                            );
-                                        }
-                                    });
-                                }
-                            }
                         });
 
                         ui.add_space(10.0);
@@ -1252,17 +1108,30 @@ pub fn show_settings_modal(
                                             .clone()
                                             .filter(|i| i.has_update && i.download_url.is_some())
                                         {
+                                            let is_updating = state.update_progress.is_some();
+                                            let inst_lbl = if let Some((ref st, pct)) =
+                                                state.update_progress
+                                            {
+                                                if st == "installing" {
+                                                    "Установка...".to_string()
+                                                } else {
+                                                    format!("Загрузка {}%", pct)
+                                                }
+                                            } else {
+                                                "Установить".to_string()
+                                            };
                                             if settings_pill_btn(
                                                 ui,
                                                 Id::new("btn_inst_upd"),
-                                                "Установить",
+                                                &inst_lbl,
                                                 Some(Icon::Download),
                                                 true,
                                                 false,
-                                                false,
+                                                is_updating,
                                                 colors,
                                             )
                                             .clicked()
+                                                && !is_updating
                                             {
                                                 if let Some(url) = info.download_url {
                                                     backend.install_update_async(
@@ -1303,18 +1172,25 @@ pub fn show_settings_modal(
 
                         // 7. Data Privacy Hint Card + Creators Row
                         card_frame(colors).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            let avail_w = ui.available_width();
+                            ui.set_width(avail_w);
                             ui.horizontal(|ui| {
                                 let (sh_r, _) =
                                     ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
                                 draw_icon(ui.painter(), sh_r, Icon::ShieldCheck, colors.accent);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Политика данных: OAuth-токен Яндекс ID хранится только локально и проверяется сервером для изоляции вашего облачного профиля. Прямой доступ к БД закрыт (RLS). Вы можете удалить все локальные и облачные данные в один клик выше.",
-                                    )
-                                    .size(11.5)
-                                    .color(colors.text_secondary),
-                                );
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((avail_w - 36.0).max(200.0));
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(
+                                                "Политика данных: OAuth-токен Яндекс ID хранится только локально и проверяется сервером для изоляции вашего облачного профиля. Прямой доступ к БД закрыт (RLS). Вы можете удалить все локальные и облачные данные в один клик выше.",
+                                            )
+                                            .size(11.5)
+                                            .color(colors.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                             });
                         });
 

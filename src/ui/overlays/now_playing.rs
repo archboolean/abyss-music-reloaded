@@ -8,7 +8,7 @@ use crate::ui::icons::{draw_icon, draw_track_source_badge, Icon};
 use crate::ui::images::ImageCache;
 use crate::ui::shaders::{paint_ambient_glow_shader, SharedShaders};
 use crate::ui::theme::{with_alpha, AbyssColors};
-use crate::ui::widgets::{draw_cover_art, format_duration, icon_button, smooth_slider};
+use crate::ui::widgets::{draw_track_cover_art, format_duration, icon_button, smooth_slider};
 
 const COMPACT_BREAKPOINT_PX: f32 = 760.0;
 const DESKTOP_MAX_WIDTH_PX: f32 = 1180.0;
@@ -30,6 +30,9 @@ pub fn show_now_playing_overlay(
         state.now_playing_open,
         MotionSpec::BASE_SEC,
     );
+    if raw > 0.001 && raw < 0.999 {
+        ctx.request_repaint();
+    }
     let anim = MotionSpec::ease_standard(raw);
     if anim <= 0.01 {
         return;
@@ -61,27 +64,30 @@ pub fn show_now_playing_overlay(
     let slide_y = (1.0 - anim) * 28.0;
     let rect = overlay_rect.translate(Vec2::new(0.0, slide_y));
 
-    let dom = track
-        .cover_url
-        .as_deref()
-        .and_then(|u| images.dominant_color(u))
+    let dom = images
+        .dominant_color_for_track(track.cover_url.as_deref(), &track.artist, &track.title)
         .unwrap_or(colors.accent);
 
     egui::Area::new(Id::new("now_playing_overlay"))
         .order(egui::Order::Foreground)
+        .constrain(false)
+        .fade_in(false)
+        .default_size(overlay_rect.size())
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
+            ui.multiply_opacity(anim);
             let (full_r, _) = ui.allocate_exact_size(overlay_rect.size(), Sense::click());
             let time = ui.ctx().input(|i| i.time) as f32;
 
-            // GPU ambient_glow.fsh shader backdrop matching `now_playing_overlay.tsx`
+            // 100% opaque solid dark backing + GPU ambient glow (single opacity pass, zero double-blend)
+            let opaque_bg = Color32::from_rgb(10, 10, 14);
             paint_ambient_glow_shader(
                 ui.painter(),
                 full_r,
                 shaders,
                 time,
                 0.0,
-                with_alpha(Color32::from_rgb(10, 10, 14), (246.0 * anim) as u8),
+                opaque_bg,
                 dom,
                 colors.accent2,
                 Color32::TRANSPARENT,
@@ -111,7 +117,7 @@ pub fn show_now_playing_overlay(
 
             let mut root = ui.new_child(egui::UiBuilder::new().max_rect(inner));
 
-            // ── Top bar: ChevronDown on left, centered title OR 2-pill switcher, Queue + Sliders EQ on right ──
+            // ── Top bar: subtle ChevronDown on left, 2-pill switcher on compact, subtle Queue + Sliders EQ on right ──
             let (top_r, _) =
                 root.allocate_exact_size(Vec2::new(root.available_width(), 36.0), Sense::hover());
 
@@ -120,11 +126,18 @@ pub fn show_now_playing_overlay(
                 Vec2::splat(34.0),
             );
             let close_resp = root.interact(close_r, Id::new("np_close_chev"), Sense::click());
+            if close_resp.hovered() {
+                root.painter().circle_filled(
+                    close_r.center(),
+                    17.0,
+                    with_alpha(Color32::WHITE, 22),
+                );
+            }
             draw_icon(
                 root.painter(),
                 close_r.shrink(7.0),
                 Icon::ChevronDown,
-                with_alpha(Color32::WHITE, if close_resp.hovered() { 255 } else { 185 }),
+                with_alpha(Color32::WHITE, if close_resp.hovered() { 255 } else { 110 }),
             );
             if close_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -221,14 +234,6 @@ pub fn show_now_playing_overlay(
                     compact_show_lyrics = true;
                     root.ctx().data_mut(|d| d.insert_temp(tab_id, true));
                 }
-            } else {
-                root.painter().text(
-                    top_r.center(),
-                    Align2::CENTER_CENTER,
-                    "Сейчас играет",
-                    FontId::new(13.0, egui::FontFamily::Name("semibold".into())),
-                    with_alpha(Color32::WHITE, 220),
-                );
             }
 
             let eq_r = Rect::from_min_size(
@@ -236,11 +241,15 @@ pub fn show_now_playing_overlay(
                 Vec2::splat(34.0),
             );
             let eq_resp = root.interact(eq_r, Id::new("np_eq_btn"), Sense::click());
+            if eq_resp.hovered() {
+                root.painter()
+                    .circle_filled(eq_r.center(), 17.0, with_alpha(Color32::WHITE, 22));
+            }
             draw_icon(
                 root.painter(),
                 eq_r.shrink(7.5),
                 Icon::Sliders,
-                with_alpha(Color32::WHITE, if eq_resp.hovered() { 255 } else { 185 }),
+                with_alpha(Color32::WHITE, if eq_resp.hovered() { 255 } else { 110 }),
             );
             if eq_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -250,24 +259,69 @@ pub fn show_now_playing_overlay(
                 state.toggle_overlay(ActiveOverlay::Equalizer);
             }
 
-            if is_compact {
-                let q_r = Rect::from_min_size(
-                    Pos2::new(eq_r.left() - 38.0, top_r.center().y - 17.0),
+            let q_r = Rect::from_min_size(
+                Pos2::new(eq_r.left() - 38.0, top_r.center().y - 17.0),
+                Vec2::splat(34.0),
+            );
+            let q_resp = root.interact(q_r, Id::new("np_queue_btn"), Sense::click());
+            if q_resp.hovered() {
+                root.painter()
+                    .circle_filled(q_r.center(), 17.0, with_alpha(Color32::WHITE, 22));
+            }
+            draw_icon(
+                root.painter(),
+                q_r.shrink(7.5),
+                Icon::Queue,
+                with_alpha(Color32::WHITE, if q_resp.hovered() { 255 } else { 110 }),
+            );
+            if q_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Очередь воспроизведения")
+                .clicked()
+            {
+                state.toggle_overlay(ActiveOverlay::QueueDrawer);
+            }
+
+            if !is_compact {
+                let lyr_r = Rect::from_min_size(
+                    Pos2::new(q_r.left() - 38.0, top_r.center().y - 17.0),
                     Vec2::splat(34.0),
                 );
-                let q_resp = root.interact(q_r, Id::new("np_queue_btn"), Sense::click());
+                let lyr_resp = root.interact(lyr_r, Id::new("np_lyrics_toggle_btn"), Sense::click());
+                if lyr_resp.hovered() || state.now_playing_show_lyrics {
+                    root.painter().circle_filled(
+                        lyr_r.center(),
+                        17.0,
+                        with_alpha(
+                            if state.now_playing_show_lyrics {
+                                colors.accent
+                            } else {
+                                Color32::WHITE
+                            },
+                            if lyr_resp.hovered() { 42 } else { 26 },
+                        ),
+                    );
+                }
                 draw_icon(
                     root.painter(),
-                    q_r.shrink(7.5),
-                    Icon::Queue,
-                    with_alpha(Color32::WHITE, if q_resp.hovered() { 255 } else { 185 }),
+                    lyr_r.shrink(7.5),
+                    Icon::Lyrics,
+                    if state.now_playing_show_lyrics {
+                        colors.accent
+                    } else {
+                        with_alpha(Color32::WHITE, if lyr_resp.hovered() { 255 } else { 110 })
+                    },
                 );
-                if q_resp
+                if lyr_resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Очередь воспроизведения")
+                    .on_hover_text(if state.now_playing_show_lyrics {
+                        "Скрыть текст песни"
+                    } else {
+                        "Показать текст песни"
+                    })
                     .clicked()
                 {
-                    state.open_overlay(ActiveOverlay::QueueDrawer);
+                    state.now_playing_show_lyrics = !state.now_playing_show_lyrics;
                 }
             }
 
@@ -495,13 +549,11 @@ fn render_player_column(
 
         // 1. Square Rounded Cover Art
         let (cov_r, _) = ui.allocate_exact_size(Vec2::splat(cov_sz), Sense::hover());
-        draw_cover_art(
+        draw_track_cover_art(
             ui,
             cov_r,
             18,
-            track.cover_url.as_deref(),
-            None,
-            &track.title,
+            track,
             images,
             false,
             false,
@@ -600,7 +652,12 @@ fn render_player_column(
             state.navigate(
                 NavTab::Artist {
                     name: artist_name,
-                    id: None,
+                    id: track
+                        .artist_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string()),
                 },
                 backend,
             );
@@ -664,12 +721,23 @@ fn render_player_column(
 
         // 4. Transport Row: Shuffle | Prev | 54px White Play Circle | Next | Repeat
         let (ctl_r, _) = ui.allocate_exact_size(Vec2::new(meta_w, 54.0), Sense::hover());
-        let mut ctl_ui = ui.new_child(egui::UiBuilder::new().max_rect(ctl_r));
-        ctl_ui.horizontal(|ui| {
-            let row_w = 34.0 * 4.0 + 54.0 + 14.0 * 4.0;
-            ui.add_space(((meta_w - row_w) * 0.5).max(0.0));
-            ui.spacing_mut().item_spacing.x = 14.0;
-
+        let gap = 14.0_f32;
+        let row_w = 34.0 * 4.0 + 54.0 + gap * 4.0;
+        let centered_ctl_r = Rect::from_min_size(
+            Pos2::new(
+                ctl_r.left() + ((ctl_r.width() - row_w) * 0.5).max(0.0),
+                ctl_r.top(),
+            ),
+            Vec2::new(row_w.min(ctl_r.width()), ctl_r.height()),
+        );
+        let mut ctl_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(centered_ctl_r)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        ctl_ui.spacing_mut().item_spacing.x = gap;
+        {
+            let ui = &mut ctl_ui;
             if icon_button(
                 ui,
                 Icon::Shuffle,
@@ -762,18 +830,27 @@ fn render_player_column(
                     RepeatMode::One => RepeatMode::Off,
                 };
             }
-        });
+        }
 
         ui.add_space(14.0);
 
-        // 5. Seek Progress Row: `0:08 [========] 3:04`
+        // 5. Seek Progress Row: `0:08 [========] 3:04` (commit seek only on drag release or click!)
         let dur = track.duration_seconds.max(1);
         let (prog_r, _) = ui.allocate_exact_size(Vec2::new(meta_w, 20.0), Sense::hover());
         let slider_w = (meta_w - 84.0).max(80.0);
         let sl_rect = Rect::from_center_size(prog_r.center(), Vec2::new(slider_w, 18.0));
         let mut sl_ui = ui.new_child(egui::UiBuilder::new().max_rect(sl_rect));
-        let mut pos_f = (clock_sec as f32).clamp(0.0, dur as f32);
-        let (_, changed) = smooth_slider(
+        let drag_id = Id::new("np_seek_drag");
+        let (was_dragging, drag_val): (bool, f32) = ui
+            .ctx()
+            .data_mut(|d| d.get_temp(drag_id))
+            .unwrap_or((false, clock_sec as f32));
+        let mut pos_f = if was_dragging {
+            drag_val.clamp(0.0, dur as f32)
+        } else {
+            (clock_sec as f32).clamp(0.0, dur as f32)
+        };
+        let (sl_resp, changed) = smooth_slider(
             &mut sl_ui,
             Id::new("np_seek_slider"),
             &mut pos_f,
@@ -783,7 +860,10 @@ fn render_player_column(
             Color32::WHITE,
             with_alpha(Color32::WHITE, 55),
         );
-        if changed {
+        if sl_resp.dragged() {
+            ui.ctx().data_mut(|d| d.insert_temp(drag_id, (true, pos_f)));
+        } else if sl_resp.drag_stopped() || (changed && sl_resp.clicked()) {
+            ui.ctx().data_mut(|d| d.insert_temp(drag_id, (false, pos_f)));
             let seek_sec = pos_f.floor().max(0.0) as u64;
             snap_phase_locked_clock(
                 ui.ctx(),
@@ -791,7 +871,9 @@ fn render_player_column(
                 seek_sec as f64,
                 state.playback.is_playing,
             );
-            backend.seek(seek_sec);
+            state.seek_to(seek_sec, backend);
+        } else if was_dragging {
+            ui.ctx().data_mut(|d| d.insert_temp(drag_id, (false, pos_f)));
         }
 
         ui.painter().text(
@@ -811,8 +893,12 @@ fn render_player_column(
 
         ui.add_space(12.0);
 
-        // 6. Pill-Framed Volume Bar (`.np-volume-wrap`)
-        let (vol_r, _) = ui.allocate_exact_size(Vec2::new(172.0, 34.0), Sense::hover());
+        // 6. Pill-Framed Volume Bar (`.np-volume-wrap`), strictly centered under seek bar
+        let (vol_row_r, _) = ui.allocate_exact_size(Vec2::new(meta_w, 34.0), Sense::hover());
+        let vol_r = Rect::from_center_size(
+            vol_row_r.center(),
+            Vec2::new(172.0_f32.min(meta_w), 34.0),
+        );
         ui.painter().rect_filled(
             vol_r,
             CornerRadius::same(17),
@@ -872,9 +958,7 @@ fn render_player_column(
             with_alpha(Color32::WHITE, 45),
         );
         if v_changed {
-            state.playback.is_muted = false;
-            state.playback.volume = v_val;
-            backend.set_volume(v_val);
+            state.set_volume_immediate(v_val, backend);
         }
     });
 }
@@ -1053,19 +1137,24 @@ fn render_lyrics_column(
                 };
 
                 if let Some(desired) = target_opt {
-                    let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.04);
-                    let accel =
-                        SPRING_OMEGA * SPRING_OMEGA * (desired - cur_y) - 2.0 * SPRING_OMEGA * vel_y;
-                    vel_y += accel * dt;
-                    cur_y += vel_y * dt;
-
-                    if (desired - cur_y).abs() > 0.5 {
-                        ui.ctx().request_repaint();
-                    } else if vel_y.abs() < 1.0 {
+                    // Instant snap on first frame after track change / open (cur_y == 0 && vel_y == 0)
+                    if cur_y == 0.0 && vel_y == 0.0 && desired > 4.0 {
                         cur_y = desired;
                         vel_y = 0.0;
                     } else {
-                        ui.ctx().request_repaint();
+                        // Exact analytical critically-damped spring (100% frame-rate independent)
+                        let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.04);
+                        let x0 = cur_y - desired;
+                        if x0.abs() < 0.5 && vel_y.abs() < 1.0 {
+                            cur_y = desired;
+                            vel_y = 0.0;
+                        } else {
+                            let e = (-SPRING_OMEGA * dt).exp();
+                            let c = vel_y + SPRING_OMEGA * x0;
+                            cur_y = (desired + (x0 + c * dt) * e).max(0.0);
+                            vel_y = (vel_y - c * SPRING_OMEGA * dt) * e;
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
             }
@@ -1250,17 +1339,24 @@ fn build_active_karaoke_job(
         let raw_fill = ((clock_sec - tok.start_sec) / dur).clamp(0.0, 1.0);
         let fill = raw_fill * raw_fill * (3.0 - 2.0 * raw_fill);
 
-        let chars: Vec<char> = tok.text.chars().collect();
-        let n_chars = chars.len().max(1) as f32;
+        let n_chars = tok.text.chars().count().max(1) as f32;
         let head = -feather + (fill as f32) * (n_chars + 2.0 * feather);
 
-        let mut run_text = String::new();
+        let mut run_text = String::with_capacity(tok.text.len());
         let mut run_alpha: Option<u8> = None;
 
-        for (ci, &ch) in chars.iter().enumerate() {
+        for (ci, ch) in tok.text.chars().enumerate() {
             let pos = ci as f32 + 0.5;
             let t = ((head - pos + feather) / (2.0 * feather)).clamp(0.0, 1.0);
-            let alpha = (140.0 + 115.0 * t).round() as u8;
+            // Quantize alpha to multiples of 8 (15 smooth levels) to slash LayoutSection count
+            let raw_alpha = (140.0 + 115.0 * t).round() as u8;
+            let alpha = if raw_alpha >= 250 {
+                255
+            } else if raw_alpha <= 144 {
+                140
+            } else {
+                (raw_alpha & !7).max(140)
+            };
 
             if run_alpha == Some(alpha) {
                 run_text.push(ch);

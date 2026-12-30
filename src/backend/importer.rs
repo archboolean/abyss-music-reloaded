@@ -1,6 +1,7 @@
 ﻿use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
@@ -10,9 +11,29 @@ use crate::scanner;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SC_CLIENT_ID_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const SC_CLIENT_ID_NEG_TTL: Duration = Duration::from_secs(45);
 const MAX_IMPORT_TRACKS: usize = 100;
 
-static SC_CLIENT_ID_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+enum CachedScClientId {
+    Ok(String, Instant),
+    Err(String, Instant),
+}
+
+static SC_CLIENT_ID_CACHE: OnceLock<Mutex<Option<CachedScClientId>>> = OnceLock::new();
+
+fn is_gen_cancelled(cancel: Option<(&Arc<AtomicU64>, u64)>) -> bool {
+    cancel
+        .map(|(play_gen, expected)| play_gen.load(Ordering::Acquire) != expected)
+        .unwrap_or(false)
+}
+
+fn deezer_json_ok(val: Value) -> Option<Value> {
+    if val.get("error").is_some() {
+        None
+    } else {
+        Some(val)
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -657,10 +678,14 @@ static SC_CLIENT_ID_REFRESH_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::On
 fn get_soundcloud_client_id(page_html_hint: Option<&str>) -> Result<String, String> {
     let cache = SC_CLIENT_ID_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
-        if let Some((ref cid, cached_at)) = *guard {
-            if cached_at.elapsed() < SC_CLIENT_ID_TTL {
+        match *guard {
+            Some(CachedScClientId::Ok(ref cid, cached_at)) if cached_at.elapsed() < SC_CLIENT_ID_TTL => {
                 return Ok(cid.clone());
             }
+            Some(CachedScClientId::Err(ref msg, failed_at)) if failed_at.elapsed() < SC_CLIENT_ID_NEG_TTL => {
+                return Err(msg.clone());
+            }
+            _ => {}
         }
     }
 
@@ -670,20 +695,35 @@ fn get_soundcloud_client_id(page_html_hint: Option<&str>) -> Result<String, Stri
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Ok(guard) = cache.lock() {
-        if let Some((ref cid, cached_at)) = *guard {
-            if cached_at.elapsed() < SC_CLIENT_ID_TTL {
+        match *guard {
+            Some(CachedScClientId::Ok(ref cid, cached_at)) if cached_at.elapsed() < SC_CLIENT_ID_TTL => {
                 return Ok(cid.clone());
             }
+            Some(CachedScClientId::Err(ref msg, failed_at)) if failed_at.elapsed() < SC_CLIENT_ID_NEG_TTL => {
+                return Err(msg.clone());
+            }
+            _ => {}
         }
     }
+
+    let cache_err = |msg: String| -> Result<String, String> {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(CachedScClientId::Err(msg.clone(), Instant::now()));
+        }
+        Err(msg)
+    };
 
     let html_owned: String;
     let html = if let Some(h) = page_html_hint {
         h
     } else {
-        let (_, body) = fetch_html_with_final_url("https://soundcloud.com")?;
-        html_owned = body;
-        &html_owned
+        match fetch_html_with_final_url("https://soundcloud.com") {
+            Ok((_, body)) => {
+                html_owned = body;
+                &html_owned
+            }
+            Err(e) => return cache_err(e),
+        }
     };
 
     let mut script_urls = extract_script_urls_from_html(html);
@@ -703,7 +743,7 @@ fn get_soundcloud_client_id(page_html_hint: Option<&str>) -> Result<String, Stri
             if let Ok(js) = resp.text() {
                 if let Some(cid) = find_client_id_in_js(&js) {
                     if let Ok(mut guard) = cache.lock() {
-                        *guard = Some((cid.clone(), Instant::now()));
+                        *guard = Some(CachedScClientId::Ok(cid.clone(), Instant::now()));
                     }
                     return Ok(cid);
                 }
@@ -711,7 +751,7 @@ fn get_soundcloud_client_id(page_html_hint: Option<&str>) -> Result<String, Stri
         }
     }
 
-    Err("Не удалось получить клиентский ключ SoundCloud".to_string())
+    cache_err("Не удалось получить клиентский ключ SoundCloud".to_string())
 }
 
 fn extract_sc_hydration(html: &str) -> Option<Vec<Value>> {
@@ -1532,7 +1572,13 @@ fn convert_fmp4_segments_to_adts(segments: &[Vec<u8>]) -> Option<Vec<u8>> {
     }
 }
 
-fn download_hls_segments(m3u8_url: &str) -> Result<Vec<u8>, String> {
+fn download_hls_segments(
+    m3u8_url: &str,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<Vec<u8>, String> {
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
     let resp = providers::shared_http_client()
         .get(m3u8_url)
         .header("User-Agent", BROWSER_UA)
@@ -1542,6 +1588,9 @@ fn download_hls_segments(m3u8_url: &str) -> Result<Vec<u8>, String> {
         .error_for_status()
         .map_err(|e| format!("SoundCloud HLS ошибка: {}", e))?;
     let m3u8_text = resp.text().map_err(|e| e.to_string())?;
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
 
     let mut urls: Vec<String> = Vec::new();
     let base_url = reqwest::Url::parse(m3u8_url).ok();
@@ -1603,7 +1652,7 @@ fn download_hls_segments(m3u8_url: &str) -> Result<Vec<u8>, String> {
             let bytes_ref = &total_downloaded;
             let ovf_ref = &overflowed;
             s.spawn(move || loop {
-                if ovf_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                if ovf_ref.load(std::sync::atomic::Ordering::Relaxed) || is_gen_cancelled(cancel) {
                     break;
                 }
                 let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1612,6 +1661,9 @@ fn download_hls_segments(m3u8_url: &str) -> Result<Vec<u8>, String> {
                 }
                 let seg_url = &urls_ref[i];
                 for _attempt in 0..2 {
+                    if is_gen_cancelled(cancel) {
+                        break;
+                    }
                     if let Ok(r) = providers::shared_http_client()
                         .get(seg_url)
                         .header("User-Agent", BROWSER_UA)
@@ -1640,6 +1692,9 @@ fn download_hls_segments(m3u8_url: &str) -> Result<Vec<u8>, String> {
         }
     });
 
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
     if overflowed.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("Аудиопоток SoundCloud превысил лимит 150 МБ".to_string());
     }
@@ -1673,6 +1728,16 @@ pub enum ResolvedAudioSource {
 
 /// Разрешает аудиопоток SoundCloud: для progressive-MP3 возвращает прямой URL (для потокового воспроизведения), для HLS — скачивает сегменты.
 pub fn resolve_soundcloud_audio_source(sc_audio_url: &str) -> Result<ResolvedAudioSource, String> {
+    resolve_soundcloud_audio_source_cancellable(sc_audio_url, None)
+}
+
+pub fn resolve_soundcloud_audio_source_cancellable(
+    sc_audio_url: &str,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<ResolvedAudioSource, String> {
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
     let payload = sc_audio_url
         .strip_prefix("sc://")
         .ok_or_else(|| "Неверный формат ссылки SoundCloud".to_string())?;
@@ -1681,7 +1746,13 @@ pub fn resolve_soundcloud_audio_source(sc_audio_url: &str) -> Result<ResolvedAud
     let mut resolved_stream: Option<(bool, String)> = None;
     let mut last_err = String::new();
     for attempt in 0..2 {
+        if is_gen_cancelled(cancel) {
+            return Err("cancelled".to_string());
+        }
         let cid = get_soundcloud_client_id(None)?;
+        if is_gen_cancelled(cancel) {
+            return Err("cancelled".to_string());
+        }
         let sound = match fetch_sc_track_json_fresh(first_part, second_part, &cid) {
             Ok(s) => s,
             Err(e) => {
@@ -1734,6 +1805,10 @@ pub fn resolve_soundcloud_audio_source(sc_audio_url: &str) -> Result<ResolvedAud
         }
     }
 
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
+
     let (is_hls, resolved_url) = resolved_stream.ok_or_else(|| {
         if last_err.is_empty() {
             "SoundCloud не вернул ссылку на аудиопоток".to_string()
@@ -1743,7 +1818,10 @@ pub fn resolve_soundcloud_audio_source(sc_audio_url: &str) -> Result<ResolvedAud
     })?;
 
     if is_hls {
-        Ok(ResolvedAudioSource::Bytes(download_hls_segments(&resolved_url)?))
+        Ok(ResolvedAudioSource::Bytes(download_hls_segments(
+            &resolved_url,
+            cancel,
+        )?))
     } else {
         Ok(ResolvedAudioSource::ProgressiveUrl(resolved_url))
     }
@@ -1751,7 +1829,14 @@ pub fn resolve_soundcloud_audio_source(sc_audio_url: &str) -> Result<ResolvedAud
 
 /// Загружает полные декодируемые байты аудио (MP3 или fMP4/AAC 160k) для трека `sc://...`.
 pub fn download_soundcloud_audio_bytes(sc_audio_url: &str) -> Result<Vec<u8>, String> {
-    match resolve_soundcloud_audio_source(sc_audio_url)? {
+    download_soundcloud_audio_bytes_cancellable(sc_audio_url, None)
+}
+
+pub fn download_soundcloud_audio_bytes_cancellable(
+    sc_audio_url: &str,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<Vec<u8>, String> {
+    match resolve_soundcloud_audio_source_cancellable(sc_audio_url, cancel)? {
         ResolvedAudioSource::Bytes(buf) => Ok(buf),
         ResolvedAudioSource::ProgressiveUrl(resolved_url) => {
             use std::io::Read;
@@ -2643,6 +2728,7 @@ pub fn fetch_soundcloud_artist_profile(
         all_tracks,
         albums: Vec::new(),
         similar_artists: Vec::new(),
+        listening_sec: 0,
     })
 }
 
@@ -2719,20 +2805,27 @@ pub fn parse_sp_audio_url(url: &str) -> Option<(String, String, u64)> {
     Some((artist, title, dur))
 }
 
-/// Скачивает аудиопоток для трека из глобального Spotify-каталога (`sp://track/...`):
-/// сначала проверяет строгое совпадение на Яндекс Музыке (если пользователь авторизован),
-/// затем автоматически подбирает и конвертирует оригинальный поток с SoundCloud.
-pub fn download_spotify_catalog_audio_bytes(
+/// Разрешает аудиопоток для трека из глобального Spotify-каталога (`sp://track/...`):
+/// при совпадении на Яндекс Музыке возвращает прямой URL (`ProgressiveUrl`) для мгновенного стриминга без буферизации всего файла,
+/// иначе подбирает оригинальный поток с SoundCloud (с поддержкой отмены по `play_gen`).
+pub fn resolve_spotify_catalog_audio_source_cancellable(
     sp_url: &str,
     ym_token: Option<&str>,
     fallback_meta: Option<(&str, &str, u64)>,
-) -> Result<Vec<u8>, String> {
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<ResolvedAudioSource, String> {
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
     let (artist, title, duration_seconds) = parse_sp_audio_url(sp_url)
         .or_else(|| fallback_meta.map(|(a, t, d)| (a.to_string(), t.to_string(), d)))
         .ok_or_else(|| "Недостаточно метаданных для загрузки трека Spotify".to_string())?;
 
-    // 1. Если есть токен ЯМ — пробуем найти точный оригинал на ЯМ (быстрый 320kbps MP3)
+    // 1. Если есть токен ЯМ — пробуем найти точный оригинал на ЯМ (быстрый 320kbps MP3 progressive stream!)
     if let Some(tok) = ym_token.map(str::trim).filter(|t| !t.is_empty()) {
+        if is_gen_cancelled(cancel) {
+            return Err("cancelled".to_string());
+        }
         let entry = ParsedExternalTrack {
             title: title.clone(),
             artist: artist.clone(),
@@ -2742,39 +2835,92 @@ pub fn download_spotify_catalog_audio_bytes(
             sc_id: None,
             sc_permalink_url: None,
             sc_playable: false,
-                    is_explicit: false,
+            is_explicit: false,
         };
         if let Some(ym_track) = match_entry_on_yandex(tok, &entry, "spotify") {
+            if is_gen_cancelled(cancel) {
+                return Err("cancelled".to_string());
+            }
             if let Ok(stream_url) = providers::resolve_yandex_stream_url(tok, &ym_track.audio_url) {
-                if let Ok(resp) = providers::shared_http_client()
-                    .get(&stream_url)
-                    .timeout(Duration::from_secs(20))
-                    .send()
-                {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes() {
-                            if bytes.len() > 24_000 {
-                                return Ok(bytes.to_vec());
-                            }
-                        }
-                    }
+                if !stream_url.trim().is_empty() {
+                    return Ok(ResolvedAudioSource::ProgressiveUrl(stream_url));
                 }
             }
         }
+    }
+
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
     }
 
     // 2. Иначе (треки удалены из ЯМ или ЯМ не подключён) — подбираем оригинал на SoundCloud
     let clean_title = strip_brackets(&title);
     let sc_url = find_sc_fallback_for_track(&artist, &title, duration_seconds)
         .or_else(|| {
-            if !clean_title.is_empty() && clean_title != title {
+            if !is_gen_cancelled(cancel) && !clean_title.is_empty() && clean_title != title {
                 find_sc_fallback_for_track(&artist, &clean_title, duration_seconds)
             } else {
                 None
             }
         })
         .ok_or_else(|| format!("Не удалось найти аудиопоток для «{} — {}»", artist, title))?;
-    download_soundcloud_audio_bytes(&sc_url)
+    resolve_soundcloud_audio_source_cancellable(&sc_url, cancel)
+}
+
+/// Скачивает аудиопоток для трека из глобального Spotify-каталога (`sp://track/...`):
+/// сначала проверяет строгое совпадение на Яндекс Музыке (если пользователь авторизован),
+/// затем автоматически подбирает и конвертирует оригинальный поток с SoundCloud.
+pub fn download_spotify_catalog_audio_bytes(
+    sp_url: &str,
+    ym_token: Option<&str>,
+    fallback_meta: Option<(&str, &str, u64)>,
+) -> Result<Vec<u8>, String> {
+    download_spotify_catalog_audio_bytes_cancellable(sp_url, ym_token, fallback_meta, None)
+}
+
+pub fn download_spotify_catalog_audio_bytes_cancellable(
+    sp_url: &str,
+    ym_token: Option<&str>,
+    fallback_meta: Option<(&str, &str, u64)>,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<Vec<u8>, String> {
+    match resolve_spotify_catalog_audio_source_cancellable(sp_url, ym_token, fallback_meta, cancel)? {
+        ResolvedAudioSource::Bytes(buf) => Ok(buf),
+        ResolvedAudioSource::ProgressiveUrl(stream_url) => {
+            use std::io::Read;
+            const MAX_SP_BYTES: u64 = 150 * 1024 * 1024;
+            if is_gen_cancelled(cancel) {
+                return Err("cancelled".to_string());
+            }
+            let resp = providers::shared_http_client()
+                .get(&stream_url)
+                .header("User-Agent", BROWSER_UA)
+                .timeout(Duration::from_secs(45))
+                .send()
+                .map_err(|e| format!("Ошибка загрузки аудиопотока: {}", e))?
+                .error_for_status()
+                .map_err(|e| format!("Сервер вернул ошибку аудиопотока: {}", e))?;
+            if let Some(len) = resp.content_length() {
+                if len > MAX_SP_BYTES {
+                    return Err("Аудиопоток превысил лимит 150 МБ".to_string());
+                }
+            }
+            let mut buf = Vec::new();
+            resp.take(MAX_SP_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| e.to_string())?;
+            if is_gen_cancelled(cancel) {
+                return Err("cancelled".to_string());
+            }
+            if (buf.len() as u64) > MAX_SP_BYTES {
+                return Err("Аудиопоток превысил лимит 150 МБ".to_string());
+            }
+            if buf.is_empty() {
+                return Err("Пустой аудиопоток".to_string());
+            }
+            Ok(buf)
+        }
+    }
 }
 
 fn parse_deezer_track_value(v: &Value, album_override: Option<(&str, Option<&str>)>) -> Option<TrackItem> {
@@ -2871,7 +3017,8 @@ pub fn search_spotify_catalog(
     if q.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let client = providers::shared_http_client();
+    let client_arc = providers::shared_http_client();
+    let client = client_arc.as_ref();
     let lim_str = limit.clamp(8, 30).to_string();
 
     // Запускаем поиск артистов и общий поиск треков ПАРАЛЛЕЛЬНО
@@ -2885,6 +3032,7 @@ pub fn search_spotify_catalog(
                 .send()
                 .ok()
                 .and_then(|r| r.json::<Value>().ok())
+                .and_then(deezer_json_ok)
         });
         let h_tr = s.spawn(|| {
             client
@@ -2895,6 +3043,7 @@ pub fn search_spotify_catalog(
                 .send()
                 .ok()
                 .and_then(|r| r.json::<Value>().ok())
+                .and_then(deezer_json_ok)
         });
         (h_art.join().ok().flatten(), h_tr.join().ok().flatten())
     });
@@ -2947,7 +3096,7 @@ pub fn search_spotify_catalog(
             .timeout(Duration::from_secs(4))
             .send()
         {
-            if let Ok(val) = resp.json::<Value>() {
+            if let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) {
                 if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
                     for item in arr {
                         if let Some(tr) = parse_deezer_track_value(item, None) {
@@ -2992,7 +3141,8 @@ pub fn fetch_spotify_artist_profile_only(
     artist_name: &str,
     artist_id: Option<&str>,
 ) -> Result<providers::ArtistProfile, String> {
-    let client = providers::shared_http_client();
+    let client_arc = providers::shared_http_client();
+    let client = client_arc.as_ref();
     let mut resolved_num_id: Option<u64> = artist_id
         .and_then(|s| s.strip_prefix("sp-artist:"))
         .and_then(|s| s.trim().parse::<u64>().ok());
@@ -3006,7 +3156,7 @@ pub fn fetch_spotify_artist_profile_only(
             .timeout(Duration::from_secs(7))
             .send()
         {
-            if let Ok(val) = resp.json::<Value>() {
+            if let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) {
                 if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
                     let mut matches: Vec<&Value> = arr
                         .iter()
@@ -3060,6 +3210,7 @@ pub fn fetch_spotify_artist_profile_only(
                 .send()
                 .ok()
                 .and_then(|r| r.json::<Value>().ok())
+                .and_then(deezer_json_ok)
         });
         let h_alb = s.spawn(|| {
             client
@@ -3070,6 +3221,7 @@ pub fn fetch_spotify_artist_profile_only(
                 .send()
                 .ok()
                 .and_then(|r| r.json::<Value>().ok())
+                .and_then(deezer_json_ok)
         });
         let h_rel = s.spawn(|| {
             client
@@ -3080,6 +3232,7 @@ pub fn fetch_spotify_artist_profile_only(
                 .send()
                 .ok()
                 .and_then(|r| r.json::<Value>().ok())
+                .and_then(deezer_json_ok)
         });
         (
             h_info.join().unwrap_or_else(|_| Err("info panic".to_string())),
@@ -3192,6 +3345,7 @@ pub fn fetch_spotify_artist_profile_only(
         all_tracks,
         albums,
         similar_artists,
+        listening_sec: 0,
     })
 }
 
@@ -3528,7 +3682,7 @@ pub fn fetch_spotify_album_details_by_name(
                 .timeout(Duration::from_secs(7))
                 .send()
             {
-                if let Ok(val) = resp.json::<Value>() {
+                if let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) {
                     if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
                         for al in arr {
                             let Some(al_id) = al.get("id").and_then(|x| x.as_u64()) else {
@@ -5584,7 +5738,8 @@ pub fn wave_spotify(
     language: Option<&str>,
     exclude_ids: &HashSet<String>,
 ) -> Result<Vec<TrackItem>, String> {
-    let client = providers::shared_http_client();
+    let client_arc = providers::shared_http_client();
+    let client = client_arc.as_ref();
     let mut ranked: Vec<(u64, TrackItem)> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
 
@@ -5762,7 +5917,7 @@ pub fn wave_spotify(
             else {
                 continue;
             };
-            let Ok(val) = resp.json::<Value>() else {
+            let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) else {
                 continue;
             };
             let Some(arr) = val.get("data").and_then(|x| x.as_array()) else {
@@ -5791,7 +5946,7 @@ pub fn wave_spotify(
                 .timeout(Duration::from_secs(6))
                 .send()
             {
-                if let Ok(t_val) = t_resp.json::<Value>() {
+                if let Some(t_val) = t_resp.json::<Value>().ok().and_then(deezer_json_ok) {
                     if let Some(t_arr) = t_val.get("data").and_then(|x| x.as_array()) {
                         seed_top_items = t_arr.clone();
                     }
@@ -5832,7 +5987,7 @@ pub fn wave_spotify(
                 .timeout(Duration::from_secs(6))
                 .send()
             {
-                if let Ok(r_val) = r_resp.json::<Value>() {
+                if let Some(r_val) = r_resp.json::<Value>().ok().and_then(deezer_json_ok) {
                     if let Some(r_arr) = r_val.get("data").and_then(|x| x.as_array()) {
                         let rel_start = if r_arr.is_empty() { 0 } else { tick % r_arr.len() };
                         for r_off in 0..r_arr.len().min(4) {
@@ -5855,7 +6010,7 @@ pub fn wave_spotify(
                                 .timeout(Duration::from_secs(6))
                                 .send()
                             {
-                                if let Ok(rt_val) = rt_resp.json::<Value>() {
+                                if let Some(rt_val) = rt_resp.json::<Value>().ok().and_then(deezer_json_ok) {
                                     if let Some(rt_arr) = rt_val.get("data").and_then(|x| x.as_array()) {
                                         let rel_is_rus = is_likely_russian_track("", rel_name)
                                             || items_indicate_russian_artist(rt_arr);
@@ -5901,7 +6056,7 @@ pub fn wave_spotify(
                 .timeout(Duration::from_secs(6))
                 .send()
             {
-                if let Ok(val) = resp.json::<Value>() {
+                if let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) {
                     if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
                         for item in arr {
                             push_dz(item, false, false, min_year_strict, false, &mut ranked, &mut seen_keys);
@@ -5933,7 +6088,7 @@ pub fn wave_spotify(
                     else {
                         return (trusted, Vec::new());
                     };
-                    let Ok(val) = resp.json::<Value>() else {
+                    let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) else {
                         return (trusted, Vec::new());
                     };
                     let Some(arr) = val.get("data").and_then(|x| x.as_array()) else {
@@ -5969,7 +6124,7 @@ pub fn wave_spotify(
                             .timeout(Duration::from_secs(4))
                             .send()
                         {
-                            if let Ok(tr_val) = tr_resp.json::<Value>() {
+                            if let Some(tr_val) = tr_resp.json::<Value>().ok().and_then(deezer_json_ok) {
                                 if let Some(tr_arr) = tr_val.get("data").and_then(|x| x.as_array()) {
                                     items.extend(tr_arr.iter().cloned());
                                 }
@@ -6032,7 +6187,7 @@ pub fn wave_spotify(
                 .timeout(Duration::from_secs(5))
                 .send()
             {
-                if let Ok(val) = resp.json::<Value>() {
+                if let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) {
                     if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
                         for item in arr {
                             push_dz(item, false, allow_relax_seen, relaxed_year, false, &mut ranked, &mut seen_keys);
@@ -6047,7 +6202,7 @@ pub fn wave_spotify(
             .timeout(Duration::from_secs(5))
             .send()
         {
-            if let Ok(val) = resp.json::<Value>() {
+            if let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) {
                 if let Some(pl_arr) = val.get("data").and_then(|x| x.as_array()) {
                     let pl_start = if pl_arr.is_empty() { 0 } else { tick % pl_arr.len() };
                     for off in 0..pl_arr.len().min(3) {
@@ -6066,7 +6221,7 @@ pub fn wave_spotify(
                             .timeout(Duration::from_secs(5))
                             .send()
                         {
-                            if let Ok(tr_val) = tr_resp.json::<Value>() {
+                            if let Some(tr_val) = tr_resp.json::<Value>().ok().and_then(deezer_json_ok) {
                                 if let Some(tr_arr) = tr_val.get("data").and_then(|x| x.as_array()) {
                                     let pl_rus_ok = !is_rus || playlist_is_genuinely_russian(tr_arr);
                                     for item in tr_arr {

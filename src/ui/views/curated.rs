@@ -1,18 +1,19 @@
 use egui::{Color32, CornerRadius, FontId, Sense, Stroke, Ui, Vec2};
 
 use crate::backend::db::now_unix_ms;
+use crate::backend::models::PlaylistItem;
 use crate::backend::Backend;
-use crate::events::ToastKind;
+use crate::events::{BackendEvent, ToastKind};
 use crate::state::AppState;
 use crate::ui::design_system::{FontRole, RadiusToken};
 use crate::ui::icons::Icon;
 use crate::ui::images::ImageCache;
 use crate::ui::shaders::SharedShaders;
 use crate::ui::theme::{with_alpha, AbyssColors};
-use crate::ui::views::home::render_track_list;
+use crate::ui::views::home::{handle_track_row_action, render_track_list_actions};
 use crate::ui::views::{
     action_pill_button, back_nav_button, format_ru_tracks_count, format_total_duration_ru,
-    paint_adaptive_banner, shuffle_tracks,
+    show_adaptive_hero_banner, shuffle_tracks,
 };
 use crate::ui::widgets::{accent_button, draw_cover_art};
 
@@ -45,231 +46,364 @@ pub fn show_curated_view(
     }
     ui.add_space(12.0);
 
-    let playlist = if curated_id == "daily-mix" {
-        state.daily_mix.clone()
-    } else if let Some(p) = state.curated_playlists.iter().find(|p| p.id == curated_id) {
-        p.clone()
+    let is_daily_slot = curated_id == "daily-mix";
+    let curated_idx = if is_daily_slot {
+        None
     } else {
-        egui::Frame::NONE
-            .fill(colors.bg_surface)
-            .stroke(Stroke::new(1.0_f32, colors.border))
-            .corner_radius(RadiusToken::Lg.corner())
-            .inner_margin(egui::Margin::symmetric(24, 26))
-            .show(ui, |ui| {
-                ui.label(FontRole::Body.text("Подборка не найдена", colors.text_muted));
-            });
-        return;
+        let found = state
+            .curated_playlists
+            .iter()
+            .position(|p| p.id == curated_id);
+        if found.is_none() {
+            egui::Frame::NONE
+                .fill(colors.bg_surface)
+                .stroke(Stroke::new(1.0_f32, colors.border))
+                .corner_radius(RadiusToken::Lg.corner())
+                .inner_margin(egui::Margin::symmetric(24, 26))
+                .show(ui, |ui| {
+                    ui.label(FontRole::Body.text("Подборка не найдена", colors.text_muted));
+                });
+            return;
+        }
+        found
     };
 
-    // Ensure bundled or remote cover texture is loaded so dominant color is available
-    if let Some(ref url) = playlist.cover_url {
+    let (
+        display_title,
+        badge,
+        description,
+        subtitle,
+        cover_url,
+        cover_key,
+        accent_hex,
+        is_daily,
+        tracks_len,
+        total_secs,
+        is_curated_current,
+    ) = {
+        let pl = if let Some(idx) = curated_idx {
+            &state.curated_playlists[idx]
+        } else {
+            &state.daily_mix
+        };
+        let norm_title = if (is_daily_slot || pl.is_daily)
+            && (pl.title == "Микс дня" || pl.title.trim().is_empty())
+        {
+            "Плейлист дня".to_string()
+        } else {
+            pl.title.clone()
+        };
+        let secs: u64 = pl.tracks.iter().map(|t| t.duration_seconds).sum();
+        let is_cur = !state.is_wave_active
+            && state
+                .current_track
+                .as_ref()
+                .map(|cur| pl.tracks.iter().any(|t| t.id == cur.id))
+                .unwrap_or(false);
+        (
+            norm_title,
+            pl.badge.clone(),
+            pl.description.clone(),
+            pl.subtitle.clone(),
+            pl.cover_url.clone(),
+            pl.cover_key.clone(),
+            pl.accent_hex.clone(),
+            pl.is_daily,
+            pl.tracks.len(),
+            secs,
+            is_cur,
+        )
+    };
+    let is_curated_playing = is_curated_current && state.playback.is_playing;
+
+    if let Some(ref url) = cover_url {
         let _ = images.get_or_load(ui.ctx(), url);
     } else {
-        let _ = images.get_bundled_cover(ui.ctx(), &playlist.cover_key);
+        let _ = images.get_bundled_cover(ui.ctx(), &cover_key);
     }
 
-    let bundled_dom_key = format!("bundled:cover:{}", playlist.cover_key);
-    let banner_tint = playlist
-        .cover_url
+    let bundled_dom_key = format!("bundled:cover:{}", cover_key);
+    let banner_tint = cover_url
         .as_deref()
         .and_then(|u| images.dominant_color(u))
         .or_else(|| images.dominant_color(&bundled_dom_key))
-        .or_else(|| parse_hex_color(&playlist.accent_hex))
+        .or_else(|| parse_hex_color(&accent_hex))
         .unwrap_or(colors.accent);
 
-    // 196px adaptive banner
-    let (hdr_r, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 196.0), Sense::hover());
-    paint_adaptive_banner(ui, hdr_r, banner_tint, shaders, colors);
+    let mut hero_play_clicked = false;
+    let mut hero_shuffle_clicked = false;
+    let mut hero_save_clicked = false;
+    let mut hero_refresh_clicked = false;
 
-    let total_secs: u64 = playlist.tracks.iter().map(|t| t.duration_seconds).sum();
-    let is_curated_playing = state.playback.is_playing
-        && state
-            .current_track
-            .as_ref()
-            .map(|cur| playlist.tracks.iter().any(|t| t.id == cur.id))
-            .unwrap_or(false);
-
-    let mut hdr_ui = ui.new_child(egui::UiBuilder::new().max_rect(hdr_r.shrink(22.0)));
-    hdr_ui.horizontal_centered(|ui| {
-        // 148px rounded cover
-        let (cov_r, _) = ui.allocate_exact_size(Vec2::splat(148.0), Sense::hover());
-        draw_cover_art(
-            ui,
-            cov_r,
-            14,
-            playlist.cover_url.as_deref(),
-            Some(&playlist.cover_key),
-            &playlist.title,
-            images,
-            false,
-            false,
-            0.0,
-            colors,
-        );
-
-        ui.add_space(20.0);
-
-        ui.vertical(|ui| {
-            // Badge pill
-            egui::Frame::NONE
-                .fill(with_alpha(banner_tint, 38))
-                .stroke(Stroke::new(1.0_f32, with_alpha(banner_tint, 110)))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(10, 3))
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(&playlist.badge)
-                            .font(FontId::new(10.5, egui::FontFamily::Name("semibold".into())))
-                            .color(colors.text_primary),
-                    );
-                });
-
-            ui.add_space(4.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(&playlist.title)
-                        .font(FontId::new(28.0, egui::FontFamily::Name("bold".into())))
-                        .color(colors.text_primary),
-                )
-                .truncate(),
-            );
-
-            if !playlist.description.trim().is_empty() {
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(FontRole::Caption.text(
-                        &playlist.description,
-                        colors.text_secondary,
-                    ))
-                    .wrap(),
+    show_adaptive_hero_banner(
+        ui,
+        ("curated_hero", curated_id),
+        196.0,
+        banner_tint,
+        shaders,
+        colors,
+        |ui| {
+            let compact = ui.available_width() < 460.0;
+            let cov_side = if compact { 104.0 } else { 148.0 };
+            ui.horizontal_top(|ui| {
+                let (cov_r, cov_resp) = ui.allocate_exact_size(Vec2::splat(cov_side), Sense::click());
+                draw_cover_art(
+                    ui,
+                    cov_r,
+                    14,
+                    cover_url.as_deref(),
+                    Some(&cover_key),
+                    &display_title,
+                    images,
+                    false,
+                    false,
+                    0.0,
+                    colors,
                 );
-            }
+                if cov_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                    && tracks_len > 0
+                {
+                    hero_play_clicked = true;
+                }
 
-            ui.add_space(4.0);
-            let mut meta = format_ru_tracks_count(playlist.tracks.len());
-            if total_secs > 0 {
-                meta.push_str(" • ");
-                meta.push_str(&format_total_duration_ru(total_secs));
-            }
-            if !playlist.subtitle.trim().is_empty() {
-                meta.push_str(" • ");
-                meta.push_str(&playlist.subtitle);
-            }
-            ui.label(FontRole::Caption.text(meta, colors.text_muted));
+                ui.add_space(if compact { 14.0 } else { 20.0 });
 
-            ui.add_space(10.0);
-
-            // Action buttons: Слушать + Перемешать + В мою коллекцию (+ Обновить микс for daily-mix)
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
-
-                if !playlist.tracks.is_empty() {
-                    let play_lbl = if is_curated_playing {
-                        "Пауза"
-                    } else {
-                        "Слушать"
-                    };
-                    let play_ic = if is_curated_playing {
-                        Icon::Pause
-                    } else {
-                        Icon::Play
-                    };
-                    if accent_button(ui, play_lbl, Some(play_ic), colors).clicked() {
-                        if is_curated_playing {
-                            state.toggle_play_pause(backend);
-                        } else if let Some(first) = playlist.tracks.first().cloned() {
-                            state.is_wave_active = false;
-                            state.play_track_in_queue(
-                                first,
-                                Some(playlist.tracks.clone()),
-                                false,
-                                backend,
+                ui.vertical(|ui| {
+                    egui::Frame::NONE
+                        .fill(with_alpha(banner_tint, 38))
+                        .stroke(Stroke::new(1.0_f32, with_alpha(banner_tint, 110)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(10, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(&badge)
+                                    .font(FontId::new(
+                                        10.5,
+                                        egui::FontFamily::Name("semibold".into()),
+                                    ))
+                                    .color(colors.text_primary),
                             );
-                        }
+                        });
+
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&display_title)
+                                .font(FontId::new(28.0, egui::FontFamily::Name("bold".into())))
+                                .color(colors.text_primary),
+                        )
+                        .truncate(),
+                    );
+
+                    if !description.trim().is_empty() {
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(FontRole::Caption.text(
+                                &description,
+                                colors.text_secondary,
+                            ))
+                            .wrap(),
+                        );
                     }
 
-                    if playlist.tracks.len() > 1
-                        && action_pill_button(
+                    ui.add_space(4.0);
+                    let mut meta = format_ru_tracks_count(tracks_len);
+                    if total_secs > 0 {
+                        meta.push_str(" • ");
+                        meta.push_str(&format_total_duration_ru(total_secs));
+                    }
+                    if !subtitle.trim().is_empty() {
+                        meta.push_str(" • ");
+                        meta.push_str(&subtitle);
+                    }
+                    ui.label(FontRole::Caption.text(meta, colors.text_muted));
+
+                    ui.add_space(10.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+
+                        if tracks_len > 0 {
+                            let play_lbl = if is_curated_playing {
+                                "Пауза"
+                            } else {
+                                "Слушать"
+                            };
+                            let play_ic = if is_curated_playing {
+                                Icon::Pause
+                            } else {
+                                Icon::Play
+                            };
+                            if accent_button(ui, play_lbl, Some(play_ic), colors)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                hero_play_clicked = true;
+                            }
+
+                            if tracks_len > 1
+                                && action_pill_button(
+                                    ui,
+                                    ("curated_shuffle", curated_id),
+                                    "Перемешать",
+                                    Some(Icon::Shuffle),
+                                    false,
+                                    colors,
+                                )
+                                .clicked()
+                            {
+                                hero_shuffle_clicked = true;
+                            }
+                        }
+
+                        if action_pill_button(
                             ui,
-                            ("curated_shuffle", curated_id),
-                            "Перемешать",
-                            Some(Icon::Shuffle),
+                            ("curated_save", curated_id),
+                            "В мою коллекцию",
+                            Some(Icon::Plus),
                             false,
                             colors,
                         )
                         .clicked()
-                    {
-                        let shuffled = shuffle_tracks(&playlist.tracks);
-                        if let Some(first) = shuffled.first().cloned() {
-                            state.is_wave_active = false;
-                            state.play_track_in_queue(first, Some(shuffled), false, backend);
+                        {
+                            hero_save_clicked = true;
                         }
-                    }
-                }
 
-                if action_pill_button(
-                    ui,
-                    ("curated_save", curated_id),
-                    "В мою коллекцию",
-                    Some(Icon::Plus),
-                    false,
-                    colors,
-                )
-                .clicked()
-                {
-                    let pid = format!("cur-pl-{}", now_unix_ms());
-                    match backend.create_playlist(&pid, &playlist.title) {
-                        Ok(mut new_pl) => {
-                            let mut track_ids = Vec::with_capacity(playlist.tracks.len());
-                            for tr in &playlist.tracks {
-                                if backend.add_track_to_playlist(&pid, tr).is_ok() {
-                                    track_ids.push(tr.id.clone());
-                                }
-                            }
-                            new_pl.track_ids = track_ids;
-                            new_pl.cover_url = playlist.cover_url.clone().or_else(|| {
-                                playlist.tracks.iter().find_map(|t| t.cover_url.clone())
-                            });
-                            state.playlists.insert(0, new_pl);
-                            state
-                                .playlist_tracks_cache
-                                .insert(pid, playlist.tracks.clone());
-                            state.push_toast(
-                                ToastKind::Success,
-                                format!("Подборка «{}» сохранена в вашу коллекцию", playlist.title),
-                            );
+                        if (is_daily_slot || is_daily)
+                            && action_pill_button(
+                                ui,
+                                "curated_refresh_daily",
+                                "Обновить микс",
+                                Some(Icon::RefreshCw),
+                                false,
+                                colors,
+                            )
+                            .clicked()
+                        {
+                            hero_refresh_clicked = true;
                         }
-                        Err(e) => state.push_toast(ToastKind::Error, e),
-                    }
-                }
-
-                if (curated_id == "daily-mix" || playlist.is_daily)
-                    && action_pill_button(
-                        ui,
-                        "curated_refresh_daily",
-                        "Обновить микс",
-                        Some(Icon::RefreshCw),
-                        false,
-                        colors,
-                    )
-                    .clicked()
-                {
-                    state.rebuild_daily_mix(true, backend);
-                }
+                    });
+                });
             });
+        },
+    );
+
+    if hero_play_clicked {
+        if is_curated_current {
+            state.toggle_play_pause(backend);
+        } else {
+            let tracks = if let Some(idx) = curated_idx {
+                state.curated_playlists[idx].tracks.clone()
+            } else {
+                state.daily_mix.tracks.clone()
+            };
+            if let Some(first) = tracks.first().cloned() {
+                state.is_wave_active = false;
+                state.play_track_in_queue(first, Some(tracks), false, backend);
+            }
+        }
+    } else if hero_shuffle_clicked {
+        let shuffled = {
+            let tracks = if let Some(idx) = curated_idx {
+                &state.curated_playlists[idx].tracks
+            } else {
+                &state.daily_mix.tracks
+            };
+            shuffle_tracks(tracks)
+        };
+        if let Some(first) = shuffled.first().cloned() {
+            state.is_wave_active = false;
+            state.play_track_in_queue(first, Some(shuffled), false, backend);
+        }
+    } else if hero_save_clicked {
+        let tracks = if let Some(idx) = curated_idx {
+            state.curated_playlists[idx].tracks.clone()
+        } else {
+            state.daily_mix.tracks.clone()
+        };
+        let pid = format!("cur-pl-{}", now_unix_ms());
+        let resolved_cover = cover_url
+            .clone()
+            .or_else(|| tracks.iter().find_map(|t| t.cover_url.clone()));
+        let new_pl = PlaylistItem {
+            id: pid.clone(),
+            name: display_title.clone(),
+            cover_url: resolved_cover,
+            track_ids: tracks.iter().map(|t| t.id.clone()).collect(),
+        };
+        state.playlists.insert(0, new_pl);
+        state
+            .playlist_tracks_cache
+            .insert(pid.clone(), tracks.clone());
+
+        let backend_bg = backend.clone();
+        let title_bg = display_title.clone();
+        std::thread::spawn(move || match backend_bg.create_playlist(&pid, &title_bg) {
+            Ok(_) => {
+                for tr in &tracks {
+                    let _ = backend_bg.add_track_to_playlist(&pid, tr);
+                }
+                backend_bg.bus.send(BackendEvent::Toast {
+                    kind: ToastKind::Success,
+                    message: format!("Подборка «{}» сохранена в вашу коллекцию", title_bg),
+                });
+            }
+            Err(e) => {
+                backend_bg.bus.send(BackendEvent::Toast {
+                    kind: ToastKind::Error,
+                    message: e,
+                });
+            }
         });
-    });
+    } else if hero_refresh_clicked {
+        state.rebuild_daily_mix(true, backend);
+    }
 
     ui.add_space(18.0);
-    render_track_list(
-        ui,
-        &playlist.tracks,
-        false,
-        None,
-        state,
-        backend,
-        images,
-        colors,
-    );
+
+    let cur_id = state.current_track.as_ref().map(|t| t.id.as_str());
+    let action = {
+        let tracks = if let Some(idx) = curated_idx {
+            &state.curated_playlists[idx].tracks
+        } else {
+            &state.daily_mix.tracks
+        };
+        render_track_list_actions(
+            ui,
+            tracks,
+            None,
+            false,
+            cur_id,
+            state.playback.is_playing,
+            state.playback.audio_level,
+            &state.favorite_ids,
+            images,
+            colors,
+        )
+    };
+    if let Some((idx, act)) = action {
+        let clicked = if let Some(cidx) = curated_idx {
+            state.curated_playlists[cidx].tracks.get(idx).cloned()
+        } else {
+            state.daily_mix.tracks.get(idx).cloned()
+        };
+        if let Some(track) = clicked {
+            handle_track_row_action(
+                act,
+                track,
+                |s| {
+                    if let Some(cidx) = curated_idx {
+                        s.curated_playlists[cidx].tracks.clone()
+                    } else {
+                        s.daily_mix.tracks.clone()
+                    }
+                },
+                None,
+                state,
+                backend,
+            );
+        }
+    }
 }

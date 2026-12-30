@@ -14,8 +14,6 @@ const GITHUB_RAW_MANIFEST: &str =
     "https://raw.githubusercontent.com/Hyvest48/Abyss-Music/main/latest.json";
 const GITHUB_RAW_PKG: &str =
     "https://raw.githubusercontent.com/Hyvest48/Abyss-Music/main/package.json";
-const GITHUB_RAW_EXE: &str =
-    "https://github.com/Hyvest48/Abyss-Music/raw/main/AbyssMusic.exe";
 const GITHUB_RAW_APK: &str =
     "https://github.com/Hyvest48/Abyss-Music/raw/main/AbyssMusic.apk";
 const SUPABASE_URL: &str = "https://qahvmioaytmvuguxrrdk.supabase.co";
@@ -215,9 +213,8 @@ fn check_github_release(client: &reqwest::blocking::Client) -> Option<UpdateCand
 
     let download_url = match picked_url {
         Some(url) => url,
-        None if cfg!(target_os = "ios") => return None,
         None if cfg!(target_os = "android") => GITHUB_RAW_APK.to_string(),
-        None => GITHUB_RAW_EXE.to_string(),
+        None => return None,
     };
 
     Some(UpdateCandidate {
@@ -260,9 +257,8 @@ fn check_manifest_url(
         .filter(|u| is_allowed_update_url(u));
     let download_url = match valid_url {
         Some(u) => u,
-        None if cfg!(target_os = "ios") => return None,
         None if cfg!(target_os = "android") => GITHUB_RAW_APK.to_string(),
-        None => GITHUB_RAW_EXE.to_string(),
+        None => return None,
     };
 
     let notes = manifest
@@ -280,7 +276,7 @@ fn check_manifest_url(
 }
 
 fn check_github_package_json(client: &reqwest::blocking::Client) -> Option<UpdateCandidate> {
-    if cfg!(target_os = "ios") {
+    if !cfg!(target_os = "android") {
         return None;
     }
     let resp = client
@@ -300,11 +296,7 @@ fn check_github_package_json(client: &reqwest::blocking::Client) -> Option<Updat
     Some(UpdateCandidate {
         version,
         notes: None,
-        download_url: if cfg!(target_os = "android") {
-            GITHUB_RAW_APK.to_string()
-        } else {
-            GITHUB_RAW_EXE.to_string()
-        },
+        download_url: GITHUB_RAW_APK.to_string(),
         source: "github-main",
     })
 }
@@ -364,13 +356,14 @@ fn check_supabase_releases(client: &reqwest::blocking::Client) -> Option<UpdateC
 
 pub fn check_app_update_sync() -> AppUpdateInfo {
     let client = providers::shared_http_client();
+    let client_ref = client.as_ref();
     let current = CURRENT_APP_VERSION.to_string();
 
     let (gh_rel, gh_manifest, gh_pkg, supa) = std::thread::scope(|s| {
-        let h1 = s.spawn(|| check_github_release(client));
-        let h2 = s.spawn(|| check_manifest_url(client, GITHUB_RAW_MANIFEST, "github-manifest"));
-        let h3 = s.spawn(|| check_github_package_json(client));
-        let h4 = s.spawn(|| check_supabase_releases(client));
+        let h1 = s.spawn(|| check_github_release(client_ref));
+        let h2 = s.spawn(|| check_manifest_url(client_ref, GITHUB_RAW_MANIFEST, "github-manifest"));
+        let h3 = s.spawn(|| check_github_package_json(client_ref));
+        let h4 = s.spawn(|| check_supabase_releases(client_ref));
         (
             h1.join().unwrap_or(None),
             h2.join().unwrap_or(None),

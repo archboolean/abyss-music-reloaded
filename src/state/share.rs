@@ -24,6 +24,7 @@ const SUPABASE_SHARED_PLAYLISTS_URL: &str =
 const SUPABASE_PUBLISHABLE_KEY: &str = "sb_publishable_QthZ0YbTQU-HLVaZUj6rNA_REY1sOsE";
 
 const SHORT_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const MAX_DECOMPRESSED_BYTES: u64 = 2 * 1024 * 1024;
 
 static CODE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -39,6 +40,9 @@ enum DecodedSlot {
         query: String,
         title: String,
         artist: String,
+        album: Option<String>,
+        cover_url: Option<String>,
+        artist_id: Option<String>,
         duration_seconds: u64,
     },
 }
@@ -131,8 +135,24 @@ fn build_compact_payload(name: &str, tracks: &[TrackItem]) -> Value {
                 map.insert("l".to_string(), json!(1));
                 map.insert("t".to_string(), json!(track.title));
                 map.insert("a".to_string(), json!(track.artist));
+                let album_trimmed = track.album.trim();
+                if !album_trimmed.is_empty() {
+                    map.insert("b".to_string(), json!(album_trimmed));
+                }
                 if track.duration_seconds > 0 {
                     map.insert("d".to_string(), json!(track.duration_seconds));
+                }
+                if let Some(ref cover) = track.cover_url {
+                    let c = cover.trim();
+                    if !c.is_empty() && !c.starts_with("data:") {
+                        map.insert("c".to_string(), json!(c));
+                    }
+                }
+                if let Some(ref artist_id) = track.artist_id {
+                    let ai = artist_id.trim();
+                    if !ai.is_empty() {
+                        map.insert("ai".to_string(), json!(ai));
+                    }
                 }
                 return Value::Object(map);
             }
@@ -141,9 +161,25 @@ fn build_compact_payload(name: &str, tracks: &[TrackItem]) -> Value {
             map.insert("i".to_string(), json!(track.id));
             map.insert("t".to_string(), json!(track.title));
             map.insert("a".to_string(), json!(track.artist));
+            let album_trimmed = track.album.trim();
+            if !album_trimmed.is_empty() {
+                map.insert("b".to_string(), json!(album_trimmed));
+            }
             map.insert("d".to_string(), json!(track.duration_seconds));
             map.insert("s".to_string(), json!(track.source_type));
             map.insert("u".to_string(), json!(track.audio_url));
+            if let Some(ref cover) = track.cover_url {
+                let c = cover.trim();
+                if !c.is_empty() && !c.starts_with("data:") {
+                    map.insert("c".to_string(), json!(c));
+                }
+            }
+            if let Some(ref artist_id) = track.artist_id {
+                let ai = artist_id.trim();
+                if !ai.is_empty() {
+                    map.insert("ai".to_string(), json!(ai));
+                }
+            }
             if let Some(ref origin) = track.origin_source {
                 if !origin.is_empty() && origin != &track.source_type {
                     map.insert("o".to_string(), json!(origin));
@@ -362,6 +398,24 @@ fn parse_share_payload_value(parsed: &Value) -> Result<ParsedSharePayload, Strin
                     .unwrap_or("")
                     .to_string();
                 let duration_seconds = map.get("d").and_then(|v| v.as_u64()).unwrap_or(0);
+                let album = map
+                    .get("b")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let cover_url = map
+                    .get("c")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let artist_id = map
+                    .get("ai")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
                 if !title.is_empty() {
                     let query = if artist.is_empty() {
                         title.clone()
@@ -373,6 +427,9 @@ fn parse_share_payload_value(parsed: &Value) -> Result<ParsedSharePayload, Strin
                         query,
                         title,
                         artist,
+                        album,
+                        cover_url,
+                        artist_id,
                         duration_seconds,
                     });
                 }
@@ -650,11 +707,15 @@ pub fn decode_playlist_share_link_with_token(
             return Err("Ссылка на плейлист пуста".to_string());
         }
         let compressed = decode_base64url(encoded)?;
-        let mut decoder = DeflateDecoder::new(&compressed[..]);
+        let decoder = DeflateDecoder::new(&compressed[..]);
+        let mut limited = Read::take(decoder, MAX_DECOMPRESSED_BYTES + 1);
         let mut decompressed = Vec::new();
-        decoder
+        limited
             .read_to_end(&mut decompressed)
             .map_err(|_| "Не удалось распаковать сжатую ссылку на плейлист".to_string())?;
+        if decompressed.len() as u64 > MAX_DECOMPRESSED_BYTES {
+            return Err("Слишком большой плейлист в ссылке".to_string());
+        }
         serde_json::from_slice(&decompressed)
             .map_err(|_| "Не удалось распаковать сжатую ссылку на плейлист".to_string())?
     } else if lower.starts_with(SHARE_PREFIX) || lower.starts_with(SHARE_PREFIX_ALT) {
@@ -682,68 +743,87 @@ pub fn decode_playlist_share_link_with_token(
     let decoded = parse_share_payload_value(&payload_val)?;
 
     // Resolve Yandex IDs when online
-    let mut ym_map: HashMap<String, TrackItem> = HashMap::new();
     #[cfg(not(test))]
-    if !decoded.yandex_ids.is_empty() {
-        let resolved = if let Some(tok) = ym_token.filter(|t| !t.trim().is_empty()) {
-            crate::backend::providers::resolve_yandex_tracks_batched(tok, &decoded.yandex_ids)
-                .unwrap_or_else(|_| resolve_public_yandex_tracks_no_token(&decoded.yandex_ids))
-        } else {
-            resolve_public_yandex_tracks_no_token(&decoded.yandex_ids)
-        };
-        for tr in resolved {
-            let raw_id = tr
-                .audio_url
-                .strip_prefix("ym://")
-                .or_else(|| tr.id.strip_prefix("ym-"))
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !raw_id.is_empty() {
-                ym_map.insert(raw_id, tr);
+    let ym_map: HashMap<String, TrackItem> = {
+        let mut map = HashMap::new();
+        if !decoded.yandex_ids.is_empty() {
+            let resolved = if let Some(tok) = ym_token.filter(|t| !t.trim().is_empty()) {
+                match crate::backend::providers::resolve_yandex_tracks_batched(
+                    tok,
+                    &decoded.yandex_ids,
+                ) {
+                    Ok(v) if !v.is_empty() => v,
+                    _ => resolve_public_yandex_tracks_no_token(&decoded.yandex_ids),
+                }
+            } else {
+                resolve_public_yandex_tracks_no_token(&decoded.yandex_ids)
+            };
+            for tr in resolved {
+                let raw_id = tr
+                    .audio_url
+                    .strip_prefix("ym://")
+                    .or_else(|| tr.id.strip_prefix("ym-"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !raw_id.is_empty() {
+                    map.insert(raw_id, tr);
+                }
             }
         }
-    }
+        map
+    };
     #[cfg(test)]
-    let _ = (&decoded.yandex_ids, ym_token, resolve_public_yandex_tracks_no_token);
+    let ym_map: HashMap<String, TrackItem> = {
+        let _ = (&decoded.yandex_ids, ym_token, resolve_public_yandex_tracks_no_token);
+        HashMap::new()
+    };
 
     // Resolve local queries via catalog matcher when online
-    let mut local_map: HashMap<String, TrackItem> = HashMap::new();
     #[cfg(not(test))]
-    if !decoded.local_queries.is_empty() {
-        let joined = decoded.local_queries.join("\n");
-        if let Ok(matched) =
-            crate::backend::importer::import_external_tracks(&joined, ym_token.unwrap_or(""))
-        {
-            let mut remaining = matched.tracks;
-            for query in &decoded.local_queries {
-                let (q_art, q_ttl) = match query.split_once(" - ") {
-                    Some((a, t)) => (norm_match_text(a), norm_match_text(t)),
-                    None => (String::new(), norm_match_text(query)),
-                };
-                let mut found_idx = remaining.iter().position(|t| {
-                    let t_ttl = norm_match_text(&t.title);
-                    let t_art = norm_match_text(&t.artist);
-                    let ttl_ok = !q_ttl.is_empty()
-                        && (t_ttl == q_ttl || t_ttl.contains(&q_ttl) || q_ttl.contains(&t_ttl));
-                    let art_ok = q_art.is_empty()
-                        || t_art.contains(&q_art)
-                        || q_art.contains(&t_art);
-                    ttl_ok && art_ok
-                });
-                if found_idx.is_none() && !q_ttl.is_empty() {
-                    found_idx = remaining
-                        .iter()
-                        .position(|t| norm_match_text(&t.title) == q_ttl);
-                }
-                if let Some(idx) = found_idx {
-                    local_map.insert(query.clone(), remaining.remove(idx));
+    let local_map: HashMap<String, TrackItem> = {
+        let mut map = HashMap::new();
+        if !decoded.local_queries.is_empty() {
+            let joined = decoded.local_queries.join("\n");
+            if let Ok(matched) =
+                crate::backend::importer::import_external_tracks(&joined, ym_token.unwrap_or(""))
+            {
+                let mut remaining = matched.tracks;
+                for query in &decoded.local_queries {
+                    let (q_art, q_ttl) = match query.split_once(" - ") {
+                        Some((a, t)) => (norm_match_text(a), norm_match_text(t)),
+                        None => (String::new(), norm_match_text(query)),
+                    };
+                    let mut found_idx = remaining.iter().position(|t| {
+                        let t_ttl = norm_match_text(&t.title);
+                        let t_art = norm_match_text(&t.artist);
+                        let ttl_ok = !q_ttl.is_empty()
+                            && (t_ttl == q_ttl
+                                || t_ttl.contains(&q_ttl)
+                                || q_ttl.contains(&t_ttl));
+                        let art_ok = q_art.is_empty()
+                            || t_art.contains(&q_art)
+                            || q_art.contains(&t_art);
+                        ttl_ok && art_ok
+                    });
+                    if found_idx.is_none() && !q_ttl.is_empty() {
+                        found_idx = remaining
+                            .iter()
+                            .position(|t| norm_match_text(&t.title) == q_ttl);
+                    }
+                    if let Some(idx) = found_idx {
+                        map.insert(query.clone(), remaining.remove(idx));
+                    }
                 }
             }
         }
-    }
+        map
+    };
     #[cfg(test)]
-    let _ = (&decoded.local_queries, norm_match_text);
+    let local_map: HashMap<String, TrackItem> = {
+        let _ = (&decoded.local_queries, norm_match_text);
+        HashMap::new()
+    };
 
     let mut final_tracks = Vec::with_capacity(decoded.slots.len());
     let mut seen_ids = HashSet::new();
@@ -770,6 +850,9 @@ pub fn decode_playlist_share_link_with_token(
                 query,
                 title,
                 artist,
+                album,
+                cover_url,
+                artist_id,
                 duration_seconds,
             } => local_map.get(&query).cloned().unwrap_or_else(|| {
                 let disp_artist = if artist.is_empty() {
@@ -797,7 +880,7 @@ pub fn decode_playlist_share_link_with_token(
                     id: format!("sp-{}", num_id),
                     title: title.clone(),
                     artist: disp_artist.clone(),
-                    album: "Abyss Share".to_string(),
+                    album: album.unwrap_or_else(|| "Abyss Share".to_string()),
                     duration_seconds: dur,
                     source_type: "spotify".to_string(),
                     audio_url: format!(
@@ -807,10 +890,11 @@ pub fn decode_playlist_share_link_with_token(
                         url_encode_component(&title),
                         dur
                     ),
-                    cover_url: None,
+                    cover_url,
                     is_favorite: false,
                     favorited_at: None,
-                    artist_id: Some(format!("sp-artist-name:{}", primary_art)),
+                    artist_id: artist_id
+                        .or_else(|| Some(format!("sp-artist-name:{}", primary_art))),
                     origin_source: Some("spotify".to_string()),
                     is_explicit: false,
                 }
@@ -937,5 +1021,78 @@ mod tests {
         assert_eq!(decoded_tracks[3].title, "Судно");
         assert_eq!(decoded_tracks[3].artist, "Молчат Дома");
         assert_eq!(decoded_tracks[3].duration_seconds, 141);
+        assert_eq!(decoded_tracks[3].album, "Этажи");
+    }
+
+    #[test]
+    fn test_deflate_zip_bomb_is_rejected() {
+        // Compress > 2 MB of repetitive bytes (high compression ratio deflate bomb)
+        let huge = vec![b'A'; (MAX_DECOMPRESSED_BYTES as usize) + 64 * 1024];
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&huge).expect("deflate write");
+        let compressed = encoder.finish().expect("deflate finish");
+        assert!(
+            compressed.len() < 16 * 1024,
+            "bomb should compress very small"
+        );
+
+        let link = format!("{}{}", SHARE_PREFIX_COMPACT, URL_SAFE_NO_PAD.encode(&compressed));
+        let err = decode_playlist_share_link(&link).expect_err("zip bomb must be rejected");
+        assert_eq!(err, "Слишком большой плейлист в ссылке");
+    }
+
+    #[test]
+    fn test_share_preserves_optional_album_cover_and_artist_id() {
+        let tracks = vec![
+            TrackItem {
+                id: "sc-777".to_string(),
+                title: "Resonance".to_string(),
+                artist: "HOME".to_string(),
+                album: "Odyssey".to_string(),
+                duration_seconds: 212,
+                source_type: "soundcloud".to_string(),
+                audio_url: "sc://track/777".to_string(),
+                cover_url: Some("https://i1.sndcdn.com/artworks-test.jpg".to_string()),
+                is_favorite: false,
+                favorited_at: None,
+                artist_id: Some("sc-artist-123".to_string()),
+                origin_source: Some("soundcloud".to_string()),
+                is_explicit: false,
+            },
+            TrackItem {
+                id: "local-42".to_string(),
+                title: "Клетка".to_string(),
+                artist: "Молчат Дома".to_string(),
+                album: "Этажи".to_string(),
+                duration_seconds: 245,
+                source_type: "local".to_string(),
+                audio_url: "C:\\Music\\kletka.mp3".to_string(),
+                cover_url: Some("https://example.com/etazhi.jpg".to_string()),
+                is_favorite: false,
+                favorited_at: None,
+                artist_id: Some("local-artist-md".to_string()),
+                origin_source: Some("local".to_string()),
+                is_explicit: false,
+            },
+        ];
+
+        let link = encode_deflate_playlist_share_link("Synthwave", &tracks)
+            .expect("encode should succeed");
+        let (_, decoded) = decode_playlist_share_link(&link).expect("decode should succeed");
+        assert_eq!(decoded.len(), 2);
+
+        assert_eq!(decoded[0].album, "Odyssey");
+        assert_eq!(
+            decoded[0].cover_url.as_deref(),
+            Some("https://i1.sndcdn.com/artworks-test.jpg")
+        );
+        assert_eq!(decoded[0].artist_id.as_deref(), Some("sc-artist-123"));
+
+        assert_eq!(decoded[1].album, "Этажи");
+        assert_eq!(
+            decoded[1].cover_url.as_deref(),
+            Some("https://example.com/etazhi.jpg")
+        );
+        assert_eq!(decoded[1].artist_id.as_deref(), Some("local-artist-md"));
     }
 }

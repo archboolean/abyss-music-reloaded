@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use crate::models::TrackItem;
 
@@ -17,7 +17,7 @@ pub struct TrackLyrics {
     pub instrumental: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtistAlbum {
     pub id: String,
@@ -28,7 +28,7 @@ pub struct ArtistAlbum {
     pub album_type: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SimilarArtist {
     pub id: String,
@@ -52,7 +52,7 @@ pub struct YandexSearchResult {
     pub tracks: Vec<TrackItem>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtistProfile {
     pub id: String,
@@ -67,6 +67,8 @@ pub struct ArtistProfile {
     pub all_tracks: Vec<TrackItem>,
     pub albums: Vec<ArtistAlbum>,
     pub similar_artists: Vec<SimilarArtist>,
+    #[serde(default)]
+    pub listening_sec: u64,
 }
 
 pub fn format_unix_iso8601(secs: u64) -> String {
@@ -207,11 +209,8 @@ pub fn names_match_ci(a: &str, b: &str) -> bool {
     !na.is_empty() && na == nb
 }
 
-static SHARED_HTTP_CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
-
-/// Единый пул HTTP-соединений с Keep-Alive и автоматическим gzip/deflate сжатием
-pub fn shared_http_client() -> &'static reqwest::blocking::Client {
-    SHARED_HTTP_CLIENT.get_or_init(|| {
+fn build_http_client() -> Arc<reqwest::blocking::Client> {
+    Arc::new(
         reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(6))
             .pool_max_idle_per_host(12)
@@ -219,13 +218,37 @@ pub fn shared_http_client() -> &'static reqwest::blocking::Client {
             .tcp_keepalive(Duration::from_secs(20))
             .timeout(Duration::from_secs(12))
             .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new())
-    })
+            .unwrap_or_else(|_| reqwest::blocking::Client::new()),
+    )
 }
 
-#[derive(Clone, Copy)]
+static SHARED_HTTP_CLIENT: OnceLock<RwLock<Arc<reqwest::blocking::Client>>> = OnceLock::new();
+static LAST_HTTP_REBUILD: OnceLock<Mutex<Instant>> = OnceLock::new();
+
+/// Единый пул HTTP-соединений с Keep-Alive и автоматическим gzip/deflate сжатием
+pub fn shared_http_client() -> Arc<reqwest::blocking::Client> {
+    let lock = SHARED_HTTP_CLIENT.get_or_init(|| RwLock::new(build_http_client()));
+    Arc::clone(&lock.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Пересоздаёт пул HTTP-соединений (помогает восстановиться после переключения VPN/прокси без перезапуска)
+pub fn rebuild_shared_http_client() {
+    let rate = LAST_HTTP_REBUILD.get_or_init(|| Mutex::new(Instant::now() - Duration::from_secs(10)));
+    if let Ok(mut last) = rate.lock() {
+        if last.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        *last = Instant::now();
+    }
+    let lock = SHARED_HTTP_CLIENT.get_or_init(|| RwLock::new(build_http_client()));
+    if let Ok(mut guard) = lock.write() {
+        *guard = build_http_client();
+    }
+}
+
+#[derive(Clone)]
 struct YmClient<'a> {
-    http: &'static reqwest::blocking::Client,
+    http: Arc<reqwest::blocking::Client>,
     token: &'a str,
 }
 
@@ -258,9 +281,13 @@ fn validate_ym_id(raw: &str) -> Result<String, String> {
 }
 
 fn send_json(req: reqwest::blocking::RequestBuilder) -> Result<Value, String> {
-    req.send()
-        .map_err(|e| e.to_string())?
-        .error_for_status()
+    let resp = req.send().map_err(|e| {
+        if e.is_connect() || e.is_request() {
+            rebuild_shared_http_client();
+        }
+        e.to_string()
+    })?;
+    resp.error_for_status()
         .map_err(|e| format!("Ошибка API Яндекс Музыки: {}", e))?
         .json::<Value>()
         .map_err(|e| e.to_string())
@@ -1500,6 +1527,7 @@ pub fn get_artist_profile(
         all_tracks,
         albums,
         similar_artists,
+        listening_sec: 0,
     };
 
     if let Ok(mut guard) = profile_cache.lock() {
@@ -2483,7 +2511,7 @@ pub fn wave_yandex(
 
     // Если строгая фильтрация ("Русский", "Английский", "Без слов", "Новинки") дала мало треков — добираем ещё батчи
     if is_new_only && tracks.len() < 6 {
-        let fresh = fetch_fresh_current_year_releases(client, token, genre, language);
+        let fresh = fetch_fresh_current_year_releases(client.clone(), token, genre, language);
         tracks.extend(filter_unique_unseen(fresh));
     }
 
@@ -2896,6 +2924,21 @@ pub fn send_yandex_wave_feedback(
 static STREAM_URL_CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>> =
     OnceLock::new();
 
+pub fn invalidate_yandex_stream_url(source_path: &str) {
+    let raw_id = source_path
+        .trim()
+        .trim_start_matches("ym://")
+        .trim_start_matches("ym-");
+    if raw_id.is_empty() {
+        return;
+    }
+    if let Some(cache) = STREAM_URL_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.remove(raw_id);
+        }
+    }
+}
+
 pub fn resolve_yandex_stream_url(token: &str, raw_id_or_url: &str) -> Result<String, String> {
     let raw_id = raw_id_or_url
         .trim()
@@ -2953,7 +2996,13 @@ pub fn resolve_yandex_stream_url(token: &str, raw_id_or_url: &str) -> Result<Str
         let close = format!("</{}>", tag);
         let start = xml_text.find(&open).ok_or_else(|| format!("Нет тега {}", tag))? + open.len();
         let end = xml_text[start..].find(&close).ok_or_else(|| format!("Не закрыт тег {}", tag))? + start;
-        Ok(xml_text[start..end].to_string())
+        let decoded = xml_text[start..end]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'");
+        Ok(decoded)
     };
 
     let host = extract_tag("host")?;
@@ -3975,7 +4024,8 @@ pub fn fetch_lyrics(
     album: &str,
     duration_seconds: u64,
 ) -> Result<TrackLyrics, String> {
-    let client = shared_http_client();
+    let client_arc = shared_http_client();
+    let client = client_arc.as_ref();
 
     let raw_title = title.trim();
     let cleaned_title = clean_title_for_search(raw_title);
@@ -4374,7 +4424,7 @@ pub fn fetch_yandex_liked_tracks(token: &str) -> Result<Vec<(String, Option<i64>
         format!("{}/users/{}/likes/tracks?if-modified-since-revision=0", YM_API, uid),
     ];
     for likes_url in &likes_urls {
-        match send_json(client.get(likes_url)) {
+        match send_json(client.get(likes_url).timeout(Duration::from_secs(30))) {
             Ok(resp) => {
                 if liked_playlist_uuid.is_none() {
                     liked_playlist_uuid = resp
@@ -4405,7 +4455,7 @@ pub fn fetch_yandex_liked_tracks(token: &str) -> Result<Vec<(String, Option<i64>
     // 2. Системный плейлист "Мне нравится" (kind = 3)
     if entries.is_empty() {
         let fav_pl_url = format!("{}/users/{}/playlists/3", YM_API, uid);
-        match send_json(client.get(&fav_pl_url)) {
+        match send_json(client.get(&fav_pl_url).timeout(Duration::from_secs(30))) {
             Ok(pl_resp) => {
                 if let Some(arr) = pl_resp.pointer("/result/tracks").and_then(|v| v.as_array()) {
                     push_ym_liked_entries_from_array(arr, &mut entries, &mut seen);
@@ -4423,7 +4473,7 @@ pub fn fetch_yandex_liked_tracks(token: &str) -> Result<Vec<(String, Option<i64>
     if entries.is_empty() {
         if let Some(uuid) = liked_playlist_uuid {
             let uuid_url = format!("{}/playlist/{}", YM_API, uuid);
-            if let Ok(pl_resp) = send_json(client.get(&uuid_url)) {
+            if let Ok(pl_resp) = send_json(client.get(&uuid_url).timeout(Duration::from_secs(30))) {
                 if let Some(arr) = pl_resp.pointer("/result/tracks").and_then(|v| v.as_array()) {
                     push_ym_liked_entries_from_array(arr, &mut entries, &mut seen);
                 }
@@ -4444,7 +4494,7 @@ pub fn fetch_yandex_user_playlists(token: &str) -> Result<Vec<(String, Vec<Strin
     let uid = get_yandex_account_uid(token)?;
     let client = ym_client(token)?;
     let list_url = format!("{}/users/{}/playlists/list", YM_API, uid);
-    let list_resp = send_json(client.get(&list_url))?;
+    let list_resp = send_json(client.get(&list_url).timeout(Duration::from_secs(30)))?;
 
     let mut result = Vec::new();
     let Some(items) = list_resp.get("result").and_then(|v| v.as_array()) else {
@@ -4463,7 +4513,7 @@ pub fn fetch_yandex_user_playlists(token: &str) -> Result<Vec<(String, Vec<Strin
             .unwrap_or_else(|| format!("Плейлист {}", kind));
 
         let detail_url = format!("{}/users/{}/playlists/{}", YM_API, uid, kind);
-        let Ok(detail_resp) = send_json(client.get(&detail_url)) else {
+        let Ok(detail_resp) = send_json(client.get(&detail_url).timeout(Duration::from_secs(30))) else {
             continue;
         };
 

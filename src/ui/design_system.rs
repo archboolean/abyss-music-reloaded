@@ -1,6 +1,33 @@
+use std::sync::OnceLock;
+
 use egui::{Color32, CornerRadius, FontFamily, FontId, Frame, Id, Margin, RichText, ScrollArea, Stroke, Ui};
 
 use crate::ui::theme::{blend, with_alpha, AbyssColors};
+
+pub fn font_regular() -> FontFamily {
+    static F: OnceLock<FontFamily> = OnceLock::new();
+    F.get_or_init(|| FontFamily::Name("regular".into())).clone()
+}
+
+pub fn font_medium() -> FontFamily {
+    static F: OnceLock<FontFamily> = OnceLock::new();
+    F.get_or_init(|| FontFamily::Name("medium".into())).clone()
+}
+
+pub fn font_semibold() -> FontFamily {
+    static F: OnceLock<FontFamily> = OnceLock::new();
+    F.get_or_init(|| FontFamily::Name("semibold".into())).clone()
+}
+
+pub fn font_bold() -> FontFamily {
+    static F: OnceLock<FontFamily> = OnceLock::new();
+    F.get_or_init(|| FontFamily::Name("bold".into())).clone()
+}
+
+pub fn font_extrabold() -> FontFamily {
+    static F: OnceLock<FontFamily> = OnceLock::new();
+    F.get_or_init(|| FontFamily::Name("extrabold".into())).clone()
+}
 
 /// Exact port of `src/shared/design_system.ts` & `src/styles/design_system.css`
 
@@ -105,14 +132,14 @@ pub enum FontRole {
 impl FontRole {
     pub fn font_id(self) -> FontId {
         match self {
-            FontRole::Hero => FontId::new(32.0, FontFamily::Name("bold".into())),
-            FontRole::Title => FontId::new(22.0, FontFamily::Name("bold".into())),
-            FontRole::Section => FontId::new(18.0, FontFamily::Name("semibold".into())),
-            FontRole::Card => FontId::new(14.0, FontFamily::Name("semibold".into())),
+            FontRole::Hero => FontId::new(32.0, font_bold()),
+            FontRole::Title => FontId::new(22.0, font_bold()),
+            FontRole::Section => FontId::new(18.0, font_semibold()),
+            FontRole::Card => FontId::new(14.0, font_semibold()),
             FontRole::Body => FontId::new(14.0, FontFamily::Proportional),
             FontRole::Caption => FontId::new(12.5, FontFamily::Proportional),
             FontRole::Micro => FontId::new(11.5, FontFamily::Proportional),
-            FontRole::Eyebrow => FontId::new(12.5, FontFamily::Name("semibold".into())),
+            FontRole::Eyebrow => FontId::new(12.5, font_semibold()),
             FontRole::Tabular => FontId::new(11.5, FontFamily::Monospace),
         }
     }

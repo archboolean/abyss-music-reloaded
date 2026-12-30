@@ -1,17 +1,20 @@
 use egui::{
-    text::LayoutJob, Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Pos2, Rect, Sense,
-    Stroke, TextFormat, Vec2,
+    text::{LayoutJob, TextWrapping},
+    Align, Align2, Color32, CornerRadius, FontId, Id, Layout, Pos2, Rect, Sense, Stroke,
+    TextFormat, Vec2,
 };
 
 use crate::backend::Backend;
 use crate::state::lyrics::LyricLine;
 use crate::state::{ActiveOverlay, AppState, NavTab, RepeatMode};
-use crate::ui::design_system::{BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken};
+use crate::ui::design_system::{
+    font_bold, font_semibold, BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken,
+};
 use crate::ui::icons::{draw_icon, draw_track_source_badge, Icon};
 use crate::ui::images::ImageCache;
 use crate::ui::shaders::{paint_glass_surface, SharedShaders};
 use crate::ui::theme::{blend, with_alpha, AbyssColors};
-use crate::ui::widgets::{draw_cover_art, format_duration, icon_button, smooth_slider};
+use crate::ui::widgets::{draw_track_cover_art, format_duration, icon_button, smooth_slider};
 
 pub const COMPACT_UI_MAX_WIDTH: f32 = 900.0;
 
@@ -20,6 +23,8 @@ struct MiniKaraokeClock {
     track_id: String,
     anchor_sec: f64,
     anchor_egui_time: f64,
+    last_sampled_ms: u64,
+    last_resolved: f64,
     scroll_x: f32,
     active_idx: Option<usize>,
 }
@@ -40,6 +45,8 @@ fn update_mini_karaoke_clock(
             track_id: String::new(),
             anchor_sec: sampled_sec,
             anchor_egui_time: now,
+            last_sampled_ms: pos_ms,
+            last_resolved: sampled_sec,
             scroll_x: 0.0,
             active_idx: None,
         });
@@ -48,30 +55,42 @@ fn update_mini_karaoke_clock(
         clk.track_id = track_id.to_string();
         clk.anchor_sec = sampled_sec;
         clk.anchor_egui_time = now;
+        clk.last_sampled_ms = pos_ms;
+        clk.last_resolved = sampled_sec;
         clk.scroll_x = 0.0;
         clk.active_idx = None;
         ctx.data_mut(|d| d.insert_temp(id, clk));
         return sampled_sec;
     }
 
-    let predicted = if is_playing {
-        clk.anchor_sec + (now - clk.anchor_egui_time).max(0.0)
-    } else {
-        clk.anchor_sec
-    };
-    let drift = sampled_sec - predicted;
-
-    let resolved = if !is_playing || drift.abs() > 0.16 {
+    if !is_playing {
         clk.anchor_sec = sampled_sec;
         clk.anchor_egui_time = now;
+        clk.last_sampled_ms = pos_ms;
+        clk.last_resolved = sampled_sec;
+        ctx.data_mut(|d| d.insert_temp(id, clk));
+        return sampled_sec;
+    }
+
+    let predicted = clk.anchor_sec + (now - clk.anchor_egui_time).max(0.0);
+    let drift = sampled_sec - predicted;
+
+    let resolved = if drift.abs() > 0.16 {
+        clk.anchor_sec = sampled_sec;
+        clk.anchor_egui_time = now;
+        clk.last_sampled_ms = pos_ms;
         sampled_sec
-    } else {
-        let blended = predicted + drift * 0.55;
+    } else if pos_ms != clk.last_sampled_ms {
+        clk.last_sampled_ms = pos_ms;
+        let blended = (predicted + drift * 0.12).max(clk.last_resolved);
         clk.anchor_sec = blended;
         clk.anchor_egui_time = now;
         blended
+    } else {
+        predicted.max(clk.last_resolved)
     };
 
+    clk.last_resolved = resolved;
     ctx.data_mut(|d| d.insert_temp(id, clk));
     resolved
 }
@@ -104,25 +123,18 @@ fn build_karaoke_line_job(
         return (job, 0.0);
     }
 
-    let total_chars: usize = line
-        .tokens
-        .iter()
-        .map(|t| t.text.chars().count() + t.space_after.chars().count())
-        .sum::<usize>()
-        .max(1);
-    let mut cursor_chars = 0usize;
+    let mut total_chars = 0usize;
     let mut focus_chars: Option<f32> = None;
 
     for tok in &line.tokens {
-        let tok_chars: Vec<char> = tok.text.chars().collect();
-        let n = tok_chars.len();
+        let n = tok.text.chars().count();
         let dur = (tok.end_sec - tok.start_sec).max(0.06);
         let raw = ((smooth_sec - tok.start_sec) / dur).clamp(0.0, 1.0) as f32;
         let eased = raw * raw * (3.0 - 2.0 * raw);
 
         if eased <= 0.002 {
             if focus_chars.is_none() {
-                focus_chars = Some(cursor_chars as f32);
+                focus_chars = Some(total_chars as f32);
             }
             job.append(
                 &tok.text,
@@ -144,10 +156,10 @@ fn build_karaoke_line_job(
                 },
             );
         } else {
-            focus_chars = Some(cursor_chars as f32 + eased * n as f32);
+            focus_chars = Some(total_chars as f32 + eased * n as f32);
             let span = n.max(1) as f32;
-            let mut buf = String::with_capacity(4);
-            for (ci, ch) in tok_chars.iter().enumerate() {
+            let mut utf8 = [0u8; 4];
+            for (ci, ch) in tok.text.chars().enumerate() {
                 // Smooth leading accent edge sweeping across each character into sung_col
                 let local = ((eased * (span + 0.85)) - ci as f32).clamp(0.0, 1.0);
                 let col = if local <= 0.01 {
@@ -157,10 +169,9 @@ fn build_karaoke_line_job(
                 } else {
                     blend(wave_col, sung_col, (local - 0.65) / 0.35)
                 };
-                buf.clear();
-                buf.push(*ch);
+                let ch_str = ch.encode_utf8(&mut utf8);
                 job.append(
-                    &buf,
+                    ch_str,
                     0.0,
                     TextFormat {
                         font_id: font_id.clone(),
@@ -170,7 +181,7 @@ fn build_karaoke_line_job(
                 );
             }
         }
-        cursor_chars += n;
+        total_chars += n;
 
         if !tok.space_after.is_empty() {
             job.append(
@@ -182,11 +193,12 @@ fn build_karaoke_line_job(
                     ..Default::default()
                 },
             );
-            cursor_chars += tok.space_after.chars().count();
+            total_chars += tok.space_after.chars().count();
         }
     }
 
-    let frac = (focus_chars.unwrap_or(total_chars as f32) / total_chars as f32).clamp(0.0, 1.0);
+    let denom = total_chars.max(1) as f32;
+    let frac = (focus_chars.unwrap_or(denom) / denom).clamp(0.0, 1.0);
     (job, frac)
 }
 
@@ -238,46 +250,46 @@ fn paint_panned_karaoke_galley(
     );
 }
 
-fn truncate_text_to_width(
+fn layout_single_line_ellipsis(
     painter: &egui::Painter,
     text: &str,
-    font_id: egui::FontId,
+    font_id: FontId,
+    color: Color32,
     max_width: f32,
-) -> String {
-    if max_width <= 8.0 {
-        return String::new();
-    }
-    let full_w = painter
-        .layout_no_wrap(text.to_string(), font_id.clone(), Color32::WHITE)
-        .size()
-        .x;
-    if full_w <= max_width {
-        return text.to_string();
-    }
-    let ellipsis = "...";
-    let ellipsis_w = painter
-        .layout_no_wrap(ellipsis.to_string(), font_id.clone(), Color32::WHITE)
-        .size()
-        .x;
-    let target_w = (max_width - ellipsis_w).max(0.0);
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        let candidate: String = chars[..mid].iter().collect();
-        let w = painter
-            .layout_no_wrap(candidate, font_id.clone(), Color32::WHITE)
-            .size()
-            .x;
-        if w <= target_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = LayoutJob::single_section(
+        text.to_owned(),
+        TextFormat {
+            font_id,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = TextWrapping {
+        max_width: max_width.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    painter.layout_job(job)
+}
+
+#[inline]
+fn track_source_badge_width(track: &crate::backend::models::TrackItem, size: f32) -> f32 {
+    let is_sc = match track.origin_source.as_deref() {
+        Some("soundcloud") => true,
+        Some(_) => false,
+        None => {
+            track.source_type == "soundcloud"
+                || track.audio_url.starts_with("sc://")
+                || track.id.starts_with("sc-")
         }
+    };
+    if is_sc {
+        (size * 1.46).round()
+    } else {
+        size
     }
-    let prefix: String = chars[..lo].iter().collect();
-    format!("{}{}", prefix.trim_end(), ellipsis)
 }
 
 /// Exact 1:1 Floating Glass Player Dock + 60fps Mini Karaoke Lyrics Pill (`src/components/player_bar.tsx`)
@@ -337,10 +349,51 @@ pub fn show_floating_player_dock(
                 );
                 if let Some(ref tr) = state.current_track {
                     let dur = tr.duration_seconds.max(1) as f32;
-                    let frac = (state.playback.position_ms as f32 / 1000.0 / dur).clamp(0.0, 1.0);
+                    let seek_drag_id = Id::new("player_bar_seek_drag");
+                    let (was_dragging, drag_val) = ctx
+                        .data_mut(|d| d.get_temp::<(bool, f32)>(seek_drag_id))
+                        .unwrap_or((false, 0.0));
+                    let bar_left = rect.left() + 10.0;
+                    let bar_w = (rect.width() - 20.0).max(1.0);
+                    let seek_hit_rect = Rect::from_min_max(
+                        Pos2::new(bar_left, rect.top()),
+                        Pos2::new(bar_left + bar_w, rect.top() + 6.0),
+                    );
+                    let seek_resp = ui
+                        .interact(
+                            seek_hit_rect,
+                            Id::new("compact_dock_seek_bar"),
+                            Sense::click_and_drag(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                    let mut pos_f = if was_dragging {
+                        drag_val.clamp(0.0, dur)
+                    } else {
+                        (state.playback.position_ms as f32 / 1000.0).min(dur)
+                    };
+                    if seek_resp.dragged() || seek_resp.clicked() {
+                        if let Some(ptr) = seek_resp.interact_pointer_pos() {
+                            let f = ((ptr.x - bar_left) / bar_w).clamp(0.0, 1.0);
+                            pos_f = f * dur;
+                        }
+                    }
+                    if seek_resp.dragged() {
+                        ctx.data_mut(|d| d.insert_temp(seek_drag_id, (true, pos_f)));
+                        ctx.request_repaint();
+                    } else if seek_resp.drag_stopped()
+                        || (seek_resp.clicked() && !seek_resp.dragged())
+                    {
+                        ctx.data_mut(|d| d.insert_temp(seek_drag_id, (false, pos_f)));
+                        backend.seek(pos_f as u64);
+                    } else if was_dragging {
+                        ctx.data_mut(|d| d.insert_temp(seek_drag_id, (false, pos_f)));
+                    }
+
+                    let frac = (pos_f / dur).clamp(0.0, 1.0);
                     let prog_r = Rect::from_min_size(
-                        Pos2::new(rect.left() + 10.0, rect.top() + 1.0),
-                        Vec2::new((rect.width() - 20.0) * frac, 2.5),
+                        Pos2::new(bar_left, rect.top() + 1.0),
+                        Vec2::new(bar_w * frac, 2.5),
                     );
                     ui.painter()
                         .rect_filled(prog_r, CornerRadius::same(2), colors.accent);
@@ -352,27 +405,29 @@ pub fn show_floating_player_dock(
                         .max_rect(inner)
                         .layout(Layout::left_to_right(Align::Center)),
                 );
+                cui.spacing_mut().item_spacing.x = 0.0;
                 let show_dislike = rect.width() >= 520.0;
-                let controls_w = if show_dislike { 168.0 } else { 136.0 };
-                let info_area_w = (inner.width() - controls_w - 52.0).max(60.0);
+                let controls_w = if show_dislike { 166.0 } else { 134.0 };
+                let info_area_w = (inner.width() - controls_w - 56.0).max(48.0);
 
                 if let Some(track) = state.current_track.clone() {
                     let (cov_r, cov_resp) =
                         cui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
-                    draw_cover_art(
+                    draw_track_cover_art(
                         &mut cui,
                         cov_r,
                         8,
-                        track.cover_url.as_deref(),
-                        None,
-                        &track.title,
+                        &track,
                         images,
                         false,
                         false,
                         0.0,
                         colors,
                     );
-                    if cov_resp.clicked() {
+                    if cov_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         state.close_all_overlays();
                         state.now_playing_open = true;
                     }
@@ -381,13 +436,13 @@ pub fn show_floating_player_dock(
                         cui.allocate_exact_size(Vec2::new(info_area_w, 40.0), Sense::click());
                     let p = cui.painter().with_clip_rect(info_r);
                     let title_max = (info_area_w - if track.is_explicit { 18.0 } else { 0.0 }).max(32.0);
-                    let t_disp = truncate_text_to_width(
+                    let tg = layout_single_line_ellipsis(
                         &p,
                         &track.title,
                         FontRole::Card.font_id(),
+                        colors.text_primary,
                         title_max,
                     );
-                    let tg = p.layout_no_wrap(t_disp, FontRole::Card.font_id(), colors.text_primary);
                     let ty = info_r.top() + 12.0;
                     p.galley(
                         Pos2::new(info_r.left(), ty - tg.size().y * 0.5),
@@ -407,22 +462,27 @@ pub fn show_floating_player_dock(
                     }
 
                     // Live inline karaoke ticker on mobile mini-player when synced & playing!
-                    let mobile_karaoke = if !state.now_playing_open
+                    let mobile_karaoke_idx = if !state.now_playing_open
                         && state.playback.is_playing
                         && state.lyrics.is_synced
                     {
                         state
                             .lyrics
                             .active_line_index(smooth_ms)
-                            .and_then(|idx| state.lyrics.lines.get(idx).cloned().map(|l| (idx, l)))
-                            .filter(|(_, l)| !l.text.trim().is_empty())
+                            .filter(|&idx| {
+                                state
+                                    .lyrics
+                                    .lines
+                                    .get(idx)
+                                    .is_some_and(|l| !l.text.trim().is_empty())
+                            })
                     } else {
                         None
                     };
 
-                    if let Some((l_idx, cur_l)) = mobile_karaoke {
+                    if let Some(l_idx) = mobile_karaoke_idx {
                         let (job, focus_frac) = build_karaoke_line_job(
-                            &cur_l,
+                            &state.lyrics.lines[l_idx],
                             smooth_sec,
                             FontRole::Micro.font_id(),
                             colors,
@@ -452,22 +512,24 @@ pub fn show_floating_player_dock(
                             colors.text_muted,
                         );
                         let ax = info_r.left() + bw + 4.0;
-                        let a_disp = truncate_text_to_width(
+                        let ag = layout_single_line_ellipsis(
                             &p,
                             &track.artist,
                             FontRole::Micro.font_id(),
+                            colors.text_secondary,
                             (info_r.right() - ax).max(20.0),
                         );
-                        p.text(
-                            Pos2::new(ax, ay),
-                            Align2::LEFT_CENTER,
-                            &a_disp,
-                            FontRole::Micro.font_id(),
+                        p.galley(
+                            Pos2::new(ax, ay - ag.size().y * 0.5),
+                            ag,
                             colors.text_secondary,
                         );
                     }
 
-                    if info_resp.clicked() {
+                    if info_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         state.close_all_overlays();
                         state.now_playing_open = true;
                     }
@@ -585,38 +647,33 @@ pub fn show_floating_player_dock(
     }
 
     // ── Floating Mini Karaoke Lyrics Pill (`.player-lyrics-pill`) ───────────
-    let active_lyric = if !state.now_playing_open
+    let active_lyric_idx = if !state.now_playing_open
         && !state.mini_ticker_hidden
         && state.current_track.is_some()
         && state.lyrics.is_synced
     {
-        state
-            .lyrics
-            .active_line_index(smooth_ms)
-            .and_then(|idx| {
-                let cur = state.lyrics.lines.get(idx)?.clone();
-                if cur.text.trim().is_empty() {
-                    return None;
-                }
-                let nxt = state
-                    .lyrics
-                    .lines
-                    .get(idx + 1)
-                    .map(|l| l.text.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_string());
-                Some((idx, cur, nxt))
-            })
+        state.lyrics.active_line_index(smooth_ms).filter(|&idx| {
+            state
+                .lyrics
+                .lines
+                .get(idx)
+                .is_some_and(|l| !l.text.trim().is_empty())
+        })
     } else {
         None
     };
 
-    if let Some((line_idx, cur_line, next_line)) = active_lyric {
+    if let Some(line_idx) = active_lyric_idx {
         if state.playback.is_playing {
             ctx.request_repaint();
         }
+        let has_next_line = state
+            .lyrics
+            .lines
+            .get(line_idx + 1)
+            .is_some_and(|l| !l.text.trim().is_empty());
         let pill_w = 420.0_f32.min(dock_rect.width() - 40.0);
-        let pill_h = if next_line.is_some() { 54.0 } else { 38.0 };
+        let pill_h = if has_next_line { 54.0 } else { 38.0 };
         let pill_pos = Pos2::new(
             dock_rect.center().x - pill_w * 0.5,
             dock_rect.top() - pill_h - 10.0,
@@ -655,12 +712,16 @@ pub fn show_floating_player_dock(
                     Pos2::new(pr.right() - close_btn_pad, pr.bottom() - 4.0),
                 );
 
-                let cur_font = FontId::new(13.0, egui::FontFamily::Name("semibold".into()));
-                let (job, focus_frac) =
-                    build_karaoke_line_job(&cur_line, smooth_sec, cur_font, colors);
+                let cur_font = FontId::new(13.0, font_semibold());
+                let (job, focus_frac) = build_karaoke_line_job(
+                    &state.lyrics.lines[line_idx],
+                    smooth_sec,
+                    cur_font,
+                    colors,
+                );
                 let galley = ui.fonts(|f| f.layout_job(job));
 
-                if let Some(nxt) = next_line {
+                if has_next_line {
                     let top_clip = Rect::from_min_max(
                         clip.min,
                         Pos2::new(clip.right(), pr.top() + 29.0),
@@ -676,17 +737,16 @@ pub fn show_floating_player_dock(
                     );
 
                     let p = ui.painter().with_clip_rect(clip);
-                    let nxt_display = truncate_text_to_width(
+                    let nxt_galley = layout_single_line_ellipsis(
                         &p,
-                        &nxt,
+                        &state.lyrics.lines[line_idx + 1].text,
                         FontRole::Micro.font_id(),
+                        colors.text_muted,
                         max_text_w,
                     );
-                    p.text(
-                        Pos2::new(clip.left(), pr.top() + 38.0),
-                        Align2::LEFT_CENTER,
-                        &nxt_display,
-                        FontRole::Micro.font_id(),
+                    p.galley(
+                        Pos2::new(clip.left(), pr.top() + 38.0 - nxt_galley.size().y * 0.5),
+                        nxt_galley,
                         colors.text_muted,
                     );
                 } else {
@@ -705,7 +765,10 @@ pub fn show_floating_player_dock(
                     Pos2::new(pr.right() - 16.0, pr.center().y),
                     Vec2::splat(22.0),
                 );
-                let x_resp = ui.interact(x_r, Id::new("mini_lyric_close"), Sense::click());
+                let x_resp = ui
+                    .interact(x_r, Id::new("mini_lyric_close"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Скрыть бегущую строку");
                 if x_resp.hovered() {
                     ui.painter()
                         .rect_filled(x_r, CornerRadius::same(11), colors.bg_hover);
@@ -720,16 +783,13 @@ pub fn show_floating_player_dock(
                         colors.text_muted
                     },
                 );
-                if x_resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Скрыть бегущую строку")
-                    .clicked()
-                {
+                if x_resp.clicked() {
                     state.mini_ticker_hidden = true;
-                } else if presp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Открыть полноэкранный текст (F)")
-                    .clicked()
+                } else if !x_resp.hovered()
+                    && presp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Открыть полноэкранный текст (F)")
+                        .clicked()
                 {
                     state.close_all_overlays();
                     state.now_playing_open = true;
@@ -814,15 +874,14 @@ pub fn show_floating_player_dock(
             );
             {
                 let ui = &mut left_ui;
+                ui.spacing_mut().item_spacing.x = 0.0;
                 let (cov_r, cov_resp) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
                 if let Some(track) = state.current_track.clone() {
-                    draw_cover_art(
+                    draw_track_cover_art(
                         ui,
                         cov_r,
                         9,
-                        track.cover_url.as_deref(),
-                        None,
-                        &track.title,
+                        &track,
                         images,
                         false,
                         false,
@@ -830,6 +889,7 @@ pub fn show_floating_player_dock(
                         colors,
                     );
                     if cov_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Открыть на весь экран и текст (F)")
                         .clicked()
                     {
@@ -838,57 +898,49 @@ pub fn show_floating_player_dock(
                     }
 
                     ui.add_space(10.0);
-                    let max_info_w = (left_w - 134.0).max(65.0);
-                    let title_full_w = ui
-                        .painter()
-                        .layout_no_wrap(
-                            track.title.clone(),
-                            FontRole::Card.font_id(),
-                            colors.text_primary,
-                        )
-                        .size()
-                        .x
-                        + if track.is_explicit { 20.0 } else { 0.0 };
-                    let artist_full_w = ui
-                        .painter()
-                        .layout_no_wrap(
-                            track.artist.clone(),
-                            FontRole::Caption.font_id(),
-                            colors.text_secondary,
-                        )
-                        .size()
-                        .x
-                        + 20.0;
-                    let info_w = title_full_w.max(artist_full_w).clamp(52.0, max_info_w);
+                    // Exact fixed widths in left_ui (item_spacing.x == 0):
+                    // 44 (cover) + 10 + info_w + 10 + 28 (heart) + 2 + 28 (dislike) = info_w + 122
+                    let max_info_w = (left_w - 122.0).max(40.0);
+                    let explicit_pad = if track.is_explicit { 19.0 } else { 0.0 };
+                    let title_max_w = (max_info_w - explicit_pad).max(24.0);
+                    let tg = layout_single_line_ellipsis(
+                        ui.painter(),
+                        &track.title,
+                        FontRole::Card.font_id(),
+                        colors.text_primary,
+                        title_max_w,
+                    );
+                    let badge_est = track_source_badge_width(&track, 13.0);
+                    let art_max_w = (max_info_w - badge_est - 5.0).max(20.0);
+                    let ag = layout_single_line_ellipsis(
+                        ui.painter(),
+                        &track.artist,
+                        FontRole::Caption.font_id(),
+                        Color32::PLACEHOLDER,
+                        art_max_w,
+                    );
+                    let desired_w = (tg.size().x + explicit_pad).max(ag.size().x + badge_est + 5.0);
+                    let info_w = desired_w.clamp(40.0_f32.min(max_info_w), max_info_w);
+
                     let (info_r, _) =
                         ui.allocate_exact_size(Vec2::new(info_w, 42.0), Sense::hover());
                     let info_p = ui.painter().with_clip_rect(info_r);
 
-                    let title_resp = ui.interact(
-                        Rect::from_min_max(
-                            info_r.left_top(),
-                            Pos2::new(info_r.right(), info_r.center().y),
-                        ),
-                        Id::new("dock_title_click"),
-                        Sense::click(),
-                    );
-                    let title_avail_w =
-                        (info_w - if track.is_explicit { 19.0 } else { 0.0 }).max(32.0);
-                    let title_disp = truncate_text_to_width(
-                        &info_p,
-                        &track.title,
-                        FontRole::Card.font_id(),
-                        title_avail_w,
-                    );
-                    let tg = info_p.layout_no_wrap(
-                        title_disp,
-                        FontRole::Card.font_id(),
-                        colors.text_primary,
-                    );
+                    let title_resp = ui
+                        .interact(
+                            Rect::from_min_max(
+                                info_r.left_top(),
+                                Pos2::new(info_r.right(), info_r.center().y),
+                            ),
+                            Id::new("dock_title_click"),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let ty = info_r.top() + 11.0;
+                    let title_w = tg.size().x;
                     info_p.galley(
                         Pos2::new(info_r.left(), ty - tg.size().y * 0.5),
-                        tg.clone(),
+                        tg,
                         colors.text_primary,
                     );
                     if track.is_explicit {
@@ -896,7 +948,7 @@ pub fn show_floating_player_dock(
                             &info_p,
                             Rect::from_center_size(
                                 Pos2::new(
-                                    (info_r.left() + tg.size().x + 10.0).min(info_r.right() - 7.0),
+                                    (info_r.left() + title_w + 10.0).min(info_r.right() - 7.0),
                                     ty,
                                 ),
                                 Vec2::splat(13.0),
@@ -919,25 +971,19 @@ pub fn show_floating_player_dock(
                         colors.text_muted,
                     );
                     let art_x = info_r.left() + bw + 5.0;
-                    let art_resp = ui.interact(
-                        Rect::from_min_max(
-                            Pos2::new(art_x, info_r.center().y),
-                            info_r.right_bottom(),
-                        ),
-                        Id::new("dock_artist_click"),
-                        Sense::click(),
-                    );
-                    let art_disp = truncate_text_to_width(
-                        &info_p,
-                        &track.artist,
-                        FontRole::Caption.font_id(),
-                        (info_r.right() - art_x).max(24.0),
-                    );
-                    info_p.text(
-                        Pos2::new(art_x, ay),
-                        Align2::LEFT_CENTER,
-                        &art_disp,
-                        FontRole::Caption.font_id(),
+                    let art_resp = ui
+                        .interact(
+                            Rect::from_min_max(
+                                Pos2::new(art_x, info_r.center().y),
+                                info_r.right_bottom(),
+                            ),
+                            Id::new("dock_artist_click"),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    info_p.galley(
+                        Pos2::new(art_x, ay - ag.size().y * 0.5),
+                        ag,
                         if art_resp.hovered() {
                             colors.text_primary
                         } else {
@@ -1090,6 +1136,7 @@ pub fn show_floating_player_dock(
                             );
                         }
                         if play_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("Пауза / Воспроизведение (Space)")
                             .clicked()
                         {
@@ -1141,21 +1188,33 @@ pub fn show_floating_player_dock(
                             .map(|t| t.duration_seconds)
                             .unwrap_or(0)
                             .max(1);
-                        let mut pos_f =
-                            (state.playback.position_ms as f32 / 1000.0).min(dur as f32);
+                        let seek_drag_id = Id::new("player_bar_seek_drag");
+                        let (was_dragging, drag_val) = ctx
+                            .data_mut(|d| d.get_temp::<(bool, f32)>(seek_drag_id))
+                            .unwrap_or((false, 0.0));
+                        let mut pos_f = if was_dragging {
+                            drag_val.clamp(0.0, dur as f32)
+                        } else {
+                            (state.playback.position_ms as f32 / 1000.0).min(dur as f32)
+                        };
+                        let display_sec = if was_dragging {
+                            pos_f.round() as u64
+                        } else {
+                            state.playback.position_sec
+                        };
 
                         let (left_t_r, _) =
                             ui.allocate_exact_size(Vec2::new(36.0, 18.0), Sense::hover());
                         ui.painter().text(
                             Pos2::new(left_t_r.right(), left_t_r.center().y),
                             Align2::RIGHT_CENTER,
-                            format_duration(state.playback.position_sec),
+                            format_duration(display_sec),
                             FontRole::Tabular.font_id(),
                             colors.text_muted,
                         );
 
                         let slider_w = (seek_row_w - 36.0 * 2.0 - 16.0).max(80.0);
-                        let (_, changed) = smooth_slider(
+                        let (seek_resp, _changed) = smooth_slider(
                             ui,
                             Id::new("dock_seek_slider"),
                             &mut pos_f,
@@ -1165,8 +1224,17 @@ pub fn show_floating_player_dock(
                             colors.accent,
                             with_alpha(colors.text_muted, 65),
                         );
-                        if changed && state.current_track.is_some() {
-                            backend.seek(pos_f as u64);
+                        if seek_resp.dragged() {
+                            ctx.data_mut(|d| d.insert_temp(seek_drag_id, (true, pos_f)));
+                        } else if seek_resp.drag_stopped()
+                            || (seek_resp.clicked() && !seek_resp.dragged())
+                        {
+                            ctx.data_mut(|d| d.insert_temp(seek_drag_id, (false, pos_f)));
+                            if state.current_track.is_some() {
+                                backend.seek(pos_f as u64);
+                            }
+                        } else if was_dragging {
+                            ctx.data_mut(|d| d.insert_temp(seek_drag_id, (false, pos_f)));
                         }
 
                         let (right_t_r, _) =
@@ -1214,7 +1282,7 @@ pub fn show_floating_player_dock(
                     with_alpha(colors.text_muted, 65),
                 );
                 if vol_changed {
-                    backend.set_volume(vol);
+                    state.set_volume_immediate(vol, backend);
                 }
 
                 if icon_button(
@@ -1276,11 +1344,12 @@ pub fn show_floating_player_dock(
                             bc,
                             Align2::CENTER_CENTER,
                             format!("{}", cnt),
-                            FontId::new(8.5, egui::FontFamily::Name("bold".into())),
+                            FontId::new(8.5, font_bold()),
                             colors.accent_on,
                         );
                     }
-                    resp.on_hover_text(tooltip)
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tooltip)
                 };
 
                 if dock_toggle_btn(

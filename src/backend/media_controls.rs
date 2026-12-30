@@ -39,6 +39,89 @@ mod desktop_media {
         changed: Condvar,
     }
 
+    #[cfg(target_os = "windows")]
+    fn spawn_hidden_smtc_window(message_only: bool) -> Option<usize> {
+        use std::mem::zeroed;
+        use std::ptr::null_mut;
+
+        const HWND_MESSAGE: isize = -3;
+
+        #[repr(C)]
+        #[allow(clippy::upper_case_acronyms)]
+        struct POINT {
+            x: i32,
+            y: i32,
+        }
+
+        #[repr(C)]
+        #[allow(clippy::upper_case_acronyms)]
+        struct MSG {
+            hwnd: isize,
+            message: u32,
+            w_param: usize,
+            l_param: isize,
+            time: u32,
+            pt: POINT,
+        }
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateWindowExW(
+                dw_ex_style: u32,
+                lp_class_name: *const u16,
+                lp_window_name: *const u16,
+                dw_style: u32,
+                x: i32,
+                y: i32,
+                n_width: i32,
+                n_height: i32,
+                h_wnd_parent: isize,
+                h_menu: isize,
+                h_instance: isize,
+                lp_param: *mut std::ffi::c_void,
+            ) -> isize;
+            fn GetMessageW(lp_msg: *mut MSG, h_wnd: isize, min: u32, max: u32) -> i32;
+            fn TranslateMessage(lp_msg: *const MSG) -> i32;
+            fn DispatchMessageW(lp_msg: *const MSG) -> isize;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<Option<usize>>();
+        thread::spawn(move || {
+            let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let window_name: Vec<u16> = "AbyssMusicSMTC\0".encode_utf16().collect();
+            let parent = if message_only { HWND_MESSAGE } else { 0 };
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    window_name.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    parent,
+                    0,
+                    0,
+                    null_mut(),
+                )
+            };
+            if hwnd == 0 {
+                let _ = tx.send(None);
+                return;
+            }
+            let _ = tx.send(Some(hwnd as usize));
+            unsafe {
+                let mut msg: MSG = zeroed();
+                while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+    }
+
     pub struct MediaControlsManager {
         shared: Arc<SharedState>,
     }
@@ -53,17 +136,38 @@ mod desktop_media {
             let shared_clone = Arc::clone(&shared);
             thread::spawn(move || {
                 #[cfg(target_os = "windows")]
-                let hwnd = hwnd_ptr.map(|p| p as *mut std::ffi::c_void);
+                let controls_opt = {
+                    let effective_hwnd = hwnd_ptr
+                        .or_else(|| spawn_hidden_smtc_window(true));
+                    let first_try = MediaControls::new(PlatformConfig {
+                        dbus_name: "abyss_music",
+                        display_name: "Abyss Music",
+                        hwnd: effective_hwnd.map(|p| p as *mut std::ffi::c_void),
+                    });
+                    match first_try {
+                        Ok(c) => Ok(c),
+                        Err(first_err) if hwnd_ptr.is_none() => {
+                            if let Some(fallback_hwnd) = spawn_hidden_smtc_window(false) {
+                                MediaControls::new(PlatformConfig {
+                                    dbus_name: "abyss_music",
+                                    display_name: "Abyss Music",
+                                    hwnd: Some(fallback_hwnd as *mut std::ffi::c_void),
+                                })
+                            } else {
+                                Err(first_err)
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
                 #[cfg(not(target_os = "windows"))]
-                let hwnd = None;
-
-                let config = PlatformConfig {
+                let mut controls_opt = MediaControls::new(PlatformConfig {
                     dbus_name: "abyss_music",
                     display_name: "Abyss Music",
-                    hwnd,
-                };
+                    hwnd: None,
+                });
 
-                let mut controls = match MediaControls::new(config) {
+                let mut controls = match controls_opt {
                     Ok(c) => c,
                     Err(e) => {
                         eprintln!("Не удалось инициализировать системные медиа-контролы: {:?}", e);
@@ -165,6 +269,7 @@ mod desktop_media {
             st.metadata.album = album;
             st.metadata.cover_url = cover_url;
             st.metadata.duration_sec = duration_sec;
+            st.playback.stopped = false;
             st.dirty = true;
             drop(st);
             self.shared.changed.notify_one();

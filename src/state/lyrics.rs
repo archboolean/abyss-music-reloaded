@@ -23,6 +23,7 @@ pub struct ParsedLyrics {
     pub is_synced: bool,
     pub is_instrumental: bool,
     pub is_estimated: bool,
+    pub vocal_aligned: bool,
 }
 
 impl ParsedLyrics {
@@ -43,6 +44,7 @@ impl ParsedLyrics {
                 is_synced: false,
                 is_instrumental: true,
                 is_estimated: false,
+                vocal_aligned: false,
             };
         }
 
@@ -56,6 +58,7 @@ impl ParsedLyrics {
                         is_synced: true,
                         is_instrumental: false,
                         is_estimated: false,
+                        vocal_aligned: false,
                     };
                 }
             }
@@ -90,6 +93,7 @@ impl ParsedLyrics {
                         is_synced: true,
                         is_instrumental: false,
                         is_estimated: true,
+                        vocal_aligned: false,
                     };
                 }
             }
@@ -101,6 +105,7 @@ impl ParsedLyrics {
                     is_synced: false,
                     is_instrumental: false,
                     is_estimated: false,
+                    vocal_aligned: false,
                 };
             }
         }
@@ -132,7 +137,14 @@ impl ParsedLyrics {
                 hi = mid - 1;
             }
         }
-        ans
+        if let Some(mut idx) = ans {
+            let matched_ms = self.lines[idx].time_ms;
+            while idx > 0 && matched_ms.saturating_sub(self.lines[idx - 1].time_ms) <= 10 {
+                idx -= 1;
+            }
+            return Some(idx);
+        }
+        None
     }
 
     pub fn is_empty(&self) -> bool {
@@ -144,7 +156,7 @@ impl ParsedLyrics {
     /// 2) Leading instrumental pause trim (up to `+0.45s`) & trailing pause trim (`+2` frames),
     /// 3) Monotonic vocal-energy CDF (`0.65 * voiced + 0.35`) mapped to prosodic word weights.
     pub fn align_with_vocal_envelope(&mut self, frames: &[u8], frame_ms: u32) {
-        if frames.len() < 10 || self.lines.is_empty() {
+        if self.vocal_aligned || self.is_estimated || self.lines.is_empty() || frames.len() < 10 {
             return;
         }
 
@@ -207,11 +219,12 @@ impl ParsedLyrics {
 
         let next_times: Vec<f64> = (0..self.lines.len())
             .map(|i| {
-                if i + 1 < self.lines.len() {
-                    self.lines[i + 1].time_sec
-                } else {
-                    self.lines[i].end_sec.max(envelope_duration_sec)
-                }
+                let cur_time = self.lines[i].time_sec;
+                self.lines[i + 1..]
+                    .iter()
+                    .find(|nxt| nxt.time_sec > cur_time + 0.01)
+                    .map(|nxt| nxt.time_sec)
+                    .unwrap_or_else(|| self.lines[i].end_sec.max(envelope_duration_sec))
             })
             .collect();
 
@@ -374,6 +387,7 @@ impl ParsedLyrics {
             }
             line.tokens = tokens;
         }
+        self.vocal_aligned = true;
     }
 }
 
@@ -766,8 +780,7 @@ struct RawInlineToken {
 
 fn parse_inline_word_tokens(
     raw_body: &str,
-    line_start_sec: f64,
-    offset_sec: f64,
+    raw_line_start_sec: f64,
 ) -> Option<(String, Vec<RawInlineToken>)> {
     let matches = find_delimited_time_tags(raw_body, b'<', b'>');
     if matches.is_empty() {
@@ -782,7 +795,7 @@ fn parse_inline_word_tokens(
         raw_tokens.push(RawInlineToken {
             text: prefix_clean,
             space_after: prefix.ends_with(char::is_whitespace) || next_seg_leading_ws,
-            start_sec: line_start_sec,
+            start_sec: raw_line_start_sec,
         });
     }
 
@@ -799,7 +812,7 @@ fn parse_inline_word_tokens(
             continue;
         }
 
-        let ts = (matches[i].2 - offset_sec).max(line_start_sec);
+        let ts = matches[i].2.max(raw_line_start_sec);
         let next_leading_ws = if i + 1 < matches.len() {
             raw_body[matches[i + 1].1..].starts_with(char::is_whitespace)
         } else {
@@ -816,7 +829,7 @@ fn parse_inline_word_tokens(
             });
         } else {
             let next_ts = if i + 1 < matches.len() {
-                (matches[i + 1].2 - offset_sec).max(ts + 0.15)
+                matches[i + 1].2.max(ts + 0.15)
             } else {
                 ts + (sub_words.len() as f64 * 0.28).max(0.45)
             };
@@ -910,12 +923,11 @@ pub fn parse_synced_lrc(lrc: &str, duration_sec: f64) -> Vec<LyricLine> {
             continue;
         }
 
-        let first_tag_sec = (tags[0].2 - offset_sec).max(0.0);
-        let base_inline = parse_inline_word_tokens(raw_body, first_tag_sec, offset_sec);
+        let base_inline = parse_inline_word_tokens(raw_body, tags[0].2);
 
         for &(_, _, raw_ts) in &tags {
+            let shift = raw_ts - tags[0].2;
             let time_sec = (raw_ts - offset_sec).max(0.0);
-            let shift = time_sec - first_tag_sec;
             let (text, shifted_tokens) = match &base_inline {
                 Some((p_text, toks)) => {
                     let shifted = toks
@@ -923,7 +935,7 @@ pub fn parse_synced_lrc(lrc: &str, duration_sec: f64) -> Vec<LyricLine> {
                         .map(|tok| RawInlineToken {
                             text: tok.text.clone(),
                             space_after: tok.space_after,
-                            start_sec: (tok.start_sec + shift).max(time_sec),
+                            start_sec: (tok.start_sec + shift - offset_sec).max(time_sec),
                         })
                         .collect();
                     (p_text.clone(), Some(shifted))
@@ -946,16 +958,18 @@ pub fn parse_synced_lrc(lrc: &str, duration_sec: f64) -> Vec<LyricLine> {
             continue;
         }
 
-        let next_time = if i + 1 < raw_lines.len() {
-            raw_lines[i + 1].time_sec
-        } else {
-            let fallback = if duration_sec > line.time_sec {
-                duration_sec
-            } else {
-                line.time_sec + 4.5
-            };
-            fallback.max(line.time_sec + 4.5)
-        };
+        let next_time = raw_lines[i + 1..]
+            .iter()
+            .find(|nxt| nxt.time_sec > line.time_sec + 0.01)
+            .map(|nxt| nxt.time_sec)
+            .unwrap_or_else(|| {
+                let fallback = if duration_sec > line.time_sec {
+                    duration_sec
+                } else {
+                    line.time_sec + 4.5
+                };
+                fallback.max(line.time_sec + 4.5)
+            });
         let raw_gap = (next_time - line.time_sec).max(0.45);
         let time_ms = sec_to_ms(line.time_sec);
 
@@ -1217,8 +1231,100 @@ mod tests {
             *f = 180;
         }
         env_lyrics.align_with_vocal_envelope(&frames, 50);
+        assert!(env_lyrics.vocal_aligned);
         assert!((env_lyrics.lines[0].time_sec - 2.60).abs() < 0.06);
         assert!(env_lyrics.lines[0].end_sec <= 5.0);
         assert!(env_lyrics.lines[0].tokens[0].start_sec >= 2.59);
+    }
+
+    #[test]
+    fn vocal_alignment_is_idempotent_and_skips_estimated_lyrics() {
+        // 1. Estimated lyrics must not be aligned
+        let plain = "Первая строка\nВторая строка";
+        let mut estimated = ParsedLyrics::from_raw_with_duration(None, Some(plain), false, 60);
+        assert!(estimated.is_estimated);
+        assert!(!estimated.vocal_aligned);
+        let before_est = estimated.lines[0].time_sec;
+        let mut frames = vec![4u8; 200];
+        for f in &mut frames[60..120] {
+            *f = 190;
+        }
+        estimated.align_with_vocal_envelope(&frames, 50);
+        assert!(!estimated.vocal_aligned);
+        assert!((estimated.lines[0].time_sec - before_est).abs() < 1e-9);
+
+        // 2. Synced lyrics align once, and a second call with a shifted envelope is a no-op
+        let mut synced = ParsedLyrics::from_raw_with_duration(
+            Some("[00:02.00] Голос в ночи звучит"),
+            None,
+            false,
+            10,
+        );
+        assert!(!synced.vocal_aligned);
+        let mut frames1 = vec![4u8; 200];
+        for f in &mut frames1[52..96] {
+            *f = 180;
+        }
+        synced.align_with_vocal_envelope(&frames1, 50);
+        assert!(synced.vocal_aligned);
+        let aligned_time = synced.lines[0].time_sec;
+        let aligned_end = synced.lines[0].end_sec;
+        let aligned_tok_starts: Vec<f64> =
+            synced.lines[0].tokens.iter().map(|t| t.start_sec).collect();
+
+        // Second envelope has vocal onset shifted much later (frame 80 = 4.0s)
+        let mut frames2 = vec![4u8; 200];
+        for f in &mut frames2[80..130] {
+            *f = 200;
+        }
+        synced.align_with_vocal_envelope(&frames2, 50);
+        assert!(synced.vocal_aligned);
+        assert!((synced.lines[0].time_sec - aligned_time).abs() < 1e-9);
+        assert!((synced.lines[0].end_sec - aligned_end).abs() < 1e-9);
+        let after_tok_starts: Vec<f64> =
+            synced.lines[0].tokens.iter().map(|t| t.start_sec).collect();
+        assert_eq!(aligned_tok_starts, after_tok_starts);
+    }
+
+    #[test]
+    fn offset_multi_timestamp_inline_words_use_unclamped_raw_shift() {
+        // [offset:+5000] causes the first tag [00:02.00] to clamp to 0.0s,
+        // but the second tag [00:22.00] (17.0s after offset) must still shift inline words
+        // by raw_ts - tags[0].2 = +20.0s, landing at 17.50s and 18.50s.
+        let raw = "\
+[offset:+5000]
+[00:02.00][00:22.00] <00:02.50>Привет <00:03.50>мир
+[00:30.00] Финал";
+
+        let lines = parse_synced_lrc(raw, 40.0);
+        assert_eq!(lines.len(), 3);
+
+        // First occurrence clamped to 0.0s
+        assert!((lines[0].time_sec - 0.0).abs() < 1e-6);
+        assert!((lines[0].tokens[0].start_sec - 0.0).abs() < 1e-6);
+
+        // Second occurrence at 22.0 - 5.0 = 17.0s, words at 17.5s and 18.5s
+        assert!((lines[1].time_sec - 17.0).abs() < 1e-6);
+        assert!((lines[1].tokens[0].start_sec - 17.5).abs() < 1e-6);
+        assert!((lines[1].tokens[1].start_sec - 18.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dual_language_same_timestamp_lines_preserve_duration_and_stable_active_index() {
+        let raw = "\
+[00:10.00] Hello world from the sky
+[00:10.00] Привет мир с небес
+[00:14.00] Next line";
+
+        let parsed = ParsedLyrics::from_raw_with_duration(Some(raw), None, false, 30);
+        assert_eq!(parsed.lines.len(), 3);
+        // Neither line in the dual-language pair should be compressed to 0.45s
+        assert!(parsed.lines[0].end_sec > 13.0);
+        assert!(parsed.lines[1].end_sec > 13.0);
+
+        // active_line_index stays stably on the primary (first) line of the same-timestamp group
+        assert_eq!(parsed.active_line_index(10_000), Some(0));
+        assert_eq!(parsed.active_line_index(12_000), Some(0));
+        assert_eq!(parsed.active_line_index(14_000), Some(2));
     }
 }

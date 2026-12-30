@@ -41,4 +41,21 @@ pub struct PlaybackStatus {
     pub is_muted: bool,
     pub is_finished: bool,
     pub audio_level: f32,
+    #[serde(default)]
+    pub has_loaded_source: bool,
+}
+
+impl Default for PlaybackStatus {
+    fn default() -> Self {
+        Self {
+            is_playing: false,
+            position_sec: 0,
+            position_ms: 0,
+            volume: 0.75,
+            is_muted: false,
+            is_finished: false,
+            audio_level: 0.0,
+            has_loaded_source: false,
+        }
+    }
 }

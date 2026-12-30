@@ -1,15 +1,17 @@
+use std::time::Instant;
+
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::backend::rooms::{RoomPermissions, RoomQueueEntry};
 use crate::backend::Backend;
 use crate::events::ToastKind;
 use crate::state::AppState;
-use crate::ui::design_system::{BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken, ScrollKind};
+use crate::ui::design_system::{BorderKind, FontRole, RadiusToken, ScrollKind};
 use crate::ui::icons::{draw_icon, draw_track_source_badge, Icon};
 use crate::ui::images::ImageCache;
 use crate::ui::shaders::{paint_glass_surface, SharedShaders};
 use crate::ui::theme::{blend, with_alpha, AbyssColors};
-use crate::ui::widgets::{draw_cover_art, icon_button};
+use crate::ui::widgets::{draw_track_cover_art, icon_button};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RoomTab {
@@ -43,9 +45,72 @@ impl Default for SetupUiState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct HighFpsSpring {
+    pos: f32,
+    vel: f32,
+    target_bool: bool,
+    last_tick: Instant,
+}
+
+/// Exact analytical closed-form critically-damped spring driven by `Instant`:
+/// 100% frame-rate independent and buttery smooth at 60Hz, 75Hz, 120Hz, 144Hz, 240Hz, and 360Hz!
+fn step_spring_240fps(ctx: &egui::Context, id: Id, target: bool, omega: f32) -> (f32, bool) {
+    let now = Instant::now();
+    let mut st = ctx.data_mut(|d| {
+        d.get_temp::<HighFpsSpring>(id).unwrap_or(HighFpsSpring {
+            pos: if target { 1.0 } else { 0.0 },
+            vel: 0.0,
+            target_bool: target,
+            last_tick: now,
+        })
+    });
+
+    let raw_dt = now.duration_since(st.last_tick).as_secs_f32();
+    let just_flipped = st.target_bool != target;
+    if just_flipped {
+        st.target_bool = target;
+    }
+    st.last_tick = now;
+
+    // On the exact frame the target flips after idle, use a real opening step (8..16ms)
+    // so frame 1 is immediately visible with zero 1-frame dead-drop; thereafter use exact real `raw_dt`.
+    let dt = if just_flipped {
+        raw_dt.clamp(0.008, 0.016)
+    } else {
+        raw_dt.clamp(0.0005, 0.033)
+    };
+
+    let goal = if target { 1.0 } else { 0.0 };
+    let x0 = st.pos - goal;
+    let v0 = st.vel;
+    let active = if x0.abs() < 0.0005 && v0.abs() < 0.002 {
+        st.pos = goal;
+        st.vel = 0.0;
+        false
+    } else {
+        let e = (-omega * dt).exp();
+        let c = v0 + omega * x0;
+        st.pos = (goal + (x0 + c * dt) * e).clamp(0.0, 1.0);
+        st.vel = (v0 - c * omega * dt) * e;
+        true
+    };
+
+    ctx.data_mut(|d| d.insert_temp(id, st));
+    if active {
+        ctx.request_repaint();
+    }
+    (st.pos, active)
+}
+
+fn anim_bool_60fps(ui: &Ui, id: Id, value: bool) -> f32 {
+    let (pos, _) = step_spring_240fps(ui.ctx(), id, value, 24.0);
+    pos
+}
+
 fn draw_room_switch(ui: &mut Ui, id: Id, on: bool, colors: &AbyssColors) -> bool {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::click());
-    let t = MotionSpec::animate_bool(ui, id, on, MotionPreset::InteractivePress);
+    let t = anim_bool_60fps(ui, id, on);
     ui.painter().rect_filled(
         r,
         CornerRadius::same(11),
@@ -70,22 +135,18 @@ fn room_full_cta(
         Vec2::new(ui.available_width(), 40.0),
         if disabled { Sense::hover() } else { Sense::click() },
     );
-    let ht = MotionSpec::animate_bool(
-        ui,
-        id,
-        resp.hovered() && !disabled,
-        MotionPreset::InteractivePress,
-    );
+    let ht = anim_bool_60fps(ui, id, resp.hovered() && !disabled);
     let bg = if disabled {
         with_alpha(colors.accent, 110)
     } else {
-        blend(colors.accent, Color32::WHITE, ht * 0.10)
+        blend(colors.accent, Color32::WHITE, ht * 0.12)
     };
     ui.painter().rect_filled(r, CornerRadius::same(12), bg);
 
-    let font = FontId::new(13.5, egui::FontFamily::Name("semibold".into()));
-    let g = ui.painter().layout_no_wrap(label.to_string(), font.clone(), colors.accent_on);
-    let total_w = g.size().x + if icon.is_some() { 22.0 } else { 0.0 };
+    let font = FontId::new(13.5, crate::ui::design_system::font_semibold());
+    let g = ui.painter().layout_no_wrap(label.to_string(), font, colors.accent_on);
+    let g_size = g.size();
+    let total_w = g_size.x + if icon.is_some() { 22.0 } else { 0.0 };
     let mut x = r.center().x - total_w * 0.5;
     if let Some(ic) = icon {
         draw_icon(
@@ -97,8 +158,85 @@ fn room_full_cta(
         x += 22.0;
     }
     ui.painter()
-        .text(Pos2::new(x, r.center().y), Align2::LEFT_CENTER, label, font, colors.accent_on);
+        .galley(Pos2::new(x, r.center().y - g_size.y * 0.5), g, colors.accent_on);
     !disabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn room_small_pill(
+    ui: &mut Ui,
+    id: Id,
+    label: &str,
+    accent: bool,
+    colors: &AbyssColors,
+) -> bool {
+    let font = FontId::new(11.5, crate::ui::design_system::font_semibold());
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    let g_size = g.size();
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(g_size.x + 20.0, 28.0), Sense::click());
+    let ht = anim_bool_60fps(ui, id, resp.hovered());
+    let (bg, border, fg) = if accent {
+        (
+            blend(colors.accent, Color32::WHITE, ht * 0.14),
+            Color32::TRANSPARENT,
+            colors.accent_on,
+        )
+    } else {
+        (
+            blend(colors.bg_elevated, colors.bg_hover, ht),
+            blend(colors.border, colors.border_hover, ht),
+            blend(colors.text_secondary, colors.text_primary, ht),
+        )
+    };
+    ui.painter().rect_filled(r, CornerRadius::same(9), bg);
+    if border != Color32::TRANSPARENT {
+        ui.painter().rect_stroke(
+            r,
+            CornerRadius::same(9),
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter().galley(
+        Pos2::new(r.center().x - g_size.x * 0.5, r.center().y - g_size.y * 0.5),
+        g,
+        fg,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn room_danger_btn(ui: &mut Ui, id: Id, label: &str, disabled: bool, colors: &AbyssColors) -> bool {
+    let (r, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), 34.0),
+        if disabled { Sense::hover() } else { Sense::click() },
+    );
+    let ht = anim_bool_60fps(ui, id, resp.hovered() && !disabled);
+    let bg = with_alpha(colors.danger, (20.0 + 26.0 * ht) as u8);
+    let border = with_alpha(colors.danger, (70.0 + 75.0 * ht) as u8);
+    ui.painter().rect_filled(r, CornerRadius::same(10), bg);
+    ui.painter().rect_stroke(
+        r,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::new(12.5, crate::ui::design_system::font_semibold()),
+        if disabled {
+            with_alpha(colors.danger, 140)
+        } else {
+            colors.danger
+        },
+    );
+    !disabled
+        && resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
 }
 
 fn styled_room_input(ui: &mut Ui, val: &mut String, hint: &str, colors: &AbyssColors) -> egui::Response {
@@ -135,41 +273,45 @@ pub fn show_room_panel(
     shaders: &SharedShaders,
     colors: &AbyssColors,
 ) {
-    let raw = ctx.animate_bool_with_time(
-        Id::new("room_panel_anim"),
-        state.active_overlay.is_room(),
-        MotionSpec::BASE_SEC,
+    let is_open = state.active_overlay.is_room();
+    let (anim, anim_active) = step_spring_240fps(
+        ctx,
+        Id::new("room_panel_spring_anim"),
+        is_open,
+        17.5,
     );
-    let anim = MotionSpec::ease_standard(raw);
-    if anim <= 0.01 {
+    ctx.data_mut(|d| d.insert_temp(Id::new("room_panel_animating"), anim_active));
+    if !is_open && anim <= 0.001 {
         return;
     }
 
     let screen = ctx.screen_rect();
     let top_y = screen.top() + 34.0;
+    let backdrop_size = Vec2::new(screen.width(), (screen.height() - 34.0).max(100.0));
     egui::Area::new(Id::new("room_backdrop"))
         .order(egui::Order::Foreground)
+        .constrain(false)
+        .fade_in(false)
+        .default_size(backdrop_size)
         .fixed_pos(Pos2::new(screen.left(), top_y))
         .show(ctx, |ui| {
-            let (bg_r, bg_resp) = ui.allocate_exact_size(
-                Vec2::new(screen.width(), (screen.height() - 34.0).max(100.0)),
-                Sense::click(),
-            );
+            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
             ui.painter().rect_filled(
                 bg_r,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (120.0 * anim) as u8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (120.0 * anim).round() as u8),
             );
             if bg_resp.clicked() {
                 state.close_all_overlays();
             }
         });
 
-    let panel_w = 384.0;
-    let x = screen.right() - (panel_w + 14.0) * anim;
+    let panel_w = 384.0_f32.min((screen.width() - 24.0).max(280.0));
+    let bottom_clearance = if screen.width() <= 900.0 { 132.0 } else { 102.0 };
+    let x = screen.right() + 18.0 - (panel_w + 32.0) * anim;
     let panel_rect = Rect::from_min_max(
         Pos2::new(x, top_y + 10.0),
-        Pos2::new(x + panel_w, screen.bottom() - 102.0),
+        Pos2::new(x + panel_w, (screen.bottom() - bottom_clearance).max(top_y + 220.0)),
     );
 
     let tab_id = Id::new("room_active_tab");
@@ -183,17 +325,23 @@ pub fn show_room_panel(
         .unwrap_or_default();
 
     egui::Area::new(Id::new("abyss_room_panel"))
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Foreground)
+        .constrain(false)
+        .fade_in(false)
+        .default_size(panel_rect.size())
         .fixed_pos(panel_rect.min)
         .show(ctx, |ui| {
-            let (card_r, _) = ui.allocate_exact_size(panel_rect.size(), Sense::hover());
+            // Single unified opacity pass (with fade_in(false)) so glass & content never double-fade
+            ui.multiply_opacity(anim);
+            let (card_r, _) = ui.allocate_exact_size(panel_rect.size(), Sense::click());
+            let base_border = BorderKind::Subtle.color(colors, 0.0);
             paint_glass_surface(
                 ui.painter(),
                 card_r,
                 shaders,
                 RadiusToken::Lg.px(),
                 colors.bg_surface,
-                BorderKind::Subtle.color(colors, 0.0),
+                base_border,
                 colors.specular_top,
                 colors.accent,
                 0.0,
@@ -212,12 +360,20 @@ pub fn show_room_panel(
                     );
                     draw_icon(ui.painter(), ic_box.shrink(9.0), Icon::Room, colors.accent);
                     ui.add_space(4.0);
+                    let title_max_w = (ui.available_width() - 126.0).max(90.0);
                     ui.vertical(|ui| {
-                        ui.label(FontRole::Card.text(&snap.name, colors.text_primary));
-                        ui.label(FontRole::Micro.text(
-                            format!("Код: {} • {} участн.", snap.code, snap.members.len()),
-                            colors.accent,
-                        ));
+                        ui.set_max_width(title_max_w);
+                        ui.add(
+                            egui::Label::new(FontRole::Card.text(&snap.name, colors.text_primary))
+                                .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(FontRole::Micro.text(
+                                format!("Код: {} • {} участн.", snap.code, snap.members.len()),
+                                colors.accent,
+                            ))
+                            .truncate(),
+                        );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(
@@ -232,10 +388,11 @@ pub fn show_room_panel(
                         {
                             state.close_all_overlays();
                         }
-                        if ui.small_button("Копировать").clicked() {
-                            if let Ok(mut cb) = arboard::Clipboard::new() {
-                                let _ = cb.set_text(snap.code.clone());
-                                state.push_toast(ToastKind::Success, "Код комнаты скопирован");
+                        if room_small_pill(ui, Id::new("rm_copy_code"), "Копировать", false, colors)
+                        {
+                            match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(snap.code.clone())) {
+                                Ok(()) => state.push_toast(ToastKind::Success, "Код комнаты скопирован"),
+                                Err(_) => state.push_toast(ToastKind::Error, "Не удалось скопировать код"),
                             }
                         }
                     });
@@ -245,6 +402,11 @@ pub fn show_room_panel(
 
                 // Live Now Playing strip inside room (with cover art + source badge)
                 if let Some(ref cur) = snap.current_track {
+                    let is_room_playing = if snap.is_host {
+                        state.playback.is_playing
+                    } else {
+                        snap.is_playing
+                    };
                     egui::Frame::NONE
                         .fill(colors.bg_elevated)
                         .stroke(Stroke::new(1.0_f32, colors.border))
@@ -255,16 +417,14 @@ pub fn show_room_panel(
                             ui.horizontal(|ui| {
                                 let (cov_r, _) =
                                     ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
-                                draw_cover_art(
+                                draw_track_cover_art(
                                     ui,
                                     cov_r,
                                     8,
-                                    cur.cover_url.as_deref(),
-                                    None,
-                                    &cur.title,
+                                    cur,
                                     images,
-                                    snap.is_playing,
-                                    snap.is_playing,
+                                    is_room_playing,
+                                    is_room_playing,
                                     state.playback.audio_level,
                                     colors,
                                 );
@@ -272,15 +432,25 @@ pub fn show_room_panel(
                                 ui.vertical(|ui| {
                                     ui.set_max_width((ui.available_width() - 44.0).max(110.0));
                                     ui.label(FontRole::Micro.text(
-                                        if snap.is_playing {
+                                        if is_room_playing {
                                             "СЕЙЧАС ИГРАЕТ"
                                         } else {
                                             "НА ПАУЗЕ"
                                         },
                                         colors.accent,
                                     ));
-                                    ui.label(FontRole::Caption.text(&cur.title, colors.text_primary));
-                                    ui.label(FontRole::Micro.text(&cur.artist, colors.text_muted));
+                                    ui.add(
+                                        egui::Label::new(
+                                            FontRole::Caption.text(&cur.title, colors.text_primary),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            FontRole::Micro.text(&cur.artist, colors.text_muted),
+                                        )
+                                        .truncate(),
+                                    );
                                 });
                                 if snap.is_host || snap.permissions.allow_playback_control {
                                     ui.with_layout(
@@ -310,7 +480,7 @@ pub fn show_room_panel(
                     inner.add_space(10.0);
                 }
 
-                // Segmented 3-tab bar: Очередь | Чат | Люди
+                // Segmented 3-tab bar: Очередь | Чат | Участники
                 let seg_w = inner.available_width();
                 let (seg_r, _) = inner.allocate_exact_size(Vec2::new(seg_w, 34.0), Sense::hover());
                 inner
@@ -320,7 +490,10 @@ pub fn show_room_panel(
                 for (i, (tab, lbl)) in [
                     (RoomTab::Queue, format!("Очередь ({})", snap.queue.len())),
                     (RoomTab::Chat, format!("Чат ({})", snap.messages.len())),
-                    (RoomTab::Members, format!("Люди ({})", snap.members.len())),
+                    (
+                        RoomTab::Members,
+                        format!("Участники ({})", snap.members.len()),
+                    ),
                 ]
                 .into_iter()
                 .enumerate()
@@ -329,23 +502,49 @@ pub fn show_room_panel(
                         Pos2::new(seg_r.left() + 3.0 + i as f32 * tab_w, seg_r.top() + 3.0),
                         Vec2::new(tab_w, 28.0),
                     );
-                    let resp = inner.interact(r, Id::new("rm_tab").with(i), Sense::click());
+                    let resp = inner
+                        .interact(r, Id::new("rm_tab").with(i), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let is_act = active_tab == tab;
-                    if is_act {
-                        inner
-                            .painter()
-                            .rect_filled(r, CornerRadius::same(8), colors.bg_elevated);
+                    let act_t = anim_bool_60fps(&inner, Id::new("rm_tab_act").with(i), is_act);
+                    let hov_t = anim_bool_60fps(
+                        &inner,
+                        Id::new("rm_tab_hov").with(i),
+                        resp.hovered() && !is_act,
+                    );
+                    let bg_alpha = (act_t * 255.0 + hov_t * 80.0).min(255.0) as u8;
+                    if bg_alpha > 2 {
+                        inner.painter().rect_filled(
+                            r,
+                            CornerRadius::same(8),
+                            with_alpha(
+                                blend(colors.bg_hover, colors.bg_elevated, act_t),
+                                bg_alpha,
+                            ),
+                        );
                     }
+                    if act_t > 0.02 {
+                        inner.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(8),
+                            Stroke::new(
+                                1.0_f32,
+                                with_alpha(colors.border_hover, (255.0 * act_t) as u8),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let fg = blend(
+                        colors.text_muted,
+                        colors.text_primary,
+                        act_t.max(hov_t * 0.75),
+                    );
                     inner.painter().text(
                         r.center(),
                         Align2::CENTER_CENTER,
                         lbl,
-                        FontId::new(11.5, egui::FontFamily::Name("semibold".into())),
-                        if is_act {
-                            colors.text_primary
-                        } else {
-                            colors.text_muted
-                        },
+                        FontId::new(11.0, egui::FontFamily::Name("semibold".into())),
+                        fg,
                     );
                     if resp.clicked() {
                         active_tab = tab;
@@ -365,14 +564,22 @@ pub fn show_room_panel(
                                 colors,
                             ) {
                                 if let Some(cur) = state.current_track.clone() {
+                                    let added_by = if state.room_display_name.trim().is_empty() {
+                                        "Слушатель".to_string()
+                                    } else {
+                                        state.room_display_name.trim().to_string()
+                                    };
                                     let mut q = snap.queue.clone();
                                     q.push(RoomQueueEntry {
                                         id: format!("rq-{}", crate::backend::db::now_unix_ms()),
                                         track: cur,
-                                        added_by: state.room_display_name.clone(),
+                                        added_by,
                                         added_by_uid: snap.my_uid.clone(),
                                         added_at: crate::backend::db::now_unix_ms() as i64,
                                     });
+                                    if let Some(ref mut live_snap) = state.room_snapshot {
+                                        live_snap.queue = q.clone();
+                                    }
                                     backend.room_update_queue_async(snap.code.clone(), q);
                                 }
                             }
@@ -400,24 +607,32 @@ pub fn show_room_panel(
                                             Vec2::new(ui.available_width(), 48.0),
                                             Sense::click(),
                                         );
-                                        if resp.hovered() {
+                                        let row_ht = anim_bool_60fps(
+                                            ui,
+                                            Id::new("rq_row_hov").with(&entry.id),
+                                            resp.hovered(),
+                                        );
+                                        if row_ht > 0.01 {
                                             ui.painter().rect_filled(
                                                 r,
                                                 CornerRadius::same(8),
-                                                colors.bg_hover,
+                                                with_alpha(
+                                                    colors.bg_hover,
+                                                    (colors.bg_hover.a() as f32 * row_ht * 1.4)
+                                                        .min(48.0)
+                                                        as u8,
+                                                ),
                                             );
                                         }
                                         let cov_r = Rect::from_min_size(
                                             Pos2::new(r.left() + 6.0, r.top() + 6.0),
                                             Vec2::splat(36.0),
                                         );
-                                        draw_cover_art(
+                                        draw_track_cover_art(
                                             ui,
                                             cov_r,
                                             6,
-                                            entry.track.cover_url.as_deref(),
-                                            None,
-                                            &entry.track.title,
+                                            &entry.track,
                                             images,
                                             false,
                                             false,
@@ -449,38 +664,60 @@ pub fn show_room_panel(
                                         if can_edit {
                                             let del_r = Rect::from_center_size(
                                                 Pos2::new(r.right() - 16.0, r.center().y),
-                                                Vec2::splat(24.0),
+                                                Vec2::splat(26.0),
                                             );
-                                            let del_resp = ui.interact(
-                                                del_r,
-                                                Id::new("rq_del").with(&entry.id),
-                                                Sense::click(),
+                                            let del_resp = ui
+                                                .interact(
+                                                    del_r,
+                                                    Id::new("rq_del").with(&entry.id),
+                                                    Sense::click(),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            let del_ht = anim_bool_60fps(
+                                                ui,
+                                                Id::new("rq_del_hov").with(&entry.id),
+                                                del_resp.hovered(),
                                             );
+                                            if del_ht > 0.01 {
+                                                ui.painter().circle_filled(
+                                                    del_r.center(),
+                                                    13.0,
+                                                    with_alpha(
+                                                        colors.danger,
+                                                        (36.0 * del_ht) as u8,
+                                                    ),
+                                                );
+                                            }
                                             draw_icon(
                                                 ui.painter(),
-                                                del_r.shrink(5.0),
+                                                del_r.shrink(5.5),
                                                 Icon::Trash,
-                                                if del_resp.hovered() {
-                                                    colors.danger
-                                                } else {
-                                                    colors.text_muted
-                                                },
+                                                blend(colors.text_muted, colors.danger, del_ht),
                                             );
                                             if del_resp.clicked() {
                                                 let mut q = snap.queue.clone();
                                                 q.remove(idx);
+                                                if let Some(ref mut live_snap) = state.room_snapshot {
+                                                    live_snap.queue = q.clone();
+                                                }
                                                 backend
                                                     .room_update_queue_async(snap.code.clone(), q);
                                                 break;
                                             }
                                         }
-                                        if resp.clicked()
-                                            && (snap.is_host
-                                                || snap.permissions.allow_playback_control)
-                                        {
+                                        let can_control = snap.is_host
+                                            || snap.permissions.allow_playback_control;
+                                        let row_resp = if can_control {
+                                            resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        } else {
+                                            resp
+                                        };
+                                        if can_control && row_resp.clicked() {
+                                            let room_tracks: Vec<_> =
+                                                snap.queue.iter().map(|e| e.track.clone()).collect();
                                             state.play_track_in_queue(
                                                 entry.track.clone(),
-                                                None,
+                                                Some(room_tracks),
                                                 false,
                                                 backend,
                                             );
@@ -522,23 +759,54 @@ pub fn show_room_panel(
 
                         inner.add_space(6.0);
                         inner.horizontal(|ui| {
-                            let resp = ui.add_sized(
-                                Vec2::new(ui.available_width() - 78.0, 34.0),
-                                egui::TextEdit::singleline(&mut state.room_chat_input)
-                                    .hint_text("Сообщение..."),
+                            let input_w = (ui.available_width() - 78.0).max(120.0);
+                            let (in_r, _) =
+                                ui.allocate_exact_size(Vec2::new(input_w, 34.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(in_r, CornerRadius::same(10), colors.bg_base);
+                            ui.painter().rect_stroke(
+                                in_r,
+                                CornerRadius::same(10),
+                                Stroke::new(1.0_f32, colors.border),
+                                egui::StrokeKind::Inside,
                             );
-                            if (ui.button("Отпр.").clicked()
-                                || (resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                            let inner_in = Rect::from_min_max(
+                                Pos2::new(in_r.left() + 10.0, in_r.center().y - 9.0),
+                                Pos2::new(in_r.right() - 10.0, in_r.center().y + 10.0),
+                            );
+                            let mut child_in =
+                                ui.new_child(egui::UiBuilder::new().max_rect(inner_in));
+                            let resp = child_in.add_sized(
+                                inner_in.size(),
+                                egui::TextEdit::singleline(&mut state.room_chat_input)
+                                    .frame(false)
+                                    .hint_text("Сообщение...")
+                                    .font(FontId::proportional(13.0))
+                                    .text_color(colors.text_primary),
+                            );
+                            let send_clicked = room_small_pill(
+                                ui,
+                                Id::new("rm_chat_send"),
+                                "Отпр.",
+                                true,
+                                colors,
+                            );
+                            let enter_pressed =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (send_clicked || enter_pressed)
                                 && !state.room_chat_input.trim().is_empty()
                             {
                                 let txt = state.room_chat_input.trim().to_string();
                                 state.room_chat_input.clear();
-                                backend.room_send_message_async(
-                                    snap.code.clone(),
-                                    state.room_display_name.clone(),
-                                    txt,
-                                );
+                                let sender = if state.room_display_name.trim().is_empty() {
+                                    "Слушатель".to_string()
+                                } else {
+                                    state.room_display_name.trim().to_string()
+                                };
+                                backend.room_send_message_async(snap.code.clone(), sender, txt);
+                                if enter_pressed {
+                                    resp.request_focus();
+                                }
                             }
                         });
                     }
@@ -620,6 +888,9 @@ pub fn show_room_panel(
                                             }
                                         });
                                     if changed {
+                                        if let Some(ref mut live_snap) = state.room_snapshot {
+                                            live_snap.permissions = perms.clone();
+                                        }
                                         backend
                                             .room_update_permissions_async(snap.code.clone(), perms);
                                     }
@@ -629,17 +900,20 @@ pub fn show_room_panel(
                 }
 
                 inner.add_space(8.0);
-                if inner
-                    .button(
-                        egui::RichText::new(if snap.is_host {
-                            "Закрыть комнату"
-                        } else {
-                            "Выйти из комнаты"
-                        })
-                        .color(colors.danger),
-                    )
-                    .clicked()
-                {
+                if room_danger_btn(
+                    &mut inner,
+                    Id::new("rm_leave_close"),
+                    if state.room_loading {
+                        "Выходим..."
+                    } else if snap.is_host {
+                        "Закрыть комнату"
+                    } else {
+                        "Выйти из комнаты"
+                    },
+                    state.room_loading,
+                    colors,
+                ) {
+                    state.room_loading = true;
                     backend.room_leave_or_close_async(snap.code.clone(), snap.is_host);
                 }
             } else {
@@ -709,16 +983,35 @@ pub fn show_room_panel(
                         Pos2::new(seg_r.left() + 4.0 + idx as f32 * half, seg_r.top() + 4.0),
                         Vec2::new(half, 30.0),
                     );
-                    let resp = inner.interact(r, Id::new("rm_setup_tab").with(idx), Sense::click());
+                    let resp = inner
+                        .interact(r, Id::new("rm_setup_tab").with(idx), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let act = setup.mode == m;
-                    if act {
-                        inner
-                            .painter()
-                            .rect_filled(r, CornerRadius::same(9), colors.bg_elevated);
+                    let act_t = anim_bool_60fps(&inner, Id::new("rm_setup_act").with(idx), act);
+                    let hov_t = anim_bool_60fps(
+                        &inner,
+                        Id::new("rm_setup_hov").with(idx),
+                        resp.hovered() && !act,
+                    );
+                    let bg_alpha = (act_t * 255.0 + hov_t * 80.0).min(255.0) as u8;
+                    if bg_alpha > 2 {
+                        inner.painter().rect_filled(
+                            r,
+                            CornerRadius::same(9),
+                            with_alpha(
+                                blend(colors.bg_hover, colors.bg_elevated, act_t),
+                                bg_alpha,
+                            ),
+                        );
+                    }
+                    if act_t > 0.02 {
                         inner.painter().rect_stroke(
                             r,
                             CornerRadius::same(9),
-                            Stroke::new(1.0_f32, colors.border_hover),
+                            Stroke::new(
+                                1.0_f32,
+                                with_alpha(colors.border_hover, (255.0 * act_t) as u8),
+                            ),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -727,13 +1020,13 @@ pub fn show_room_panel(
                         Align2::CENTER_CENTER,
                         lbl,
                         FontId::new(12.5, egui::FontFamily::Name("semibold".into())),
-                        if act {
-                            colors.text_primary
-                        } else {
-                            colors.text_muted
-                        },
+                        blend(
+                            colors.text_muted,
+                            colors.text_primary,
+                            act_t.max(hov_t * 0.75),
+                        ),
                     );
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if resp.clicked() {
                         setup.mode = m;
                     }
                 }
@@ -761,13 +1054,11 @@ pub fn show_room_panel(
                                             Sense::hover(),
                                         );
                                         if let Some(ref cur) = state.current_track {
-                                            draw_cover_art(
+                                            draw_track_cover_art(
                                                 ui,
                                                 cov_r,
                                                 8,
-                                                cur.cover_url.as_deref(),
-                                                None,
-                                                &cur.title,
+                                                cur,
                                                 images,
                                                 false,
                                                 false,
@@ -832,12 +1123,12 @@ pub fn show_room_panel(
                             ui.add_space(12.0);
                             ui.label(FontRole::Micro.text("НАЗВАНИЕ КОМНАТЫ", colors.text_muted));
                             ui.add_space(4.0);
-                            styled_room_input(ui, &mut state.room_name_input, "для двоих", colors);
+                            let r_name = styled_room_input(ui, &mut state.room_name_input, "для двоих", colors);
 
                             ui.add_space(10.0);
                             ui.label(FontRole::Micro.text("ВАШЕ ИМЯ", colors.text_muted));
                             ui.add_space(4.0);
-                            styled_room_input(
+                            let r_disp = styled_room_input(
                                 ui,
                                 &mut state.room_display_name,
                                 "Как вас показать участникам",
@@ -890,14 +1181,19 @@ pub fn show_room_panel(
                             } else {
                                 "Создать комнату"
                             };
-                            if room_full_cta(
-                                ui,
-                                Id::new("rm_create_cta"),
-                                cta_lbl,
-                                Some(Icon::Room),
-                                state.room_loading,
-                                colors,
-                            ) {
+                            let enter_create = (r_name.lost_focus() || r_disp.lost_focus())
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !state.room_loading;
+                            if enter_create
+                                || room_full_cta(
+                                    ui,
+                                    Id::new("rm_create_cta"),
+                                    cta_lbl,
+                                    Some(Icon::Room),
+                                    state.room_loading,
+                                    colors,
+                                )
+                            {
                                 state.room_loading = true;
                                 let room_title = if state.room_name_input.trim().is_empty() {
                                     "Комната Abyss".to_string()
@@ -909,6 +1205,8 @@ pub fn show_room_panel(
                                 } else {
                                     state.room_display_name.trim().to_string()
                                 };
+                                state.room_display_name = disp.clone();
+                                backend.set_setting_async("room_display_name".to_string(), disp.clone());
                                 backend.room_create_async(
                                     room_title,
                                     disp,
@@ -918,7 +1216,7 @@ pub fn show_room_panel(
                                         allow_playback_control: setup.allow_playback_control,
                                     },
                                     state.current_track.clone(),
-                                    state.playback.position_sec as f64,
+                                    state.playback.position_ms as f64 / 1000.0,
                                     state.playback.is_playing,
                                 );
                             }
@@ -927,7 +1225,7 @@ pub fn show_room_panel(
                         SetupMode::Join => {
                             ui.label(FontRole::Micro.text("КОД ПРИГЛАШЕНИЯ", colors.text_muted));
                             ui.add_space(4.0);
-                            styled_room_input(
+                            let r_code = styled_room_input(
                                 ui,
                                 &mut state.room_code_input,
                                 "Например: ABYSS1",
@@ -937,7 +1235,7 @@ pub fn show_room_panel(
                             ui.add_space(12.0);
                             ui.label(FontRole::Micro.text("ВАШЕ ИМЯ", colors.text_muted));
                             ui.add_space(4.0);
-                            styled_room_input(
+                            let r_jdisp = styled_room_input(
                                 ui,
                                 &mut state.room_display_name,
                                 "Как вас показать участникам",
@@ -952,20 +1250,27 @@ pub fn show_room_panel(
                             } else {
                                 "Войти в комнату"
                             };
-                            if room_full_cta(
-                                ui,
-                                Id::new("rm_join_cta"),
-                                cta_lbl,
-                                Some(Icon::LogIn),
-                                disabled,
-                                colors,
-                            ) {
+                            let enter_join = (r_code.lost_focus() || r_jdisp.lost_focus())
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !disabled;
+                            if enter_join
+                                || room_full_cta(
+                                    ui,
+                                    Id::new("rm_join_cta"),
+                                    cta_lbl,
+                                    Some(Icon::LogIn),
+                                    disabled,
+                                    colors,
+                                )
+                            {
                                 state.room_loading = true;
                                 let disp = if state.room_display_name.trim().is_empty() {
                                     "Слушатель".to_string()
                                 } else {
                                     state.room_display_name.trim().to_string()
                                 };
+                                state.room_display_name = disp.clone();
+                                backend.set_setting_async("room_display_name".to_string(), disp.clone());
                                 backend.room_join_async(
                                     state.room_code_input.trim().to_uppercase(),
                                     disp,
@@ -984,16 +1289,14 @@ pub fn show_room_panel(
 
 fn ui_room_btn(ui: &mut Ui, label: &str, colors: &AbyssColors) -> bool {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-    let bg = if resp.hovered() {
-        blend(colors.bg_elevated, colors.accent, 0.16)
-    } else {
-        colors.bg_elevated
-    };
+    let ht = anim_bool_60fps(ui, Id::new("rm_add_cur_btn").with(label), resp.hovered());
+    let bg = blend(colors.bg_elevated, colors.accent, 0.16 * ht);
+    let border = blend(colors.border, colors.border_hover, ht);
     ui.painter().rect_filled(r, CornerRadius::same(10), bg);
     ui.painter().rect_stroke(
         r,
         CornerRadius::same(10),
-        Stroke::new(1.0_f32, colors.border),
+        Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
     ui.painter().text(

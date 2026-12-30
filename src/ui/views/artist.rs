@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
@@ -7,17 +8,19 @@ use crate::backend::providers::{ArtistAlbum, ArtistProfile, SimilarArtist};
 use crate::backend::Backend;
 use crate::state::{AppState, NavTab};
 use crate::ui::anim::paint_shimmer;
-use crate::ui::design_system::{BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken};
+use crate::ui::design_system::{
+    BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken, ScrollKind,
+};
 use crate::ui::icons::Icon;
 use crate::ui::images::ImageCache;
 use crate::ui::shaders::SharedShaders;
 use crate::ui::theme::{blend, with_alpha, AbyssColors};
-use crate::ui::views::home::render_track_list;
+use crate::ui::views::home::{render_track_list, render_track_list_limited};
 use crate::ui::views::{
     action_pill_button, back_nav_button, draw_chevron_right, format_number_spaced,
     format_release_eyebrow_ru, format_release_type_ru, format_ru_tracks_count,
-    format_total_duration_ru, paint_adaptive_banner, paint_skeleton_track_rows,
-    show_load_more_button, shuffle_tracks, INITIAL_RENDER_LIMIT,
+    format_total_duration_ru, matches_artist_name, non_empty_id, paint_skeleton_track_rows,
+    show_adaptive_hero_banner, shuffle_tracks,
 };
 use crate::ui::widgets::{accent_button, draw_cover_art};
 
@@ -34,6 +37,14 @@ enum AlbumFilter {
     All,
     AlbumsOnly,
     SinglesOnly,
+}
+
+#[derive(Clone)]
+struct ArtistDerivedCache {
+    key: (String, String, usize, usize, usize, usize),
+    all_tracks: Arc<Vec<TrackItem>>,
+    sorted_albums: Arc<Vec<ArtistAlbum>>,
+    similar_artists: Arc<Vec<SimilarArtist>>,
 }
 
 fn is_single_or_ep(raw_type: &str) -> bool {
@@ -58,18 +69,11 @@ fn sort_albums_newest(albums: &[ArtistAlbum]) -> Vec<ArtistAlbum> {
 fn collect_all_artist_tracks(profile: &ArtistProfile) -> Vec<TrackItem> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    let primary = if !profile.all_tracks.is_empty() {
-        profile
-            .popular_tracks
-            .iter()
-            .chain(profile.all_tracks.iter())
-    } else {
-        profile
-            .popular_tracks
-            .iter()
-            .chain(profile.all_tracks.iter())
-    };
-    for tr in primary {
+    for tr in profile
+        .popular_tracks
+        .iter()
+        .chain(profile.all_tracks.iter())
+    {
         if seen.insert(tr.id.clone()) {
             out.push(tr.clone());
         }
@@ -79,7 +83,7 @@ fn collect_all_artist_tracks(profile: &ArtistProfile) -> Vec<TrackItem> {
 
 fn section_header_with_link(
     ui: &mut Ui,
-    id_salt: &str,
+    _id_salt: &str,
     title: &str,
     link_label: Option<&str>,
     colors: &AbyssColors,
@@ -115,7 +119,6 @@ fn section_header_with_link(
                     ),
                     fg,
                 );
-                let _ = id_salt;
                 if resp
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -131,7 +134,6 @@ fn section_header_with_link(
 fn render_album_card(
     ui: &mut Ui,
     alb: &ArtistAlbum,
-    artist_name: &str,
     card_w: f32,
     images: &mut ImageCache,
     colors: &AbyssColors,
@@ -172,7 +174,6 @@ fn render_album_card(
         colors,
     );
 
-    // Subtle release type pill in bottom-left of cover on hover or for singles/EPs
     let type_lbl = format_release_type_ru(&alb.album_type, 0);
     if ht > 0.1 || is_single_or_ep(&alb.album_type) {
         let badge_font = FontId::new(10.0, egui::FontFamily::Name("semibold".into()));
@@ -221,7 +222,6 @@ fn render_album_card(
         colors.text_muted,
     );
 
-    let _ = artist_name;
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
 }
@@ -300,7 +300,6 @@ pub fn show_artist_view(
     let subpage_id = Id::new("artist_active_subpage");
     let subpage_owner_id = Id::new("artist_subpage_owner");
     let alb_filter_id = Id::new("artist_album_filter");
-    let track_limit_id = Id::new("artist_all_tracks_limit");
 
     let cur_artist_key = match &state.active_tab {
         NavTab::Artist { name, id } => format!("{}:{}", id.as_deref().unwrap_or(""), name),
@@ -316,7 +315,6 @@ pub fn show_artist_view(
             d.insert_temp(subpage_owner_id, cur_artist_key.clone());
             d.insert_temp(subpage_id, ArtistSubPage::Overview);
             d.insert_temp(alb_filter_id, AlbumFilter::All);
-            d.insert_temp(track_limit_id, INITIAL_RENDER_LIMIT);
         });
     }
 
@@ -367,186 +365,261 @@ pub fn show_artist_view(
         return;
     }
 
-    let Some(profile) = state.artist_profile.clone() else {
-        return;
+    let (
+        profile_id,
+        profile_name,
+        profile_cover_url,
+        profile_genres,
+        monthly_listeners,
+        tracks_count,
+        albums_count,
+        user_listen_sec,
+        all_tracks,
+        sorted_albums,
+        similar_artists,
+    ) = {
+        let Some(profile) = state.artist_profile.as_ref() else {
+            return;
+        };
+        let cache_id = Id::new("artist_derived_cache");
+        let cache_key = (
+            profile.id.clone(),
+            profile.name.clone(),
+            profile.popular_tracks.len(),
+            profile.all_tracks.len(),
+            profile.albums.len(),
+            profile.similar_artists.len(),
+        );
+        let (all_tr, sorted_alb, sim_art) =
+            match ui.ctx().data(|d| d.get_temp::<ArtistDerivedCache>(cache_id)) {
+                Some(c) if c.key == cache_key => (
+                    Arc::clone(&c.all_tracks),
+                    Arc::clone(&c.sorted_albums),
+                    Arc::clone(&c.similar_artists),
+                ),
+                _ => {
+                    let all_tr = Arc::new(collect_all_artist_tracks(profile));
+                    let sorted_alb = Arc::new(sort_albums_newest(&profile.albums));
+                    let sim_art = Arc::new(profile.similar_artists.clone());
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            cache_id,
+                            ArtistDerivedCache {
+                                key: cache_key,
+                                all_tracks: Arc::clone(&all_tr),
+                                sorted_albums: Arc::clone(&sorted_alb),
+                                similar_artists: Arc::clone(&sim_art),
+                            },
+                        );
+                    });
+                    (all_tr, sorted_alb, sim_art)
+                }
+            };
+        (
+            profile.id.clone(),
+            profile.name.clone(),
+            profile.cover_url.clone(),
+            profile.genres.iter().take(3).cloned().collect::<Vec<_>>(),
+            profile.monthly_listeners,
+            profile.tracks_count,
+            profile.albums_count,
+            profile.listening_sec,
+            all_tr,
+            sorted_alb,
+            sim_art,
+        )
     };
 
     // Pre-trigger artist cover upload so dominant color extracts smoothly
-    if let Some(ref url) = profile.cover_url {
+    if let Some(ref url) = profile_cover_url {
         let _ = images.get_or_load(ui.ctx(), url);
     }
-    let dom = profile
-        .cover_url
+    let dom = profile_cover_url
         .as_deref()
         .and_then(|u| images.dominant_color(u))
         .unwrap_or(colors.accent);
 
-    let all_tracks = collect_all_artist_tracks(&profile);
-    let sorted_albums = sort_albums_newest(&profile.albums);
-    let latest_release = sorted_albums.first().cloned();
-    let user_listen_sec = backend.get_artist_listening_time(&profile.name);
-
-    let is_artist_playing = state.playback.is_playing
+    let is_artist_current = !state.is_wave_active
         && state
             .current_track
             .as_ref()
             .map(|cur| {
                 all_tracks.iter().any(|t| t.id == cur.id)
-                    || cur
-                        .artist
-                        .to_lowercase()
-                        .contains(&profile.name.to_lowercase())
+                    || matches_artist_name(&cur.artist, &profile_name)
             })
             .unwrap_or(false);
+    let is_artist_playing = is_artist_current && state.playback.is_playing;
 
-    // ── Adaptive Hero Banner ────────────────────────────────────────────────
-    let (hdr_r, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 198.0), Sense::hover());
-    paint_adaptive_banner(ui, hdr_r, dom, shaders, colors);
+    let mut hero_play_clicked = false;
+    let mut hero_shuffle_clicked = false;
+    let mut hero_wave_clicked = false;
 
-    let mut hdr_ui = ui.new_child(egui::UiBuilder::new().max_rect(hdr_r.shrink(22.0)));
-    hdr_ui.horizontal_centered(|ui| {
-        let (cov_r, _) = ui.allocate_exact_size(Vec2::splat(148.0), Sense::hover());
-        draw_cover_art(
-            ui,
-            cov_r,
-            74,
-            profile.cover_url.as_deref(),
-            None,
-            &profile.name,
-            images,
-            false,
-            false,
-            0.0,
-            colors,
-        );
-
-        ui.add_space(20.0);
-
-        ui.vertical(|ui| {
-            // Eyebrow + genres
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    egui::RichText::new("ИСПОЛНИТЕЛЬ")
-                        .font(FontId::new(11.5, egui::FontFamily::Name("semibold".into())))
-                        .color(colors.accent),
-                );
-                for g in profile.genres.iter().take(3) {
-                    if !g.trim().is_empty() {
-                        ui.label(FontRole::Micro.text(format!("• {}", g), colors.text_secondary));
-                    }
-                }
-            });
-
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(&profile.name)
-                        .font(FontId::new(29.0, egui::FontFamily::Name("bold".into())))
-                        .color(colors.text_primary),
-                )
-                .truncate(),
-            );
-
-            ui.add_space(4.0);
-            let mut meta_parts: Vec<String> = Vec::new();
-            if profile.monthly_listeners > 0 {
-                meta_parts.push(format!(
-                    "{} слушателей в месяц",
-                    format_number_spaced(profile.monthly_listeners)
-                ));
-            }
-            if profile.tracks_count > 0 {
-                meta_parts.push(format_ru_tracks_count(profile.tracks_count as usize));
-            } else if !all_tracks.is_empty() {
-                meta_parts.push(format_ru_tracks_count(all_tracks.len()));
-            }
-            if profile.albums_count > 0 {
-                meta_parts.push(format!("{} релизов", profile.albums_count));
-            } else if !sorted_albums.is_empty() {
-                meta_parts.push(format!("{} релизов", sorted_albums.len()));
-            }
-            if user_listen_sec >= 60 {
-                meta_parts.push(format!(
-                    "Вы слушали: {}",
-                    format_total_duration_ru(user_listen_sec)
-                ));
-            }
-            if !meta_parts.is_empty() {
-                ui.label(FontRole::Caption.text(meta_parts.join(" • "), colors.text_secondary));
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
-
-                let play_lbl = if is_artist_playing {
-                    "Пауза"
-                } else {
-                    "Популярное"
-                };
-                let play_ic = if is_artist_playing {
-                    Icon::Pause
-                } else {
-                    Icon::Play
-                };
-                if accent_button(ui, play_lbl, Some(play_ic), colors).clicked() {
-                    if is_artist_playing {
-                        state.toggle_play_pause(backend);
-                    } else if let Some(first) = all_tracks.first().cloned() {
-                        state.is_wave_active = false;
-                        state.play_track_in_queue(first, Some(all_tracks.clone()), false, backend);
-                    }
-                }
-
-                if all_tracks.len() > 1
-                    && action_pill_button(
-                        ui,
-                        "artist_shuffle",
-                        "Перемешать",
-                        Some(Icon::Shuffle),
-                        false,
-                        colors,
-                    )
-                    .clicked()
-                {
-                    let shuffled = shuffle_tracks(&all_tracks);
-                    if let Some(first) = shuffled.first().cloned() {
-                        state.is_wave_active = false;
-                        state.play_track_in_queue(first, Some(shuffled), false, backend);
-                    }
-                }
-
-                if action_pill_button(
+    // ── Adaptive Hero Banner (dynamic height) ───────────────────────────────
+    show_adaptive_hero_banner(
+        ui,
+        ("artist_hero", &profile_id, &profile_name),
+        196.0,
+        dom,
+        shaders,
+        colors,
+        |ui| {
+            let compact = ui.available_width() < 460.0;
+            let av_side = if compact { 104.0 } else { 148.0 };
+            ui.horizontal_top(|ui| {
+                let (cov_r, _) = ui.allocate_exact_size(Vec2::splat(av_side), Sense::hover());
+                draw_cover_art(
                     ui,
-                    "artist_wave",
-                    "Волна по артисту",
-                    Some(Icon::Wave),
+                    cov_r,
+                    (av_side * 0.5) as u8,
+                    profile_cover_url.as_deref(),
+                    None,
+                    &profile_name,
+                    images,
                     false,
+                    false,
+                    0.0,
                     colors,
-                )
-                .clicked()
-                {
-                    state.wave_generation += 1;
-                    state.is_wave_active = true;
-                    state.wave_loading = true;
-                    state.is_loading_stream = true;
-                    backend.load_artist_wave_async(
-                        Some(profile.id.clone()),
-                        profile.name.clone(),
-                        None,
-                        state.wave_generation,
+                );
+
+                ui.add_space(if compact { 14.0 } else { 20.0 });
+
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new("ИСПОЛНИТЕЛЬ")
+                                .font(FontId::new(
+                                    11.5,
+                                    egui::FontFamily::Name("semibold".into()),
+                                ))
+                                .color(colors.accent),
+                        );
+                        for g in &profile_genres {
+                            if !g.trim().is_empty() {
+                                ui.label(
+                                    FontRole::Micro.text(format!("• {}", g), colors.text_secondary),
+                                );
+                            }
+                        }
+                    });
+
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&profile_name)
+                                .font(FontId::new(29.0, egui::FontFamily::Name("bold".into())))
+                                .color(colors.text_primary),
+                        )
+                        .truncate(),
                     );
-                }
+
+                    ui.add_space(4.0);
+                    let mut meta_parts: Vec<String> = Vec::new();
+                    if monthly_listeners > 0 {
+                        meta_parts.push(format!(
+                            "{} слушателей в месяц",
+                            format_number_spaced(monthly_listeners)
+                        ));
+                    }
+                    if tracks_count > 0 {
+                        meta_parts.push(format_ru_tracks_count(tracks_count as usize));
+                    } else if !all_tracks.is_empty() {
+                        meta_parts.push(format_ru_tracks_count(all_tracks.len()));
+                    }
+                    if albums_count > 0 {
+                        meta_parts.push(format!("{} релизов", albums_count));
+                    } else if !sorted_albums.is_empty() {
+                        meta_parts.push(format!("{} релизов", sorted_albums.len()));
+                    }
+                    if user_listen_sec >= 60 {
+                        meta_parts.push(format!(
+                            "Вы слушали: {}",
+                            format_total_duration_ru(user_listen_sec)
+                        ));
+                    }
+                    if !meta_parts.is_empty() {
+                        ui.label(
+                            FontRole::Caption.text(meta_parts.join(" • "), colors.text_secondary),
+                        );
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+
+                        if !all_tracks.is_empty() {
+                            let play_lbl = if is_artist_playing {
+                                "Пауза"
+                            } else {
+                                "Популярное"
+                            };
+                            let play_ic = if is_artist_playing {
+                                Icon::Pause
+                            } else {
+                                Icon::Play
+                            };
+                            if accent_button(ui, play_lbl, Some(play_ic), colors)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                hero_play_clicked = true;
+                            }
+
+                            if all_tracks.len() > 1
+                                && action_pill_button(
+                                    ui,
+                                    "artist_shuffle",
+                                    "Перемешать",
+                                    Some(Icon::Shuffle),
+                                    false,
+                                    colors,
+                                )
+                                .clicked()
+                            {
+                                hero_shuffle_clicked = true;
+                            }
+                        }
+
+                        if action_pill_button(
+                            ui,
+                            "artist_wave",
+                            "Волна по артисту",
+                            Some(Icon::Wave),
+                            false,
+                            colors,
+                        )
+                        .clicked()
+                        {
+                            hero_wave_clicked = true;
+                        }
+                    });
+                });
             });
-        });
-    });
+        },
+    );
+
+    if hero_play_clicked {
+        if is_artist_current {
+            state.toggle_play_pause(backend);
+        } else if let Some(first) = all_tracks.first().cloned() {
+            state.is_wave_active = false;
+            state.play_track_in_queue(first, Some((*all_tracks).clone()), false, backend);
+        }
+    } else if hero_shuffle_clicked {
+        let shuffled = shuffle_tracks(&all_tracks);
+        if let Some(first) = shuffled.first().cloned() {
+            state.is_wave_active = false;
+            state.play_track_in_queue(first, Some(shuffled), false, backend);
+        }
+    } else if hero_wave_clicked {
+        state.start_artist_wave(non_empty_id(Some(&profile_id)), profile_name.clone(), backend);
+    }
 
     ui.add_space(16.0);
 
     // ── Subpage Segmented Tabs (Обзор / Треки / Альбомы / Похожие) ──────────
-    let mut tabs: Vec<(ArtistSubPage, String)> = vec![(ArtistSubPage::Overview, "Обзор".to_string())];
+    let mut tabs: Vec<(ArtistSubPage, String)> =
+        vec![(ArtistSubPage::Overview, "Обзор".to_string())];
     if !all_tracks.is_empty() {
         tabs.push((
             ArtistSubPage::AllTracks,
@@ -559,10 +632,10 @@ pub fn show_artist_view(
             format!("Релизы ({})", sorted_albums.len()),
         ));
     }
-    if !profile.similar_artists.is_empty() {
+    if !similar_artists.is_empty() {
         tabs.push((
             ArtistSubPage::Similar,
-            format!("Похожие ({})", profile.similar_artists.len()),
+            format!("Похожие ({})", similar_artists.len()),
         ));
     }
 
@@ -623,7 +696,7 @@ pub fn show_artist_view(
     match subpage {
         ArtistSubPage::Overview => {
             // 1. «Новый релиз» Featured Highlight Card
-            if let Some(ref latest) = latest_release {
+            if let Some(latest) = sorted_albums.first() {
                 ui.label(FontRole::Section.text("Новый релиз", colors.text_primary));
                 ui.add_space(10.0);
 
@@ -672,7 +745,6 @@ pub fn show_artist_view(
                 );
                 let p = ui.painter().with_clip_rect(clip);
 
-                // Eyebrow badge: НОВЫЙ РЕЛИЗ • СИНГЛ / EP / АЛЬБОМ
                 let kind_eyebrow = format_release_eyebrow_ru(&latest.album_type, 0);
                 p.text(
                     Pos2::new(clip.left(), clip.top() + 10.0),
@@ -698,7 +770,7 @@ pub fn show_artist_view(
                 p.text(
                     Pos2::new(clip.left(), clip.top() + 62.0),
                     Align2::LEFT_CENTER,
-                    format!("{} • {}", profile.name, date_str),
+                    format!("{} • {}", profile_name, date_str),
                     FontRole::Caption.font_id(),
                     colors.text_secondary,
                 );
@@ -726,7 +798,7 @@ pub fn show_artist_view(
                 ui.add_space(22.0);
             }
 
-            // 2. Popular Tracks (top 5 + «Все треки» link)
+            // 2. Popular Tracks (displays 5 visually, queues ALL `all_tracks` on click!)
             if !all_tracks.is_empty() {
                 let link = if all_tracks.len() > 5 {
                     Some("Все треки")
@@ -738,8 +810,17 @@ pub fn show_artist_view(
                         .data_mut(|d| d.insert_temp(subpage_id, ArtistSubPage::AllTracks));
                 }
                 ui.add_space(8.0);
-                let top_slice: Vec<TrackItem> = all_tracks.iter().take(5).cloned().collect();
-                render_track_list(ui, &top_slice, false, None, state, backend, images, colors);
+                render_track_list_limited(
+                    ui,
+                    &all_tracks,
+                    Some(5),
+                    false,
+                    None,
+                    state,
+                    backend,
+                    images,
+                    colors,
+                );
             }
 
             // 3. Albums & Singles horizontal strip
@@ -755,20 +836,13 @@ pub fn show_artist_view(
                         .data_mut(|d| d.insert_temp(subpage_id, ArtistSubPage::Albums));
                 }
                 ui.add_space(10.0);
-                egui::ScrollArea::horizontal()
-                    .id_salt("artist_albums_scroll")
+                ScrollKind::Horizontal
+                    .area("artist_albums_scroll")
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
                             for alb in sorted_albums.iter().take(18) {
-                                if render_album_card(
-                                    ui,
-                                    alb,
-                                    &profile.name,
-                                    160.0,
-                                    images,
-                                    colors,
-                                ) {
+                                if render_album_card(ui, alb, 160.0, images, colors) {
                                     open_album = Some(alb.clone());
                                 }
                             }
@@ -777,9 +851,9 @@ pub fn show_artist_view(
             }
 
             // 4. Similar Artists horizontal strip
-            if !profile.similar_artists.is_empty() {
+            if !similar_artists.is_empty() {
                 ui.add_space(24.0);
-                let link = if profile.similar_artists.len() > 5 {
+                let link = if similar_artists.len() > 5 {
                     Some("Смотреть всех")
                 } else {
                     None
@@ -795,12 +869,12 @@ pub fn show_artist_view(
                         .data_mut(|d| d.insert_temp(subpage_id, ArtistSubPage::Similar));
                 }
                 ui.add_space(10.0);
-                egui::ScrollArea::horizontal()
-                    .id_salt("artist_similar_scroll")
+                ScrollKind::Horizontal
+                    .area("artist_similar_scroll")
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
-                            for sim in profile.similar_artists.iter().take(12) {
+                            for sim in similar_artists.iter().take(12) {
                                 if render_similar_artist_card(ui, sim, 134.0, images, colors) {
                                     open_similar = Some(sim.clone());
                                 }
@@ -816,22 +890,7 @@ pub fn show_artist_view(
                 colors.text_primary,
             ));
             ui.add_space(10.0);
-
-            let mut render_limit: usize = ui
-                .ctx()
-                .data(|d| d.get_temp::<usize>(track_limit_id))
-                .unwrap_or(INITIAL_RENDER_LIMIT);
-            let total = all_tracks.len();
-            let shown = render_limit.min(total);
-            let visible = all_tracks[..shown].to_vec();
-            render_track_list(ui, &visible, false, None, state, backend, images, colors);
-
-            let remaining = total.saturating_sub(shown);
-            if show_load_more_button(ui, remaining, colors) {
-                render_limit += 40;
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(track_limit_id, render_limit));
-            }
+            render_track_list(ui, &all_tracks, false, None, state, backend, images, colors);
         }
 
         ArtistSubPage::Albums => {
@@ -915,7 +974,7 @@ pub fn show_artist_view(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(gap);
                     for alb in filtered {
-                        if render_album_card(ui, alb, &profile.name, card_w, images, colors) {
+                        if render_album_card(ui, alb, card_w, images, colors) {
                             open_album = Some(alb.clone());
                         }
                     }
@@ -925,7 +984,7 @@ pub fn show_artist_view(
 
         ArtistSubPage::Similar => {
             ui.label(FontRole::Section.text(
-                format!("Похожие исполнители ({})", profile.similar_artists.len()),
+                format!("Похожие исполнители ({})", similar_artists.len()),
                 colors.text_primary,
             ));
             ui.add_space(12.0);
@@ -936,7 +995,7 @@ pub fn show_artist_view(
             let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(118.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(gap);
-                for sim in &profile.similar_artists {
+                for sim in similar_artists.iter() {
                     if render_similar_artist_card(ui, sim, card_w, images, colors) {
                         open_similar = Some(sim.clone());
                     }
@@ -949,8 +1008,8 @@ pub fn show_artist_view(
         state.navigate(
             NavTab::Album {
                 name: alb.title,
-                artist: Some(profile.name),
-                id: Some(alb.id),
+                artist: Some(profile_name),
+                id: non_empty_id(Some(&alb.id)),
             },
             backend,
         );
@@ -958,7 +1017,7 @@ pub fn show_artist_view(
         state.navigate(
             NavTab::Artist {
                 name: sim.name,
-                id: Some(sim.id),
+                id: non_empty_id(Some(&sim.id)),
             },
             backend,
         );

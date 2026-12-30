@@ -2,7 +2,9 @@ use egui::{Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke,
 
 use crate::backend::Backend;
 use crate::state::AppState;
-use crate::ui::design_system::{BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken, ScrollKind};
+use crate::ui::design_system::{
+    font_semibold, BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken, ScrollKind,
+};
 use crate::ui::icons::{draw_brand_icon, draw_icon, BrandIcon, Icon};
 use crate::ui::shaders::{paint_glass_surface, SharedShaders};
 use crate::ui::theme::{blend, AbyssColors};
@@ -15,8 +17,10 @@ const GENRES: &[&str] = &["Рок", "Инди", "Электроника", "Хи�
 const LANGUAGES: &[&str] = &["Русский", "Английский", "Без слов", "Любой"];
 
 fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool, colors: &AbyssColors) -> bool {
-    let font = FontId::new(12.5, egui::FontFamily::Name("semibold".into()));
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+    let font = FontId::new(12.5, font_semibold());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + 24.0, 32.0), Sense::click());
     let ht = MotionSpec::animate_bool(
         ui,
@@ -43,8 +47,10 @@ fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool, colors: &AbyssColor
             egui::StrokeKind::Inside,
         );
     }
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font, fg);
-    resp.clicked()
+    ui.painter()
+        .galley_with_override_text_color(r.center() - galley.size() * 0.5, galley, fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// Exact 1:1 Frameless GPU Glass Wave Modal matching `step_21_shot_1.png`
@@ -60,36 +66,58 @@ pub fn show_wave_modal(
         state.active_overlay.is_wave(),
         MotionSpec::BASE_SEC,
     );
+    if raw > 0.001 && raw < 0.999 {
+        ctx.request_repaint();
+    }
     let anim = MotionSpec::ease_standard(raw);
     if anim <= 0.01 {
         return;
     }
 
     let screen = ctx.screen_rect();
+    let top_y = screen.top() + 34.0;
+    let backdrop_size = Vec2::new(screen.width(), (screen.height() - 34.0).max(100.0));
+
     egui::Area::new(Id::new("wave_modal_backdrop"))
         .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
+        .constrain(false)
+        .fade_in(false)
+        .fixed_pos(Pos2::new(screen.left(), top_y))
+        .default_size(backdrop_size)
         .show(ctx, |ui| {
-            let (bg_r, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.ctx().move_to_top(ui.layer_id());
+            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
             ui.painter().rect_filled(
                 bg_r,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (165.0 * anim) as u8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (165.0 * anim).round() as u8),
             );
             if bg_resp.clicked() {
                 state.close_all_overlays();
             }
         });
 
-    let card_size = Vec2::new(560.0_f32.min(screen.width() - 40.0), 610.0_f32.min(screen.height() - 48.0));
-    let card_pos = screen.center() - card_size * 0.5 + Vec2::new(0.0, (1.0 - anim) * 16.0);
+    let card_size = Vec2::new(
+        560.0_f32.min(screen.width() - 40.0),
+        610.0_f32.min((screen.height() - 56.0).max(260.0)),
+    );
+    let card_pos = Pos2::new(
+        screen.center().x - card_size.x * 0.5,
+        top_y + ((backdrop_size.y - card_size.y) * 0.5).max(8.0) + (1.0 - anim) * 16.0,
+    );
     let mut launch = false;
 
     egui::Area::new(Id::new("abyss_wave_modal_card"))
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Foreground)
+        .constrain(false)
+        .fade_in(false)
         .fixed_pos(card_pos)
+        .default_size(card_size)
         .show(ctx, |ui| {
-            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::hover());
+            ui.ctx().move_to_top(ui.layer_id());
+            ui.multiply_opacity(anim);
+
+            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::click());
             paint_glass_surface(
                 ui.painter(),
                 card_r,
@@ -108,8 +136,15 @@ pub fn show_wave_modal(
             inner.horizontal(|ui| {
                 ui.label(FontRole::Title.text("Настройка Моей волны", colors.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, Icon::Close, 28.0, colors.text_secondary, colors.bg_hover, "Закрыть")
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        Icon::Close,
+                        28.0,
+                        colors.text_secondary,
+                        colors.bg_hover,
+                        "Закрыть",
+                    )
+                    .clicked()
                     {
                         state.close_all_overlays();
                     }
@@ -120,13 +155,13 @@ pub fn show_wave_modal(
 
             ScrollKind::Modal
                 .area("wave_modal_scroll")
-                .max_height((card_size.y - 148.0).max(200.0))
+                .max_height((card_size.y - 148.0).max(160.0))
                 .show(&mut inner, |ui| {
-                    // Источник музыки (horizontal tabs with Brand SVG + purple underline)
+                    // Источник музыки (wrapped tabs with Brand SVG + underline so SoundCloud never clips!)
                     ui.label(FontRole::Micro.text("Источник музыки", colors.text_muted));
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(14.0, 6.0);
                         for (id, lbl) in [
                             ("all", "Все площадки"),
                             ("yandex", "Яндекс Музыка"),
@@ -134,23 +169,48 @@ pub fn show_wave_modal(
                             ("soundcloud", "SoundCloud"),
                         ] {
                             let active = state.wave_settings.source == id;
-                            let font = FontId::new(12.5, egui::FontFamily::Name("semibold".into()));
-                            let g = ui.painter().layout_no_wrap(lbl.to_string(), font.clone(), Color32::WHITE);
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 26.0, 30.0), Sense::click());
+                            let font = FontId::new(12.5, font_semibold());
+                            let g = ui
+                                .painter()
+                                .layout_no_wrap(lbl.to_string(), font, Color32::WHITE);
+                            let (r, resp) = ui.allocate_exact_size(
+                                Vec2::new(g.size().x + 26.0, 30.0),
+                                Sense::click(),
+                            );
+                            let fg = if active || resp.hovered() {
+                                colors.text_primary
+                            } else {
+                                colors.text_muted
+                            };
                             let ic = Pos2::new(r.left() + 9.0, r.center().y);
                             match id {
-                                "all" => draw_icon(ui.painter(), Rect::from_center_size(ic, Vec2::splat(15.0)), Icon::Globe, if active { colors.text_primary } else { colors.text_muted }),
-                                "yandex" => draw_brand_icon(ui.painter(), Rect::from_center_size(ic, Vec2::splat(15.0)), BrandIcon::YandexMusic),
-                                "spotify" => draw_brand_icon(ui.painter(), Rect::from_center_size(ic, Vec2::splat(15.0)), BrandIcon::Spotify),
-                                "soundcloud" => draw_brand_icon(ui.painter(), Rect::from_center_size(ic, Vec2::new(20.0, 12.0)), BrandIcon::SoundCloud),
+                                "all" => draw_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(ic, Vec2::splat(15.0)),
+                                    Icon::Globe,
+                                    fg,
+                                ),
+                                "yandex" => draw_brand_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(ic, Vec2::splat(15.0)),
+                                    BrandIcon::YandexMusic,
+                                ),
+                                "spotify" => draw_brand_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(ic, Vec2::splat(15.0)),
+                                    BrandIcon::Spotify,
+                                ),
+                                "soundcloud" => draw_brand_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(ic, Vec2::new(20.0, 12.0)),
+                                    BrandIcon::SoundCloud,
+                                ),
                                 _ => {}
                             }
-                            ui.painter().text(
-                                Pos2::new(r.left() + 24.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                lbl,
-                                font,
-                                if active { colors.text_primary } else { colors.text_muted },
+                            ui.painter().galley_with_override_text_color(
+                                Pos2::new(r.left() + 24.0, r.center().y - g.size().y * 0.5),
+                                g,
+                                fg,
                             );
                             if active {
                                 let bar_col = match id {
@@ -160,12 +220,18 @@ pub fn show_wave_modal(
                                     _ => colors.accent,
                                 };
                                 ui.painter().rect_filled(
-                                    Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 2.0), r.right_bottom()),
+                                    Rect::from_min_max(
+                                        Pos2::new(r.left(), r.bottom() - 2.0),
+                                        r.right_bottom(),
+                                    ),
                                     CornerRadius::same(1),
                                     bar_col,
                                 );
                             }
-                            if resp.clicked() {
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
                                 state.wave_settings.source = id.to_string();
                             }
                         }
@@ -178,7 +244,8 @@ pub fn show_wave_modal(
                         for &m in MOODS {
                             let active = state.wave_settings.mood.as_deref() == Some(m);
                             if filter_pill(ui, m, active, colors) {
-                                state.wave_settings.mood = if active { None } else { Some(m.to_string()) };
+                                state.wave_settings.mood =
+                                    if active { None } else { Some(m.to_string()) };
                             }
                         }
                     });
@@ -190,7 +257,8 @@ pub fn show_wave_modal(
                         for &a in ACTIVITIES {
                             let active = state.wave_settings.activity.as_deref() == Some(a);
                             if filter_pill(ui, a, active, colors) {
-                                state.wave_settings.activity = if active { None } else { Some(a.to_string()) };
+                                state.wave_settings.activity =
+                                    if active { None } else { Some(a.to_string()) };
                             }
                         }
                     });
@@ -202,7 +270,8 @@ pub fn show_wave_modal(
                         for &c in CHARACTERS {
                             let active = state.wave_settings.character.as_deref() == Some(c);
                             if filter_pill(ui, c, active, colors) {
-                                state.wave_settings.character = if active { None } else { Some(c.to_string()) };
+                                state.wave_settings.character =
+                                    if active { None } else { Some(c.to_string()) };
                             }
                         }
                     });
@@ -214,7 +283,8 @@ pub fn show_wave_modal(
                         for &g in GENRES {
                             let active = state.wave_settings.genre.as_deref() == Some(g);
                             if filter_pill(ui, g, active, colors) {
-                                state.wave_settings.genre = if active { None } else { Some(g.to_string()) };
+                                state.wave_settings.genre =
+                                    if active { None } else { Some(g.to_string()) };
                             }
                         }
                     });
@@ -227,7 +297,11 @@ pub fn show_wave_modal(
                             let active = state.wave_settings.language.as_deref() == Some(l)
                                 || (l == "Любой" && state.wave_settings.language.is_none());
                             if filter_pill(ui, l, active, colors) {
-                                state.wave_settings.language = if l == "Любой" { None } else { Some(l.to_string()) };
+                                state.wave_settings.language = if l == "Любой" || active {
+                                    None
+                                } else {
+                                    Some(l.to_string())
+                                };
                             }
                         }
                     });
@@ -235,8 +309,10 @@ pub fn show_wave_modal(
                     ui.add_space(14.0);
 
                     // Inset Card: Скрывать ИИ-треки
-                    let (ai_r, ai_resp) =
-                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
+                    let (ai_r, ai_resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 52.0),
+                        Sense::click(),
+                    );
                     ui.painter()
                         .rect_filled(ai_r, RadiusToken::Md.corner(), colors.bg_elevated);
                     ui.painter().rect_stroke(
@@ -245,15 +321,20 @@ pub fn show_wave_modal(
                         Stroke::new(1.0_f32, colors.border),
                         egui::StrokeKind::Inside,
                     );
-                    ui.painter().text(
-                        Pos2::new(ai_r.left() + 16.0, ai_r.top() + 18.0),
+                    let text_clip = Rect::from_min_max(
+                        Pos2::new(ai_r.left() + 16.0, ai_r.top()),
+                        Pos2::new(ai_r.right() - 64.0, ai_r.bottom()),
+                    );
+                    let tp = ui.painter().with_clip_rect(text_clip);
+                    tp.text(
+                        Pos2::new(text_clip.left(), ai_r.top() + 18.0),
                         Align2::LEFT_CENTER,
                         "Скрывать ИИ-треки",
                         FontRole::Card.font_id(),
                         colors.text_primary,
                     );
-                    ui.painter().text(
-                        Pos2::new(ai_r.left() + 16.0, ai_r.top() + 36.0),
+                    tp.text(
+                        Pos2::new(text_clip.left(), ai_r.top() + 36.0),
                         Align2::LEFT_CENTER,
                         "Отсеивать Suno, Udio, ИИ-каверы и сгенерированный нейросетями слоп",
                         FontRole::Micro.font_id(),
@@ -279,9 +360,13 @@ pub fn show_wave_modal(
                         8.0,
                         Color32::WHITE,
                     );
-                    if ai_resp.clicked() {
+                    if ai_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         state.hide_ai_tracks = !state.hide_ai_tracks;
                         backend.set_hide_ai_tracks(state.hide_ai_tracks);
+                        backend.cloud_push_prefs_async(state.frontend_sync_prefs());
                     }
                 });
 
@@ -289,30 +374,43 @@ pub fn show_wave_modal(
 
             // Footer: muted "Сбросить всё" + white "Применить" pill
             inner.horizontal(|ui| {
-                let (_, reset_resp) = ui.allocate_exact_size(Vec2::new(110.0, 36.0), Sense::click());
+                let (_, reset_resp) =
+                    ui.allocate_exact_size(Vec2::new(110.0, 36.0), Sense::click());
                 ui.painter().text(
                     Pos2::new(reset_resp.rect.left(), reset_resp.rect.center().y),
                     Align2::LEFT_CENTER,
                     "Сбросить всё",
                     FontRole::Caption.font_id(),
-                    if reset_resp.hovered() { colors.text_primary } else { colors.text_muted },
+                    if reset_resp.hovered() {
+                        colors.text_primary
+                    } else {
+                        colors.text_muted
+                    },
                 );
-                if reset_resp.clicked() {
+                if reset_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     state.wave_settings.mood = None;
                     state.wave_settings.activity = None;
                     state.wave_settings.character = None;
                     state.wave_settings.genre = None;
                     state.wave_settings.language = None;
                     state.wave_settings.source = "all".to_string();
+                    state.persist_wave_settings(backend);
+                    backend.cloud_push_prefs_async(state.frontend_sync_prefs());
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (ok_r, ok_resp) = ui.allocate_exact_size(Vec2::new(116.0, 36.0), Sense::click());
-                    ui.painter().rect_filled(
-                        ok_r,
-                        CornerRadius::same(10),
-                        colors.contrast_btn_bg,
-                    );
+                    let (ok_r, ok_resp) =
+                        ui.allocate_exact_size(Vec2::new(116.0, 36.0), Sense::click());
+                    let ok_bg = if ok_resp.hovered() {
+                        blend(colors.contrast_btn_bg, Color32::WHITE, 0.12)
+                    } else {
+                        colors.contrast_btn_bg
+                    };
+                    ui.painter()
+                        .rect_filled(ok_r, CornerRadius::same(10), ok_bg);
                     ui.painter().text(
                         ok_r.center(),
                         Align2::CENTER_CENTER,
@@ -320,7 +418,10 @@ pub fn show_wave_modal(
                         FontRole::Card.font_id(),
                         colors.contrast_btn_fg,
                     );
-                    if ok_resp.clicked() {
+                    if ok_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         launch = true;
                     }
                 });

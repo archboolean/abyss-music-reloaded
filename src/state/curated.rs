@@ -134,7 +134,7 @@ pub fn parse_curated_playlists_json(json_str: &str) -> Vec<CuratedPlaylist> {
                         .id
                         .map(|i| i.trim().to_string())
                         .filter(|i| !i.is_empty())
-                        .unwrap_or_else(|| format!("cur-{}-{}", slug, num_id));
+                        .unwrap_or_else(|| format!("cur-{}", num_id));
                     let raw_origin = t.origin_source.unwrap_or_else(|| {
                         if audio_url.starts_with("ym://") {
                             "yandex".to_string()
@@ -303,20 +303,77 @@ pub fn build_daily_mix_seeded(
     curated: &[CuratedPlaylist],
     salt: u64,
 ) -> CuratedPlaylist {
+    let empty_ids = HashSet::new();
+    let empty_meta = HashSet::new();
+    build_daily_mix_filtered(
+        favorites,
+        recent,
+        curated,
+        salt,
+        &empty_ids,
+        &empty_meta,
+        false,
+    )
+}
+
+pub fn build_daily_mix_filtered(
+    favorites: &[TrackItem],
+    recent: &[TrackItem],
+    curated: &[CuratedPlaylist],
+    salt: u64,
+    disliked_ids: &HashSet<String>,
+    disliked_meta: &HashSet<String>,
+    hide_ai: bool,
+) -> CuratedPlaylist {
     let days = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() / 86_400)
         .unwrap_or(0);
     let date_seed = format!("{}:{}", days, salt);
 
+    let is_excluded = |t: &TrackItem| -> bool {
+        if hide_ai && crate::backend::importer::is_ai_track_item(t) {
+            return true;
+        }
+        if !disliked_ids.is_empty() {
+            if disliked_ids.contains(&t.id) {
+                return true;
+            }
+            let norm_id = t.id.trim_start_matches("ym-");
+            if !norm_id.is_empty() && disliked_ids.contains(norm_id) {
+                return true;
+            }
+            if let Some(raw_ym) = t.audio_url.strip_prefix("ym://") {
+                let raw_ym = raw_ym.trim();
+                if !raw_ym.is_empty() && disliked_ids.contains(raw_ym) {
+                    return true;
+                }
+            }
+        }
+        if !disliked_meta.is_empty() {
+            let canonical_key =
+                crate::backend::providers::canonical_wave_meta_key(&t.artist, &t.title);
+            if !canonical_key.is_empty() && disliked_meta.contains(&canonical_key) {
+                return true;
+            }
+            let dedup_key = track_dedup_key(t);
+            if disliked_meta.contains(&dedup_key) {
+                return true;
+            }
+        }
+        false
+    };
+
     let mut familiar_raw: Vec<TrackItem> = Vec::with_capacity(favorites.len() + recent.len());
-    familiar_raw.extend_from_slice(favorites);
-    familiar_raw.extend_from_slice(recent);
+    familiar_raw.extend(favorites.iter().filter(|t| !is_excluded(t)).cloned());
+    familiar_raw.extend(recent.iter().filter(|t| !is_excluded(t)).cloned());
     let familiar_pool = seeded_shuffle(familiar_raw, &format!("fam:{}", date_seed));
 
     let fresh_raw: Vec<TrackItem> = curated
         .iter()
-        .flat_map(|p| p.tracks.iter().cloned())
+        .flat_map(|p| p.tracks.iter())
+        .filter(|t| !is_excluded(t))
+        .cloned()
         .collect();
     let fresh_pool = seeded_shuffle(fresh_raw, &format!("fresh:{}", date_seed));
 
@@ -398,5 +455,89 @@ pub fn bundled_cover_bytes(cover_key: &str) -> &'static [u8] {
         "viral" | "tiktok" => VIRAL_TRENDS_BYTES,
         "night" => NIGHT_VIBE_BYTES,
         _ => WINTER_HITS_BYTES,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curated_track_id_is_deterministic_without_playlist_slug() {
+        let json = r#"{
+            "playlists": [
+                {
+                    "id": "winter",
+                    "title": "Зимний",
+                    "tracks": [
+                        { "artist": "The Weeknd", "title": "Blinding Lights", "durationSeconds": 200 }
+                    ]
+                },
+                {
+                    "id": "charts",
+                    "title": "Чарт и тренды",
+                    "tracks": [
+                        { "artist": "The Weeknd", "title": "Blinding Lights", "durationSeconds": 200 }
+                    ]
+                }
+            ]
+        }"#;
+        let pls = parse_curated_playlists_json(json);
+        assert_eq!(pls.len(), 2);
+        let id1 = &pls[0].tracks[0].id;
+        let id2 = &pls[1].tracks[0].id;
+        assert_eq!(id1, id2);
+        assert!(id1.starts_with("cur-"));
+        assert!(!id1.contains("winter"));
+        assert!(!id1.contains("charts"));
+    }
+
+    #[test]
+    fn build_daily_mix_filtered_excludes_disliked_and_ai_tracks() {
+        let make_track = |id: &str, artist: &str, title: &str| TrackItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: "Test".to_string(),
+            duration_seconds: 180,
+            source_type: "spotify".to_string(),
+            audio_url: format!("sp://track/{}", id),
+            cover_url: None,
+            is_favorite: false,
+            favorited_at: None,
+            artist_id: None,
+            origin_source: Some("spotify".to_string()),
+            is_explicit: false,
+        };
+
+        let favs = vec![
+            make_track("t-ok", "Kavinsky", "Nightcall"),
+            make_track("t-disliked-id", "Daft Punk", "Veridis Quo"),
+            make_track("t-disliked-meta", "Скриптонит", "Положение"),
+            make_track("t-ai", "Suno AI", "AI Cover Song (AI)"),
+        ];
+
+        let mut disliked_ids = HashSet::new();
+        disliked_ids.insert("t-disliked-id".to_string());
+
+        let mut disliked_meta = HashSet::new();
+        disliked_meta.insert(crate::backend::providers::canonical_wave_meta_key(
+            "Скриптонит",
+            "Положение",
+        ));
+
+        let filtered =
+            build_daily_mix_filtered(&favs, &[], &[], 1, &disliked_ids, &disliked_meta, true);
+        let ids: Vec<&str> = filtered.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t-ok"]);
+
+        // With hide_ai = false, AI track is allowed while disliked tracks stay filtered
+        let with_ai =
+            build_daily_mix_filtered(&favs, &[], &[], 1, &disliked_ids, &disliked_meta, false);
+        let ids_with_ai: HashSet<&str> = with_ai.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert!(ids_with_ai.contains("t-ok"));
+        assert!(ids_with_ai.contains("t-ai"));
+        assert!(!ids_with_ai.contains("t-disliked-id"));
+        assert!(!ids_with_ai.contains("t-disliked-meta"));
     }
 }

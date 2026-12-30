@@ -25,7 +25,112 @@ use crate::ui::images::ImageCache;
 use crate::ui::shaders::{paint_ambient_glow_shader, SharedShaders};
 use crate::ui::theme::{blend, with_alpha, AbyssColors};
 
+#[allow(dead_code)]
 pub const INITIAL_RENDER_LIMIT: usize = 40;
+
+/// Split a raw artist credit string into trimmed individual artist tokens.
+/// Splits case-insensitively on `,`, `;`, ` (feat.`, ` (ft.`, ` feat.`, ` ft.`, ` & `, ` × `, ` x `.
+pub fn split_artist_tokens(raw: &str) -> Vec<String> {
+    const DELIMS: &[&str] = &[
+        ",",
+        ";",
+        " (feat.",
+        " (ft.",
+        " feat.",
+        " ft.",
+        " & ",
+        " × ",
+        " x ",
+    ];
+    let mut tokens = Vec::new();
+    let mut start = 0usize;
+    let mut skip_until = 0usize;
+
+    let push_clean = |slice: &str, out: &mut Vec<String>| {
+        let mut t = slice.trim();
+        // Strip unmatched trailing ')' left over from "(feat. Artist B)"
+        while t.ends_with(')') && !t.contains('(') {
+            t = t[..t.len() - 1].trim();
+        }
+        // Strip leading unmatched '(' if any
+        while t.starts_with('(') && !t.contains(')') {
+            t = t[1..].trim();
+        }
+        if !t.is_empty() {
+            out.push(t.to_string());
+        }
+    };
+
+    for (idx, _) in raw.char_indices() {
+        if idx < skip_until {
+            continue;
+        }
+        let rest = &raw[idx..];
+        let mut matched_len = 0usize;
+        for &d in DELIMS {
+            if let Some(prefix) = rest.get(..d.len()) {
+                if prefix.eq_ignore_ascii_case(d) {
+                    matched_len = d.len();
+                    break;
+                }
+            }
+        }
+        if matched_len > 0 {
+            push_clean(&raw[start..idx], &mut tokens);
+            start = idx + matched_len;
+            skip_until = start;
+        }
+    }
+    if start < raw.len() {
+        push_clean(&raw[start..], &mut tokens);
+    }
+    tokens
+}
+
+/// Extract the primary (first) artist name from a credit string.
+pub fn primary_artist(raw: &str) -> String {
+    split_artist_tokens(raw)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| raw.trim().to_string())
+}
+
+/// Normalize an optional entity ID so empty / whitespace-only IDs become `None`.
+pub fn non_empty_id(id: Option<&str>) -> Option<String> {
+    id.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Exact case-insensitive match of `target_artist` against `track_artist` or any of its split tokens.
+/// Prevents substring false positives such as `"Ice"` matching `"Justice"`.
+pub fn matches_artist_name(track_artist: &str, target_artist: &str) -> bool {
+    let target = target_artist.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let target_lc = target.to_lowercase();
+    if track_artist.trim().to_lowercase() == target_lc {
+        return true;
+    }
+    split_artist_tokens(track_artist)
+        .iter()
+        .any(|tok| tok.to_lowercase() == target_lc)
+}
+
+/// Strip Windows-illegal filename characters (`/ \ : * ? " < > |`) and control chars.
+pub fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    if trimmed.is_empty() {
+        "playlist".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 pub fn show_active_view(
     ui: &mut Ui,
@@ -336,7 +441,48 @@ pub fn paint_adaptive_banner(
     );
 }
 
+/// Dynamic-height adaptive tinted hero banner: measures inner wrapped content height so wrapped
+/// action buttons never clip out the bottom at narrow or medium widths.
+pub fn show_adaptive_hero_banner<R>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    min_height: f32,
+    tint: Color32,
+    shaders: &SharedShaders,
+    colors: &AbyssColors,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let avail_w = ui.available_width().max(220.0);
+    let width_bucket = (avail_w / 8.0).round() as i32;
+    let h_key = Id::new("adaptive_hero_h").with(&id_salt).with(width_bucket);
+    let cached_h = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(h_key))
+        .unwrap_or(min_height)
+        .max(min_height);
+
+    let (hdr_r, _) = ui.allocate_exact_size(Vec2::new(avail_w, cached_h), Sense::hover());
+    paint_adaptive_banner(ui, hdr_r, tint, shaders, colors);
+
+    let inner_w = (hdr_r.width() - 44.0).max(120.0);
+    let inner_max = Rect::from_min_size(hdr_r.min + Vec2::splat(22.0), Vec2::new(inner_w, 4000.0));
+    let inner_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(inner_max), |ui| {
+        ui.set_width(inner_w);
+        add_contents(ui)
+    });
+    let measured_h = (inner_resp.response.rect.height() + 44.0).max(min_height);
+    if (measured_h - cached_h).abs() > 1.0 {
+        ui.ctx().data_mut(|d| d.insert_temp(h_key, measured_h));
+        ui.ctx().request_repaint();
+    }
+    if measured_h > hdr_r.height() {
+        ui.add_space(measured_h - hdr_r.height());
+    }
+    inner_resp.inner
+}
+
 /// Standard `+40` «Показать ещё (N)» pagination button
+#[allow(dead_code)]
 pub fn show_load_more_button(ui: &mut Ui, remaining: usize, colors: &AbyssColors) -> bool {
     if remaining == 0 {
         return false;
@@ -504,4 +650,39 @@ pub fn draw_chevron_right(painter: &Painter, rect: Rect, color: Color32) {
     let p = |nx: f32, ny: f32| Pos2::new(rect.left() + nx * rect.width(), rect.top() + ny * rect.height());
     painter.line_segment([p(0.36, 0.22), p(0.66, 0.50)], s);
     painter.line_segment([p(0.66, 0.50), p(0.36, 0.78)], s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_primary_artist_and_matches() {
+        assert_eq!(primary_artist("Juice WRLD feat. Marshmello"), "Juice WRLD");
+        assert_eq!(primary_artist("Artist A, Artist B; Artist C"), "Artist A");
+        assert_eq!(primary_artist("Daft Punk & Pharrell Williams"), "Daft Punk");
+        assert_eq!(primary_artist("Skrillex × Fred again.."), "Skrillex");
+        assert_eq!(primary_artist("Fred again.. x Baby Keem"), "Fred again..");
+        assert_eq!(primary_artist("Artist A (ft. Artist B)"), "Artist A");
+
+        assert!(!matches_artist_name("Justice", "Ice"));
+        assert!(matches_artist_name("Justice, Ice", "Ice"));
+        assert!(matches_artist_name("Ice feat. Guest", "ice"));
+        assert!(matches_artist_name("Guest (Feat. Ice)", "ICE"));
+        assert!(matches_artist_name("Simon & Garfunkel", "Simon & Garfunkel"));
+        assert!(!matches_artist_name("Artist", ""));
+    }
+
+    #[test]
+    fn test_non_empty_id_and_sanitize_filename() {
+        assert_eq!(non_empty_id(None), None);
+        assert_eq!(non_empty_id(Some("")), None);
+        assert_eq!(non_empty_id(Some("   \t ")), None);
+        assert_eq!(non_empty_id(Some(" 12345 ")), Some("12345".to_string()));
+
+        assert_eq!(sanitize_filename("My: Mix / 2026*?\"<>|"), "My Mix  2026");
+        assert_eq!(sanitize_filename("..."), "playlist");
+        assert_eq!(sanitize_filename("   "), "playlist");
+        assert_eq!(sanitize_filename("Lo-Fi Beats."), "Lo-Fi Beats");
+    }
 }

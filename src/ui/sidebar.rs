@@ -6,7 +6,9 @@ use egui::{
 use crate::backend::Backend;
 use crate::events::ToastKind;
 use crate::state::{ActiveOverlay, AppState, NavTab, SettingsTab};
-use crate::ui::design_system::{BorderKind, MotionPreset, MotionSpec, RadiusToken, ScrollKind};
+use crate::ui::design_system::{
+    font_extrabold, font_semibold, BorderKind, MotionPreset, MotionSpec, RadiusToken, ScrollKind,
+};
 use crate::ui::icons::{draw_brand_icon, draw_icon, BrandIcon, Icon};
 use crate::ui::shaders::{paint_glass_surface, SharedShaders};
 use crate::ui::theme::{blend, cover_gradient_colors, with_alpha, AbyssColors};
@@ -51,6 +53,7 @@ fn draw_pencil_glyph(painter: &Painter, rect: Rect, color: Color32) {
 
 /// Animated traveling shimmer LayoutJob for `ABYSS` brand title
 pub fn build_abyss_shimmer_job(font_id: FontId, time: f32, colors: &AbyssColors) -> LayoutJob {
+    const LETTERS: [&str; 5] = ["A", "B", "Y", "S", "S"];
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let base = if colors.is_light {
@@ -64,16 +67,13 @@ pub fn build_abyss_shimmer_job(font_id: FontId, time: f32, colors: &AbyssColors)
         Color32::WHITE
     };
 
-    let chars = ['A', 'B', 'Y', 'S', 'S'];
     let wave_pos = (time * 1.35).rem_euclid(4.2) - 0.8;
-    for (i, ch) in chars.iter().enumerate() {
+    for (i, letter) in LETTERS.iter().enumerate() {
         let dist = (i as f32 * 0.55 - wave_pos).abs();
         let glow = (1.0 - (dist / 0.95).clamp(0.0, 1.0)).powi(2);
         let col = blend(base, highlight, glow * 0.72);
-        let mut s = String::with_capacity(4);
-        s.push(*ch);
         job.append(
-            &s,
+            letter,
             0.0,
             TextFormat {
                 font_id: font_id.clone(),
@@ -185,11 +185,7 @@ pub fn show_mobile_top_bar(
         ui.add_space(4.0);
 
         // Shimmering ABYSS brand button
-        let job = build_abyss_shimmer_job(
-            FontId::new(19.0, egui::FontFamily::Name("extrabold".into())),
-            time,
-            colors,
-        );
+        let job = build_abyss_shimmer_job(FontId::new(19.0, font_extrabold()), time, colors);
         let galley = ui.fonts(|f| f.layout_job(job));
         let (br_r, br_resp) =
             ui.allocate_exact_size(Vec2::new(galley.size().x + 8.0, 32.0), Sense::click());
@@ -253,7 +249,7 @@ pub fn show_mobile_top_bar(
                     },
                 );
                 if let Some(cnt) = badge.filter(|&c| c > 0) {
-                    let bc = Pos2::new(r.right() - 4.0, r.top() + 4.0);
+                    let bc = Pos2::new(r.right() - 6.0, r.top() + 7.5);
                     ui.painter().circle_filled(bc, 7.5, colors.accent);
                     ui.painter().text(
                         bc,
@@ -422,11 +418,7 @@ pub fn show_sidebar(
     );
 
     let time = ui.ctx().input(|i| i.time) as f32;
-    let shimmer_job = build_abyss_shimmer_job(
-        FontId::new(26.0, egui::FontFamily::Name("extrabold".into())),
-        time,
-        colors,
-    );
+    let shimmer_job = build_abyss_shimmer_job(FontId::new(26.0, font_extrabold()), time, colors);
     let galley = ui.fonts(|f| f.layout_job(shimmer_job));
     ui.painter().galley(
         Pos2::new(
@@ -528,14 +520,6 @@ pub fn show_sidebar(
     );
     ui.add_space(4.0);
 
-    let settings_tip = if state.yandex_authorized {
-        format!(
-            "Настройки • {}",
-            format_account_short(state.yandex_account_name.as_deref())
-        )
-    } else {
-        "Настройки: аккаунт и темы".to_string()
-    };
     let settings_clicked = nav_pill(
         ui,
         "settings",
@@ -549,7 +533,6 @@ pub fn show_sidebar(
         state.settings_tab = SettingsTab::Account;
         state.toggle_overlay(ActiveOverlay::Settings);
     }
-    let _ = settings_tip;
 
     ui.add_space(16.0);
 
@@ -579,12 +562,13 @@ pub fn show_sidebar(
                 let name = format!("Плейлист #{}", state.playlists.len() + 1);
                 if let Ok(pl) = backend.create_playlist(&id, &name) {
                     state.playlists.push(pl.clone());
+                    state.library_version = state.library_version.wrapping_add(1);
                     state.navigate(NavTab::Playlist(pl.id), backend);
                     state.push_toast(ToastKind::Success, format!("Создан плейлист «{}»", name));
                 }
             }
 
-            // Scan local folder
+            // Scan local folder (run blocking file picker off the UI thread!)
             let (r2, resp2) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
             draw_icon(
                 ui.painter(),
@@ -600,12 +584,15 @@ pub fn show_sidebar(
                 .on_hover_text("Добавить папку с музыкой")
                 .clicked()
             {
-                if let Some(folder) = rfd::FileDialog::new()
-                    .set_title("Выберите папку с музыкой")
-                    .pick_folder()
-                {
-                    backend.scan_folder_async(folder.to_string_lossy().to_string());
-                }
+                let backend_clone = backend.clone();
+                std::thread::spawn(move || {
+                    if let Some(folder) = rfd::FileDialog::new()
+                        .set_title("Выберите папку с музыкой")
+                        .pick_folder()
+                    {
+                        backend_clone.scan_folder_async(folder.to_string_lossy().to_string());
+                    }
+                });
             }
 
             // Import external playlists
@@ -644,264 +631,330 @@ pub fn show_sidebar(
     ui.add_space(4.0);
 
     // User Playlists (double-click inline rename + hover Share / Rename / Delete buttons!)
+    enum SidebarPlaylistAction {
+        Navigate(String),
+        StartRename {
+            id: String,
+            name: String,
+        },
+        CommitRename {
+            id: String,
+            old_name: String,
+            new_name: String,
+        },
+        CancelRename,
+        Share {
+            id: String,
+            name: String,
+        },
+        Delete(String),
+    }
+
     let avail_h = (ui.available_height() - 138.0).max(60.0);
     let focus_tag_id = Id::new("sidebar_rename_focused_pl");
     let focused_pl: Option<String> = ui.ctx().data_mut(|d| d.get_temp(focus_tag_id));
+    let mut playlist_action: Option<SidebarPlaylistAction> = None;
 
-    ScrollKind::VerticalClean
-        .area("sidebar_playlists")
-        .max_height(avail_h)
-        .show(ui, |ui| {
-            let playlists = state.playlists.clone();
-            for pl in playlists {
-                let is_active = state.active_tab == NavTab::Playlist(pl.id.clone());
-                let is_editing = state.renaming_playlist_id.as_deref() == Some(pl.id.as_str());
+    {
+        let playlists = &state.playlists;
+        let active_tab = &state.active_tab;
+        let renaming_id = state.renaming_playlist_id.as_deref();
+        let renaming_name = &mut state.renaming_playlist_name;
 
-                let (rect, resp) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 44.0),
-                    if is_editing {
-                        Sense::hover()
-                    } else {
-                        Sense::click()
-                    },
-                );
+        ScrollKind::VerticalClean
+            .area("sidebar_playlists")
+            .max_height(avail_h)
+            .show(ui, |ui| {
+                for pl in playlists {
+                    let is_active = matches!(active_tab, NavTab::Playlist(pid) if pid == &pl.id);
+                    let is_editing = renaming_id == Some(pl.id.as_str());
 
-                let pointer_in_row = ui
-                    .ctx()
-                    .input(|i| i.pointer.hover_pos())
-                    .map_or(false, |pos| rect.contains(pos));
-                let ht = MotionSpec::animate_bool(
-                    ui,
-                    Id::new("pl_row").with(&pl.id),
-                    pointer_in_row || is_editing,
-                    MotionPreset::InteractivePress,
-                );
-
-                if is_active || is_editing {
-                    ui.painter()
-                        .rect_filled(rect, RadiusToken::Sm.corner(), colors.bg_elevated);
-                    ui.painter().rect_stroke(
-                        rect,
-                        RadiusToken::Sm.corner(),
-                        Stroke::new(
-                            1.0_f32,
-                            if is_editing {
-                                colors.accent
-                            } else {
-                                colors.border_hover
-                            },
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                } else if ht > 0.01 {
-                    ui.painter().rect_filled(
-                        rect,
-                        RadiusToken::Sm.corner(),
-                        with_alpha(
-                            colors.bg_hover,
-                            (colors.bg_hover.a() as f32 * ht * 1.3).min(255.0) as u8,
-                        ),
-                    );
-                }
-
-                // 32x32 rounded-lg cover tile
-                let (c1, _) = cover_gradient_colors(&pl.name);
-                let cov_r = Rect::from_min_size(
-                    Pos2::new(rect.left() + 6.0, rect.top() + 6.0),
-                    Vec2::splat(32.0),
-                );
-                ui.painter()
-                    .rect_filled(cov_r, CornerRadius::same(8), c1);
-                draw_icon(
-                    ui.painter(),
-                    cov_r.shrink(8.0),
-                    Icon::Music,
-                    with_alpha(Color32::WHITE, 190),
-                );
-
-                if is_editing {
-                    let edit_rect = Rect::from_min_max(
-                        Pos2::new(rect.left() + 44.0, rect.center().y - 13.0),
-                        Pos2::new(rect.right() - 8.0, rect.center().y + 13.0),
-                    );
-                    let mut edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
-                    let edit_resp = edit_ui.add_sized(
-                        edit_rect.size(),
-                        egui::TextEdit::singleline(&mut state.renaming_playlist_name)
-                            .font(FontId::new(13.0, egui::FontFamily::Name("semibold".into()))),
-                    );
-
-                    if focused_pl.as_deref() != Some(pl.id.as_str()) {
-                        edit_resp.request_focus();
-                        ui.ctx()
-                            .data_mut(|d| d.insert_temp(focus_tag_id, pl.id.clone()));
-                    }
-
-                    let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
-                    let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
-
-                    if esc_pressed {
-                        state.renaming_playlist_id = None;
-                        state.renaming_playlist_name.clear();
-                        ui.ctx().data_mut(|d| d.remove::<String>(focus_tag_id));
-                    } else if enter_pressed || (edit_resp.lost_focus() && focused_pl.as_deref() == Some(pl.id.as_str())) {
-                        let trimmed = state.renaming_playlist_name.trim().to_string();
-                        if !trimmed.is_empty() && trimmed != pl.name {
-                            if backend.rename_playlist(&pl.id, &trimmed).is_ok() {
-                                if let Some(target) =
-                                    state.playlists.iter_mut().find(|p| p.id == pl.id)
-                                {
-                                    target.name = trimmed;
-                                }
-                            }
-                        }
-                        state.renaming_playlist_id = None;
-                        state.renaming_playlist_name.clear();
-                        ui.ctx().data_mut(|d| d.remove::<String>(focus_tag_id));
-                    }
-                    continue;
-                }
-
-                // Hover action buttons: Share | Rename | Delete
-                let mut action_consumed = false;
-                let right_reserve = if pointer_in_row { 74.0 } else { 8.0 };
-
-                if pointer_in_row {
-                    let cy = rect.center().y;
-                    let del_r = Rect::from_center_size(
-                        Pos2::new(rect.right() - 14.0, cy),
-                        Vec2::splat(22.0),
-                    );
-                    let ren_r = Rect::from_center_size(
-                        Pos2::new(rect.right() - 37.0, cy),
-                        Vec2::splat(22.0),
-                    );
-                    let shr_r = Rect::from_center_size(
-                        Pos2::new(rect.right() - 60.0, cy),
-                        Vec2::splat(22.0),
-                    );
-
-                    let shr_resp =
-                        ui.interact(shr_r, Id::new("pl_shr").with(&pl.id), Sense::click());
-                    if shr_resp.hovered() {
-                        ui.painter()
-                            .rect_filled(shr_r, CornerRadius::same(6), colors.bg_hover);
-                    }
-                    draw_icon(
-                        ui.painter(),
-                        shr_r.shrink(4.5),
-                        Icon::Share,
-                        if shr_resp.hovered() {
-                            colors.accent
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 44.0),
+                        if is_editing {
+                            Sense::hover()
                         } else {
-                            colors.text_secondary
+                            Sense::click()
                         },
                     );
-                    if shr_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Поделиться ссылкой")
-                        .clicked()
-                    {
-                        action_consumed = true;
-                        let tracks = state
-                            .playlist_tracks_cache
-                            .get(&pl.id)
-                            .cloned()
-                            .unwrap_or_else(|| {
-                                let conn =
-                                    backend.db.lock().unwrap_or_else(|e| e.into_inner());
-                                crate::backend::db::get_playlist_tracks(&conn, &pl.id)
-                                    .unwrap_or_default()
-                            });
-                        state.share_playlist_to_clipboard(pl.name.clone(), tracks, backend);
+
+                    let pointer_in_row = ui
+                        .ctx()
+                        .input(|i| i.pointer.hover_pos())
+                        .map_or(false, |pos| rect.contains(pos));
+                    let ht = MotionSpec::animate_bool(
+                        ui,
+                        Id::new("pl_row").with(&pl.id),
+                        pointer_in_row || is_editing,
+                        MotionPreset::InteractivePress,
+                    );
+
+                    if is_active || is_editing {
+                        ui.painter().rect_filled(
+                            rect,
+                            RadiusToken::Sm.corner(),
+                            colors.bg_elevated,
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            RadiusToken::Sm.corner(),
+                            Stroke::new(
+                                1.0_f32,
+                                if is_editing {
+                                    colors.accent
+                                } else {
+                                    colors.border_hover
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if ht > 0.01 {
+                        ui.painter().rect_filled(
+                            rect,
+                            RadiusToken::Sm.corner(),
+                            with_alpha(
+                                colors.bg_hover,
+                                (colors.bg_hover.a() as f32 * ht * 1.3).min(255.0) as u8,
+                            ),
+                        );
                     }
 
-                    let ren_resp =
-                        ui.interact(ren_r, Id::new("pl_ren").with(&pl.id), Sense::click());
-                    if ren_resp.hovered() {
-                        ui.painter()
-                            .rect_filled(ren_r, CornerRadius::same(6), colors.bg_hover);
-                    }
-                    draw_pencil_glyph(
+                    // 32x32 rounded-lg cover tile
+                    let (c1, _) = cover_gradient_colors(&pl.name);
+                    let cov_r = Rect::from_min_size(
+                        Pos2::new(rect.left() + 6.0, rect.top() + 6.0),
+                        Vec2::splat(32.0),
+                    );
+                    ui.painter()
+                        .rect_filled(cov_r, CornerRadius::same(8), c1);
+                    draw_icon(
                         ui.painter(),
-                        ren_r.shrink(4.5),
+                        cov_r.shrink(8.0),
+                        Icon::Music,
+                        with_alpha(Color32::WHITE, 190),
+                    );
+
+                    if is_editing {
+                        let edit_rect = Rect::from_min_max(
+                            Pos2::new(rect.left() + 44.0, rect.center().y - 13.0),
+                            Pos2::new(rect.right() - 8.0, rect.center().y + 13.0),
+                        );
+                        let mut edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
+                        let edit_resp = edit_ui.add_sized(
+                            edit_rect.size(),
+                            egui::TextEdit::singleline(renaming_name)
+                                .font(FontId::new(13.0, font_semibold())),
+                        );
+
+                        if focused_pl.as_deref() != Some(pl.id.as_str()) {
+                            edit_resp.request_focus();
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(focus_tag_id, pl.id.clone()));
+                        }
+
+                        let esc_pressed = ui.input(|i| i.key_pressed(Key::Escape));
+                        let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+
+                        if esc_pressed {
+                            playlist_action = Some(SidebarPlaylistAction::CancelRename);
+                        } else if enter_pressed
+                            || (edit_resp.lost_focus()
+                                && focused_pl.as_deref() == Some(pl.id.as_str()))
+                        {
+                            playlist_action = Some(SidebarPlaylistAction::CommitRename {
+                                id: pl.id.clone(),
+                                old_name: pl.name.clone(),
+                                new_name: renaming_name.clone(),
+                            });
+                        }
+                        continue;
+                    }
+
+                    // Hover action buttons: Share | Rename | Delete
+                    let mut action_consumed = false;
+                    let right_reserve = if pointer_in_row { 74.0 } else { 8.0 };
+
+                    if pointer_in_row {
+                        let cy = rect.center().y;
+                        let del_r = Rect::from_center_size(
+                            Pos2::new(rect.right() - 14.0, cy),
+                            Vec2::splat(22.0),
+                        );
+                        let ren_r = Rect::from_center_size(
+                            Pos2::new(rect.right() - 37.0, cy),
+                            Vec2::splat(22.0),
+                        );
+                        let shr_r = Rect::from_center_size(
+                            Pos2::new(rect.right() - 60.0, cy),
+                            Vec2::splat(22.0),
+                        );
+
+                        let shr_resp =
+                            ui.interact(shr_r, Id::new("pl_shr").with(&pl.id), Sense::click());
+                        if shr_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(shr_r, CornerRadius::same(6), colors.bg_hover);
+                        }
+                        draw_icon(
+                            ui.painter(),
+                            shr_r.shrink(4.5),
+                            Icon::Share,
+                            if shr_resp.hovered() {
+                                colors.accent
+                            } else {
+                                colors.text_secondary
+                            },
+                        );
+                        if shr_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Поделиться ссылкой")
+                            .clicked()
+                        {
+                            action_consumed = true;
+                            playlist_action = Some(SidebarPlaylistAction::Share {
+                                id: pl.id.clone(),
+                                name: pl.name.clone(),
+                            });
+                        }
+
+                        let ren_resp =
+                            ui.interact(ren_r, Id::new("pl_ren").with(&pl.id), Sense::click());
                         if ren_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(ren_r, CornerRadius::same(6), colors.bg_hover);
+                        }
+                        draw_pencil_glyph(
+                            ui.painter(),
+                            ren_r.shrink(4.5),
+                            if ren_resp.hovered() {
+                                colors.text_primary
+                            } else {
+                                colors.text_secondary
+                            },
+                        );
+                        if ren_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Переименовать")
+                            .clicked()
+                        {
+                            action_consumed = true;
+                            playlist_action = Some(SidebarPlaylistAction::StartRename {
+                                id: pl.id.clone(),
+                                name: pl.name.clone(),
+                            });
+                        }
+
+                        let del_resp =
+                            ui.interact(del_r, Id::new("pl_del").with(&pl.id), Sense::click());
+                        if del_resp.hovered() {
+                            ui.painter().rect_filled(
+                                del_r,
+                                CornerRadius::same(6),
+                                with_alpha(colors.danger, 34),
+                            );
+                        }
+                        draw_icon(
+                            ui.painter(),
+                            del_r.shrink(4.5),
+                            Icon::Trash,
+                            if del_resp.hovered() {
+                                colors.danger
+                            } else {
+                                colors.text_secondary
+                            },
+                        );
+                        if del_resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Удалить плейлист")
+                            .clicked()
+                        {
+                            action_consumed = true;
+                            playlist_action = Some(SidebarPlaylistAction::Delete(pl.id.clone()));
+                        }
+                    }
+
+                    // Strictly clip playlist title inside sidebar row
+                    let clip_r = Rect::from_min_max(
+                        Pos2::new(rect.left() + 48.0, rect.top()),
+                        Pos2::new(
+                            (rect.right() - right_reserve).max(rect.left() + 56.0),
+                            rect.bottom(),
+                        ),
+                    );
+                    ui.painter().with_clip_rect(clip_r).text(
+                        Pos2::new(clip_r.left(), rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &pl.name,
+                        FontId::new(13.0, font_semibold()),
+                        if is_active {
                             colors.text_primary
                         } else {
                             colors.text_secondary
                         },
                     );
-                    if ren_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Переименовать")
-                        .clicked()
-                    {
-                        action_consumed = true;
-                        ui.ctx().data_mut(|d| d.remove::<String>(focus_tag_id));
-                        state.renaming_playlist_id = Some(pl.id.clone());
-                        state.renaming_playlist_name = pl.name.clone();
-                    }
 
-                    let del_resp =
-                        ui.interact(del_r, Id::new("pl_del").with(&pl.id), Sense::click());
-                    if del_resp.hovered() {
-                        ui.painter().rect_filled(
-                            del_r,
-                            CornerRadius::same(6),
-                            with_alpha(colors.danger, 34),
-                        );
-                    }
-                    draw_icon(
-                        ui.painter(),
-                        del_r.shrink(4.5),
-                        Icon::Trash,
-                        if del_resp.hovered() {
-                            colors.danger
-                        } else {
-                            colors.text_secondary
-                        },
-                    );
-                    if del_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Удалить плейлист")
-                        .clicked()
-                    {
-                        action_consumed = true;
-                        state.delete_playlist_with_undo(&pl.id, backend);
+                    if !action_consumed {
+                        if resp.double_clicked() {
+                            playlist_action = Some(SidebarPlaylistAction::StartRename {
+                                id: pl.id.clone(),
+                                name: pl.name.clone(),
+                            });
+                        } else if resp.clicked() {
+                            playlist_action = Some(SidebarPlaylistAction::Navigate(pl.id.clone()));
+                        }
                     }
                 }
+            });
+    }
 
-                // Strictly clip playlist title inside sidebar row
-                let clip_r = Rect::from_min_max(
-                    Pos2::new(rect.left() + 48.0, rect.top()),
-                    Pos2::new(
-                        (rect.right() - right_reserve).max(rect.left() + 56.0),
-                        rect.bottom(),
-                    ),
-                );
-                ui.painter().with_clip_rect(clip_r).text(
-                    Pos2::new(clip_r.left(), rect.center().y),
-                    Align2::LEFT_CENTER,
-                    &pl.name,
-                    FontId::new(13.0, egui::FontFamily::Name("semibold".into())),
-                    if is_active {
-                        colors.text_primary
-                    } else {
-                        colors.text_secondary
-                    },
-                );
-
-                if !action_consumed {
-                    if resp.double_clicked() {
-                        ui.ctx().data_mut(|d| d.remove::<String>(focus_tag_id));
-                        state.renaming_playlist_id = Some(pl.id.clone());
-                        state.renaming_playlist_name = pl.name.clone();
-                    } else if resp.clicked() {
-                        state.navigate(NavTab::Playlist(pl.id.clone()), backend);
-                    }
-                }
+    if let Some(action) = playlist_action {
+        match action {
+            SidebarPlaylistAction::Navigate(id) => {
+                state.navigate(NavTab::Playlist(id), backend);
             }
-        });
+            SidebarPlaylistAction::StartRename { id, name } => {
+                ui.ctx().data_mut(|d| d.remove::<String>(focus_tag_id));
+                state.renaming_playlist_id = Some(id);
+                state.renaming_playlist_name = name;
+            }
+            SidebarPlaylistAction::CommitRename {
+                id,
+                old_name,
+                new_name,
+            } => {
+                let trimmed = new_name.trim().to_string();
+                if !trimmed.is_empty() && trimmed != old_name {
+                    if backend.rename_playlist(&id, &trimmed).is_ok() {
+                        if let Some(target) = state.playlists.iter_mut().find(|p| p.id == id) {
+                            target.name = trimmed;
+                        }
+                    }
+                }
+                state.renaming_playlist_id = None;
+                state.renaming_playlist_name.clear();
+                ui.ctx().data_mut(|d| d.remove::<String>(focus_tag_id));
+            }
+            SidebarPlaylistAction::CancelRename => {
+                state.renaming_playlist_id = None;
+                state.renaming_playlist_name.clear();
+                ui.ctx().data_mut(|d| d.remove::<String>(focus_tag_id));
+            }
+            SidebarPlaylistAction::Share { id, name } => {
+                let tracks = state
+                    .playlist_tracks_cache
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let conn = backend.db.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::backend::db::get_playlist_tracks(&conn, &id).unwrap_or_default()
+                    });
+                state.share_playlist_to_clipboard(name, tracks, backend);
+            }
+            SidebarPlaylistAction::Delete(id) => {
+                state.delete_playlist_with_undo(&id, backend);
+            }
+        }
+    }
 
     // Bottom Telegram credits pinned above floating dock (`@DX9D3D` and `@ArtemkaLipetsk` clickable links!)
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {

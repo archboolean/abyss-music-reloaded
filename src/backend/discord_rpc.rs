@@ -256,10 +256,10 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
 
 fn pad_min_discord_len(s: &str) -> String {
     let trimmed = s.trim();
-    if trimmed.chars().count() < 2 {
-        format!("{}\u{200B}", trimmed)
-    } else {
-        trimmed.to_string()
+    match trimmed.chars().count() {
+        0 => "\u{200B}\u{200B}".to_string(),
+        1 => format!("{}\u{200B}", trimmed),
+        _ => trimmed.to_string(),
     }
 }
 
@@ -318,22 +318,106 @@ fn write_frame(stream: &mut IpcStream, op: u32, payload: &Value) -> Result<(), S
     stream.flush().map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
+fn wait_pipe_readable(stream: &IpcStream, deadline: std::time::Instant) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn PeekNamedPipe(
+            h_named_pipe: *mut std::ffi::c_void,
+            lp_buffer: *mut std::ffi::c_void,
+            n_buffer_size: u32,
+            lp_bytes_read: *mut u32,
+            lp_total_bytes_avail: *mut u32,
+            lp_bytes_left_this_message: *mut u32,
+        ) -> i32;
+    }
+
+    let handle = stream.as_raw_handle();
+    loop {
+        let mut avail: u32 = 0;
+        let ok = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err("Discord IPC pipe closed".to_string());
+        }
+        if avail > 0 {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("Discord IPC read timeout".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn read_exact_bounded(
+    stream: &mut IpcStream,
+    buf: &mut [u8],
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            wait_pipe_readable(stream, deadline)?;
+            let n = stream.read(&mut buf[offset..]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("Discord IPC unexpected EOF".to_string());
+            }
+            offset += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = timeout;
+        stream.read_exact(buf).map_err(|e| e.to_string())
+    }
+}
+
 fn read_frame(stream: &mut IpcStream) -> Result<(u32, Value), String> {
-    let mut header = [0u8; 8];
-    stream.read_exact(&mut header).map_err(|e| e.to_string())?;
-    let op = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-    let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-    if len > 1024 * 1024 {
-        return Err("Discord IPC frame too large".to_string());
+    let read_timeout = std::time::Duration::from_secs(4);
+    for _ in 0..8 {
+        let mut header = [0u8; 8];
+        read_exact_bounded(stream, &mut header, read_timeout)?;
+        let op = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if len > 1024 * 1024 {
+            return Err("Discord IPC frame too large".to_string());
+        }
+        let mut body = vec![0u8; len];
+        if len > 0 {
+            read_exact_bounded(stream, &mut body, read_timeout)?;
+        }
+        if op == 2 {
+            return Err("Discord IPC closed connection".to_string());
+        }
+        if op == 3 {
+            // PING -> reply PONG (op == 4) with the same payload
+            let mut pong = Vec::with_capacity(8 + body.len());
+            pong.extend_from_slice(&4u32.to_le_bytes());
+            pong.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            pong.extend_from_slice(&body);
+            stream.write_all(&pong).map_err(|e| e.to_string())?;
+            stream.flush().map_err(|e| e.to_string())?;
+            continue;
+        }
+        let val: Value = serde_json::from_slice(&body)
+            .map_err(|e| format!("Discord IPC invalid JSON: {}", e))?;
+        return Ok((op, val));
     }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).map_err(|e| e.to_string())?;
-    if op == 2 {
-        return Err("Discord IPC closed connection".to_string());
-    }
-    let val: Value = serde_json::from_slice(&body)
-        .map_err(|e| format!("Discord IPC invalid JSON: {}", e))?;
-    Ok((op, val))
+    Err("Discord IPC: слишком много PING без ответа".to_string())
 }
 
 impl DiscordRpcClient {

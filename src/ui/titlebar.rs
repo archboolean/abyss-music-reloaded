@@ -2,7 +2,8 @@ use egui::{Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Ui, 
 
 use crate::backend::Backend;
 use crate::state::AppState;
-use crate::ui::icons::Icon;
+use crate::ui::design_system::{font_semibold, MotionPreset, MotionSpec};
+use crate::ui::icons::{draw_icon, Icon};
 use crate::ui::images::ImageCache;
 use crate::ui::theme::{with_alpha, AbyssColors};
 use crate::ui::widgets::icon_button;
@@ -41,12 +42,9 @@ pub fn show_titlebar(
         // Small rounded app logo (18x18) first — clean titlebar left anchor
         let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
         if let Some(tex) = images.get_app_icon_variant(ui.ctx(), &state.app_icon_id) {
-            ui.painter().image(
-                tex.id(),
-                logo_r,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            egui::Image::new((tex.id(), logo_r.size()))
+                .corner_radius(CornerRadius::same(4))
+                .paint_at(ui, logo_r);
         } else {
             ui.painter()
                 .rect_filled(logo_r, CornerRadius::same(4), colors.accent);
@@ -55,7 +53,7 @@ pub fn show_titlebar(
         ui.add_space(5.0);
         ui.label(
             egui::RichText::new("Abyss Music")
-                .font(FontId::new(12.0, egui::FontFamily::Name("semibold".into())))
+                .font(FontId::new(12.0, font_semibold()))
                 .color(colors.text_secondary),
         );
 
@@ -78,30 +76,48 @@ pub fn show_titlebar(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(6.0);
 
-            if icon_button(
+            let (close_r, close_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+            let close_hover_t = MotionSpec::animate_bool(
                 ui,
+                close_resp.id,
+                close_resp.hovered(),
+                MotionPreset::InteractivePress,
+            );
+            if close_hover_t > 0.01 {
+                let bg = with_alpha(colors.danger, (220.0 * close_hover_t) as u8);
+                ui.painter()
+                    .rect_filled(close_r, CornerRadius::same(14), bg);
+            }
+            let close_icon_color = if close_resp.hovered() {
+                Color32::WHITE
+            } else {
+                colors.text_secondary
+            };
+            draw_icon(
+                ui.painter(),
+                close_r.shrink(28.0 * 0.23),
                 Icon::Close,
-                28.0,
-                colors.text_secondary,
-                with_alpha(colors.danger, 220),
-                "Свернуть в трей",
-            )
-            .clicked()
+                close_icon_color,
+            );
+            if close_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Свернуть в трей")
+                .clicked()
             {
-                ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
+                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
             }
 
+            let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
             if icon_button(
                 ui,
                 Icon::Maximize,
                 28.0,
                 colors.text_secondary,
                 colors.bg_hover,
-                "Развернуть",
+                if maximized { "Восстановить" } else { "Развернуть" },
             )
             .clicked()
             {
-                let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
                 ui.ctx()
                     .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             }

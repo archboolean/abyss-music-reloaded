@@ -1,10 +1,22 @@
-use egui::{Color32, CornerRadius, FontId, Id, Sense, Vec2};
+use std::collections::HashSet;
 
+use egui::{Color32, CornerRadius, FontId, Id, Pos2, Sense, Vec2};
+
+use crate::backend::models::TrackItem;
 use crate::backend::Backend;
 use crate::state::{ActiveOverlay, AppState, NavTab};
 use crate::ui::design_system::{BorderKind, FontRole, MotionSpec, RadiusToken, ScrollKind};
 use crate::ui::shaders::{paint_glass_surface, SharedShaders};
 use crate::ui::theme::AbyssColors;
+
+const COMMAND_ACTIONS: [(&str, &str); 6] = [
+    ("Включить Мою волну", "wave"),
+    ("Открыть Эквалайзер", "eq"),
+    ("Открыть Настройки", "settings"),
+    ("Открыть Комнату прослушивания", "room"),
+    ("Перейти в Мне нравится", "favs"),
+    ("Перейти в Статистику", "stats"),
+];
 
 /// Frameless GPU Glass Command Palette (`Ctrl+K`)
 pub fn show_command_palette(
@@ -14,44 +26,64 @@ pub fn show_command_palette(
     shaders: &SharedShaders,
     colors: &AbyssColors,
 ) {
-    let raw = ctx.animate_bool_with_time(
-        Id::new("cmd_palette_anim"),
-        state.active_overlay.is_command_palette(),
-        MotionSpec::FAST_SEC,
-    );
+    let is_open = state.active_overlay.is_command_palette();
+    let raw = ctx.animate_bool_with_time(Id::new("cmd_palette_anim"), is_open, MotionSpec::FAST_SEC);
+    if raw > 0.001 && raw < 0.999 {
+        ctx.request_repaint();
+    }
     let anim = MotionSpec::ease_standard(raw);
     if anim <= 0.01 {
         return;
     }
 
     let screen = ctx.screen_rect();
+    let top_y = screen.top() + 34.0;
+    let backdrop_size = Vec2::new(screen.width(), (screen.height() - 34.0).max(100.0));
+
     egui::Area::new(Id::new("cmd_backdrop"))
         .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
+        .constrain(false)
+        .fade_in(false)
+        .fixed_pos(Pos2::new(screen.left(), top_y))
+        .default_size(backdrop_size)
         .show(ctx, |ui| {
-            let (bg_r, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.ctx().move_to_top(ui.layer_id());
+            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
             ui.painter().rect_filled(
                 bg_r,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (145.0 * anim) as u8),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (145.0 * anim).round() as u8),
             );
             if bg_resp.clicked() {
                 state.close_all_overlays();
             }
         });
 
-    let card_size = Vec2::new(540.0_f32.min(screen.width() - 40.0), 380.0);
-    let card_pos = egui::Pos2::new(
-        screen.center().x - card_size.x * 0.5,
-        screen.top() + 82.0 + (1.0 - anim) * 12.0,
+    let card_size = Vec2::new(
+        540.0_f32.min(screen.width() - 40.0),
+        380.0_f32.min((screen.height() - 104.0).max(200.0)),
     );
-    let mut close_now = false;
+    let card_pos = Pos2::new(
+        screen.center().x - card_size.x * 0.5,
+        (top_y + 48.0).min(screen.bottom() - card_size.y - 12.0).max(top_y + 8.0)
+            + (1.0 - anim) * 12.0,
+    );
+
+    let mut exec_action: Option<&'static str> = None;
+    let mut play_track: Option<TrackItem> = None;
+    let mut run_search = false;
 
     egui::Area::new(Id::new("abyss_cmd_palette_card"))
-        .order(egui::Order::Tooltip)
+        .order(egui::Order::Foreground)
+        .constrain(false)
+        .fade_in(false)
         .fixed_pos(card_pos)
+        .default_size(card_size)
         .show(ctx, |ui| {
-            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::hover());
+            ui.ctx().move_to_top(ui.layer_id());
+            ui.multiply_opacity(anim);
+
+            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::click());
             paint_glass_surface(
                 ui.painter(),
                 card_r,
@@ -68,84 +100,104 @@ pub fn show_command_palette(
             let resp = inner.add_sized(
                 Vec2::new(inner.available_width(), 38.0),
                 egui::TextEdit::singleline(&mut state.command_query)
-                    .hint_text("Поиск трека, плейлиста или команды... (Enter для поиска)")
+                    .hint_text("Поиск трека, плейлиста или команды... (Enter для запуска)")
                     .font(FontId::proportional(14.5)),
             );
-            resp.request_focus();
+            if is_open {
+                resp.request_focus();
+            }
 
-            if inner.input(|i| i.key_pressed(egui::Key::Enter))
-                && !state.command_query.trim().is_empty()
-            {
-                state.search_query = state.command_query.trim().to_string();
-                state.navigate(NavTab::Search, backend);
-                state.trigger_search(backend);
-                close_now = true;
+            let q = state.command_query.trim().to_lowercase();
+            let top_matching_action = COMMAND_ACTIONS
+                .iter()
+                .copied()
+                .find(|(label, _)| q.is_empty() || label.to_lowercase().contains(&q))
+                .map(|(_, id)| id);
+
+            if is_open && inner.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if let Some(top_id) = top_matching_action {
+                    if !q.is_empty() {
+                        exec_action = Some(top_id);
+                    }
+                } else if !q.is_empty() {
+                    run_search = true;
+                }
             }
 
             inner.add_space(10.0);
-            let q = state.command_query.trim().to_lowercase();
             ScrollKind::Modal
                 .area("cmd_scroll")
-                .max_height(card_size.y - 84.0)
+                .max_height((card_size.y - 84.0).max(100.0))
                 .show(&mut inner, |ui| {
-                    let actions = [
-                        ("Включить Мою волну", "wave"),
-                        ("Открыть Эквалайзер", "eq"),
-                        ("Открыть Настройки", "settings"),
-                        ("Открыть Комнату прослушивания", "room"),
-                        ("Перейти в Мне нравится", "favs"),
-                        ("Перейти в Статистику", "stats"),
-                    ];
-                    for (label, id) in actions {
+                    for (label, id) in COMMAND_ACTIONS {
                         if !q.is_empty() && !label.to_lowercase().contains(&q) {
                             continue;
                         }
-                        if ui.selectable_label(false, label).clicked() {
-                            match id {
-                                "wave" => {
-                                    state.close_all_overlays();
-                                    state.start_wave(false, backend);
-                                }
-                                "eq" => state.open_overlay(ActiveOverlay::Equalizer),
-                                "settings" => state.open_overlay(ActiveOverlay::Settings),
-                                "room" => state.open_overlay(ActiveOverlay::RoomPanel),
-                                "favs" => state.navigate(NavTab::Favorites, backend),
-                                "stats" => state.navigate(NavTab::Stats, backend),
-                                _ => {}
-                            }
-                            state.command_query.clear();
-                            return;
+                        if ui
+                            .selectable_label(false, label)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            exec_action = Some(id);
                         }
                     }
 
                     if !q.is_empty() {
-                        ui.add_space(8.0);
-                        ui.label(FontRole::Micro.text("Треки из медиатеки", colors.text_muted));
-                        let matches: Vec<_> = state
-                            .tracks
-                            .iter()
-                            .chain(state.favorite_online.iter())
-                            .filter(|t| {
-                                t.title.to_lowercase().contains(&q)
-                                    || t.artist.to_lowercase().contains(&q)
-                            })
-                            .take(12)
-                            .cloned()
-                            .collect();
-                        for t in matches {
+                        let mut seen_ids: HashSet<&str> = HashSet::new();
+                        let mut shown = 0usize;
+                        for t in state.tracks.iter().chain(state.favorite_online.iter()) {
+                            if shown >= 12 {
+                                break;
+                            }
+                            if !seen_ids.insert(t.id.as_str()) {
+                                continue;
+                            }
+                            if !t.title.to_lowercase().contains(&q)
+                                && !t.artist.to_lowercase().contains(&q)
+                            {
+                                continue;
+                            }
+                            if shown == 0 {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    FontRole::Micro.text("Треки из медиатеки", colors.text_muted),
+                                );
+                            }
+                            shown += 1;
                             if ui
                                 .selectable_label(false, format!("{} — {}", t.artist, t.title))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                state.play_track_in_queue(t, None, false, backend);
-                                close_now = true;
+                                play_track = Some(t.clone());
                             }
                         }
                     }
                 });
         });
 
-    if close_now {
+    if let Some(id) = exec_action {
+        match id {
+            "wave" => {
+                state.close_all_overlays();
+                state.start_wave(false, backend);
+            }
+            "eq" => state.open_overlay(ActiveOverlay::Equalizer),
+            "settings" => state.open_overlay(ActiveOverlay::Settings),
+            "room" => state.open_overlay(ActiveOverlay::RoomPanel),
+            "favs" => state.navigate(NavTab::Favorites, backend),
+            "stats" => state.navigate(NavTab::Stats, backend),
+            _ => {}
+        }
+        state.command_query.clear();
+    } else if let Some(track) = play_track {
+        state.play_track_in_queue(track, None, false, backend);
+        state.close_all_overlays();
+        state.command_query.clear();
+    } else if run_search {
+        state.search_query = state.command_query.trim().to_string();
+        state.navigate(NavTab::Search, backend);
+        state.trigger_search(backend);
         state.close_all_overlays();
         state.command_query.clear();
     }

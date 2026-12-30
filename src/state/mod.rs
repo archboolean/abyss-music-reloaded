@@ -2,9 +2,11 @@ pub mod curated;
 pub mod lyrics;
 pub mod share;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::backend::audio::VocalEnvelope;
 use crate::backend::db::{FrontendSyncPrefs, ListeningStatsOverview, QueueState};
@@ -16,7 +18,8 @@ use crate::backend::rooms::RoomSnapshot;
 use crate::backend::sync::{CloudPlaybackState, DiscoveredSyncDevice, LanSyncHostInfo};
 use crate::backend::updater::AppUpdateInfo;
 use crate::backend::Backend;
-use crate::events::{BackendEvent, ToastKind};
+use crate::events::BackendEvent;
+pub use crate::events::ToastKind;
 
 use curated::CuratedPlaylist;
 use lyrics::ParsedLyrics;
@@ -100,14 +103,42 @@ impl ActiveOverlay {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+fn default_wave_source() -> String {
+    "all".to_string()
+}
+
+fn normalize_wave_source(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "yandex" => "yandex".to_string(),
+        "spotify" => "spotify".to_string(),
+        "soundcloud" => "soundcloud".to_string(),
+        _ => "all".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WaveSettings {
     pub mood: Option<String>,
     pub activity: Option<String>,
     pub character: Option<String>,
     pub genre: Option<String>,
     pub language: Option<String>,
+    #[serde(default = "default_wave_source")]
     pub source: String, // "all" | "yandex" | "spotify" | "soundcloud"
+}
+
+impl Default for WaveSettings {
+    fn default() -> Self {
+        Self {
+            mood: None,
+            activity: None,
+            character: None,
+            genre: None,
+            language: None,
+            source: default_wave_source(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -115,14 +146,6 @@ pub struct ToastItem {
     pub kind: ToastKind,
     pub message: String,
     pub created_at: Instant,
-}
-
-fn normalize_track_meta_key(artist: &str, title: &str) -> String {
-    format!(
-        "{}::{}",
-        artist.trim().to_lowercase(),
-        title.trim().to_lowercase()
-    )
 }
 
 fn normalize_app_icon_id(raw: &str) -> String {
@@ -146,6 +169,15 @@ pub struct AppState {
     pub tracks: Vec<TrackItem>,
     pub favorite_online: Vec<TrackItem>,
     pub favorite_ids: HashSet<String>,
+    pub favorites_version: u64,
+    cached_favorites: Vec<TrackItem>,
+    cached_favorites_ver: u64,
+    pub library_version: u64,
+    cached_home_artists: Vec<(String, Option<String>, Option<String>, usize)>,
+    cached_home_albums: Vec<(String, String, Option<String>, usize)>,
+    cached_home_ver: u64,
+    pub disliked_ids: HashSet<String>,
+    pub disliked_meta: HashSet<String>,
     pub playlists: Vec<PlaylistItem>,
     pub playlist_tracks_cache: HashMap<String, Vec<TrackItem>>,
     pub pending_deleted_playlist: Option<(PlaylistItem, Vec<TrackItem>, Instant)>,
@@ -184,6 +216,12 @@ pub struct AppState {
     pub queue: Vec<TrackItem>,
     pub queue_index: usize,
     pub playback: PlaybackStatus,
+    pub stream_loaded: bool,
+    restored_position_sec: u64,
+    pub play_generation: u64,
+    last_handled_play_gen: u64,
+    crossfade_triggered_for_id: Option<String>,
+    pub pending_wave_advance: bool,
     pub is_loading_stream: bool,
     pub pending_seek_sec: Option<u64>,
     pub pending_pause_after_start: bool,
@@ -192,10 +230,11 @@ pub struct AppState {
     pub shuffle_history: Vec<usize>,
     pub shuffle_bag: Vec<usize>,
     pub is_wave_active: bool,
+    pub active_artist_wave: Option<(Option<String>, String)>,
     pub wave_settings: WaveSettings,
     pub wave_loading: bool,
     pub wave_generation: u64,
-    pub wave_cooldown: VecDeque<(String, String)>, // (track_id, normalized artist::title), max 60
+    pub wave_cooldown: VecDeque<(String, String)>, // (track_id, canonical_track_key), max 60
     pub wave_consecutive_skips: u8,
     pub wave_track_started_at: Instant,
     pub consecutive_play_errors: u8,
@@ -207,10 +246,12 @@ pub struct AppState {
     pub lyrics_track_id: Option<String>,
     pub lyrics: ParsedLyrics,
     pub lyrics_loading: bool,
+    lyrics_aligned_for_track_id: Option<String>,
     pub vocal_envelopes: HashMap<String, VocalEnvelope>,
+    vocal_envelope_in_flight: HashSet<String>,
 
     // Audio DSP & Cache
-    pub eq_gains: [f32; 5],
+    pub eq_gains: [f32; 10],
     pub crossfade_ms: u32,
     pub cache_size_mb: f64,
     pub cache_limit_mb: u64,
@@ -232,6 +273,12 @@ pub struct AppState {
     pub discord_rpc_enabled: bool,
     pub discord_rpc_status: String,
     pub last_discord_sync: Instant,
+    discord_rpc_cleared: bool,
+    last_discord_track_id: Option<String>,
+    last_discord_is_playing: bool,
+    last_discord_enabled: bool,
+    last_discord_pos_sec: u64,
+    last_discord_synced_at: Instant,
     pub last_smtc_sync: Instant,
     pub last_stats_tick: Instant,
     pub accumulated_listen_sec: u64,
@@ -266,6 +313,8 @@ pub struct AppState {
     pub room_chat_input: String,
     pub room_loading: bool,
     pub last_room_poll: Instant,
+    last_room_updated_at: Option<String>,
+    last_room_local_push_at: Option<Instant>,
 
     // Single strictly typed exclusive overlay + Now Playing fullscreen
     pub active_overlay: ActiveOverlay,
@@ -289,7 +338,23 @@ pub struct AppState {
 impl AppState {
     pub fn new(backend: &Backend) -> Self {
         let curated = curated::load_bundled_curated_playlists();
-        let daily_mix = curated::build_daily_mix(&[], &[], &curated);
+        let (disliked_ids, disliked_meta) = {
+            let conn = backend.db.lock().unwrap_or_else(|e| e.into_inner());
+            crate::backend::db::load_disliked_tracks(&conn)
+        };
+        let hide_ai_tracks = match backend.get_setting("hide_ai_tracks") {
+            Some(val) => val == "1" || val.eq_ignore_ascii_case("true"),
+            None => true,
+        };
+        let daily_mix = curated::build_daily_mix_filtered(
+            &[],
+            &[],
+            &curated,
+            0,
+            &disliked_ids,
+            &disliked_meta,
+            hide_ai_tracks,
+        );
 
         let theme_id = backend
             .get_setting("ui_theme_id")
@@ -298,10 +363,11 @@ impl AppState {
             .get_setting("app_icon")
             .map(|v| normalize_app_icon_id(&v))
             .unwrap_or_else(|| "silver".to_string());
-        let is_light_theme = backend
-            .get_setting("ui_light_theme")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+        // Dark theme only: default is_light_theme to false and clear any legacy light-theme flag
+        let is_light_theme = false;
+        if backend.get_setting("ui_light_theme").as_deref() == Some("1") {
+            backend.set_setting("ui_light_theme", "0");
+        }
         let is_night_mode = backend
             .get_setting("ui_night_mode")
             .map(|v| v == "1")
@@ -310,6 +376,22 @@ impl AppState {
             .get_setting("discord_rpc_enabled")
             .map(|v| v != "0")
             .unwrap_or(true);
+        let mut wave_settings = backend
+            .get_setting("abyss_wave_settings")
+            .and_then(|raw| serde_json::from_str::<WaveSettings>(&raw).ok())
+            .unwrap_or_default();
+        wave_settings.source = normalize_wave_source(&wave_settings.source);
+        if wave_settings
+            .language
+            .as_deref()
+            .map(|l| {
+                let t = l.trim();
+                t.is_empty() || t.eq_ignore_ascii_case("любой") || t.eq_ignore_ascii_case("any")
+            })
+            .unwrap_or(false)
+        {
+            wave_settings.language = None;
+        }
 
         Self {
             active_tab: NavTab::Home,
@@ -322,6 +404,15 @@ impl AppState {
             tracks: Vec::new(),
             favorite_online: Vec::new(),
             favorite_ids: HashSet::new(),
+            favorites_version: 1,
+            cached_favorites: Vec::new(),
+            cached_favorites_ver: 0,
+            library_version: 1,
+            cached_home_artists: Vec::new(),
+            cached_home_albums: Vec::new(),
+            cached_home_ver: 0,
+            disliked_ids,
+            disliked_meta,
             playlists: Vec::new(),
             playlist_tracks_cache: HashMap::new(),
             pending_deleted_playlist: None,
@@ -355,15 +446,13 @@ impl AppState {
             current_track: None,
             queue: Vec::new(),
             queue_index: 0,
-            playback: PlaybackStatus {
-                is_playing: false,
-                position_sec: 0,
-                position_ms: 0,
-                volume: 0.75,
-                is_muted: false,
-                is_finished: false,
-                audio_level: 0.0,
-            },
+            playback: PlaybackStatus::default(),
+            stream_loaded: false,
+            restored_position_sec: 0,
+            play_generation: 0,
+            last_handled_play_gen: 0,
+            crossfade_triggered_for_id: None,
+            pending_wave_advance: false,
             is_loading_stream: false,
             pending_seek_sec: None,
             pending_pause_after_start: false,
@@ -372,10 +461,8 @@ impl AppState {
             shuffle_history: Vec::new(),
             shuffle_bag: Vec::new(),
             is_wave_active: false,
-            wave_settings: WaveSettings {
-                source: "all".to_string(),
-                ..Default::default()
-            },
+            active_artist_wave: None,
+            wave_settings,
             wave_loading: false,
             wave_generation: 0,
             wave_cooldown: VecDeque::with_capacity(WAVE_COOLDOWN_CAPACITY + 2),
@@ -389,14 +476,16 @@ impl AppState {
             lyrics_track_id: None,
             lyrics: ParsedLyrics::default(),
             lyrics_loading: false,
+            lyrics_aligned_for_track_id: None,
             vocal_envelopes: HashMap::new(),
+            vocal_envelope_in_flight: HashSet::new(),
 
-            eq_gains: [0.0; 5],
+            eq_gains: [0.0; 10],
             crossfade_ms: 500,
             cache_size_mb: 0.0,
             cache_limit_mb: 512,
             loudness_norm: false,
-            hide_ai_tracks: false,
+            hide_ai_tracks,
 
             theme_id,
             app_icon_id,
@@ -411,6 +500,12 @@ impl AppState {
             discord_rpc_enabled,
             discord_rpc_status: "Отключён".to_string(),
             last_discord_sync: Instant::now(),
+            discord_rpc_cleared: true,
+            last_discord_track_id: None,
+            last_discord_is_playing: false,
+            last_discord_enabled: discord_rpc_enabled,
+            last_discord_pos_sec: 0,
+            last_discord_synced_at: Instant::now(),
             last_smtc_sync: Instant::now(),
             last_stats_tick: Instant::now(),
             accumulated_listen_sec: 0,
@@ -441,6 +536,8 @@ impl AppState {
             room_chat_input: String::new(),
             room_loading: false,
             last_room_poll: Instant::now(),
+            last_room_updated_at: None,
+            last_room_local_push_at: None,
 
             active_overlay: ActiveOverlay::None,
             now_playing_open: false,
@@ -469,6 +566,28 @@ impl AppState {
         }
     }
 
+    pub fn set_light_theme_disabled_default(&mut self, backend: &Backend) {
+        self.is_light_theme = false;
+        backend.set_setting("ui_light_theme", "0");
+    }
+
+    pub fn set_volume_immediate(&mut self, volume: f32, backend: &Backend) {
+        let v = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            self.playback.volume
+        };
+        self.playback.volume = v;
+        self.playback.is_muted = false;
+        backend.set_volume(v);
+    }
+
+    pub fn persist_wave_settings(&self, backend: &Backend) {
+        if let Ok(json_str) = serde_json::to_string(&self.wave_settings) {
+            backend.set_setting("abyss_wave_settings", &json_str);
+        }
+    }
+
     pub fn push_toast(&mut self, kind: ToastKind, message: impl Into<String>) {
         self.toasts.push(ToastItem {
             kind,
@@ -491,7 +610,7 @@ impl AppState {
     }
 
     pub fn open_overlay(&mut self, overlay: ActiveOverlay) {
-        if !overlay.is_equalizer() {
+        if !overlay.is_equalizer() && !overlay.is_queue() {
             self.now_playing_open = false;
         }
         self.active_overlay = overlay;
@@ -506,19 +625,10 @@ impl AppState {
         }
     }
 
-    pub fn navigate(&mut self, tab: NavTab, backend: &Backend) {
-        self.close_all_overlays();
-        if self.active_tab != tab {
-            self.nav_history.push(self.active_tab.clone());
-            if self.nav_history.len() > 24 {
-                self.nav_history.remove(0);
-            }
-            self.tab_changed_at = Instant::now();
-        }
-        self.active_tab = tab.clone();
+    fn activate_tab(&mut self, tab: &NavTab, backend: &Backend) {
         match tab {
             NavTab::Playlist(pid) => {
-                backend.load_playlist_tracks_async(pid);
+                backend.load_playlist_tracks_async(pid.clone());
             }
             NavTab::Stats => {
                 self.stats_loading = true;
@@ -529,17 +639,35 @@ impl AppState {
                 self.artist_loading = true;
                 self.artist_error = None;
                 self.artist_profile = None;
-                backend.load_artist_profile_async(name, id, self.artist_generation);
+                backend.load_artist_profile_async(name.clone(), id.clone(), self.artist_generation);
             }
             NavTab::Album { name, artist, id } => {
                 self.album_generation += 1;
                 self.album_loading = true;
                 self.album_error = None;
                 self.album_details = None;
-                backend.load_album_details_async(name, artist, id, self.album_generation);
+                backend.load_album_details_async(
+                    name.clone(),
+                    artist.clone(),
+                    id.clone(),
+                    self.album_generation,
+                );
             }
             _ => {}
         }
+    }
+
+    pub fn navigate(&mut self, tab: NavTab, backend: &Backend) {
+        self.close_all_overlays();
+        if self.active_tab != tab {
+            self.nav_history.push(self.active_tab.clone());
+            if self.nav_history.len() > 24 {
+                self.nav_history.remove(0);
+            }
+            self.tab_changed_at = Instant::now();
+        }
+        self.active_tab = tab.clone();
+        self.activate_tab(&tab, backend);
     }
 
     pub fn go_back(&mut self, backend: &Backend) {
@@ -547,27 +675,137 @@ impl AppState {
         if let Some(prev) = self.nav_history.pop() {
             self.active_tab = prev.clone();
             self.tab_changed_at = Instant::now();
-            if let NavTab::Playlist(pid) = prev {
-                backend.load_playlist_tracks_async(pid);
-            }
+            self.activate_tab(&prev, backend);
         }
     }
 
+    pub fn cached_favorites(&mut self) -> &[TrackItem] {
+        if self.cached_favorites_ver != self.favorites_version {
+            self.cached_favorites = self.all_favorites();
+            self.cached_favorites_ver = self.favorites_version;
+        }
+        &self.cached_favorites
+    }
+
+    pub fn cached_home_artists_albums(
+        &mut self,
+    ) -> (
+        &[(String, Option<String>, Option<String>, usize)],
+        &[(String, String, Option<String>, usize)],
+    ) {
+        if self.cached_home_ver != self.library_version {
+            let mut artist_map: BTreeMap<String, (String, Option<String>, Option<String>, usize)> =
+                BTreeMap::new();
+            let mut album_map: BTreeMap<String, (String, String, Option<String>, usize)> =
+                BTreeMap::new();
+
+            for tr in self.tracks.iter().chain(self.favorite_online.iter()) {
+                let primary = tr
+                    .artist
+                    .split(&[',', ';'][..])
+                    .next()
+                    .unwrap_or(&tr.artist)
+                    .trim()
+                    .to_string();
+                if !primary.is_empty()
+                    && primary != "Неизвестный исполнитель"
+                    && primary != "Локальный исполнитель"
+                    && !primary.eq_ignore_ascii_case("unknown artist")
+                {
+                    let key = primary.to_lowercase();
+                    let entry = artist_map.entry(key).or_insert_with(|| {
+                        (
+                            primary.clone(),
+                            tr.artist_id.clone(),
+                            tr.cover_url.clone(),
+                            0,
+                        )
+                    });
+                    entry.3 += 1;
+                    if entry.1.is_none() && tr.artist_id.is_some() {
+                        entry.1 = tr.artist_id.clone();
+                    }
+                    if entry.2.is_none() && tr.cover_url.is_some() {
+                        entry.2 = tr.cover_url.clone();
+                    }
+                }
+
+                let alb = tr.album.trim();
+                if !alb.is_empty() && alb != "Яндекс Музыка" && alb != "Локальная медиатека" {
+                    let akey = alb.to_lowercase();
+                    let aentry = album_map.entry(akey).or_insert_with(|| {
+                        (
+                            alb.to_string(),
+                            if primary.is_empty() {
+                                tr.artist.clone()
+                            } else {
+                                primary.clone()
+                            },
+                            tr.cover_url.clone(),
+                            0,
+                        )
+                    });
+                    aentry.3 += 1;
+                    if aentry.2.is_none() && tr.cover_url.is_some() {
+                        aentry.2 = tr.cover_url.clone();
+                    }
+                }
+            }
+
+            let mut home_artists: Vec<(String, (String, Option<String>, Option<String>, usize))> =
+                artist_map.into_iter().collect();
+            home_artists.sort_by(|(ka, va), (kb, vb)| vb.3.cmp(&va.3).then_with(|| ka.cmp(kb)));
+            self.cached_home_artists = home_artists
+                .into_iter()
+                .take(12)
+                .map(|(_, v)| v)
+                .collect();
+
+            let mut home_albums: Vec<(String, (String, String, Option<String>, usize))> =
+                album_map.into_iter().collect();
+            home_albums.sort_by(|(ka, va), (kb, vb)| vb.3.cmp(&va.3).then_with(|| ka.cmp(kb)));
+            self.cached_home_albums = home_albums
+                .into_iter()
+                .take(12)
+                .map(|(_, v)| v)
+                .collect();
+
+            self.cached_home_ver = self.library_version;
+        }
+        (&self.cached_home_artists, &self.cached_home_albums)
+    }
+
     pub fn all_favorites(&self) -> Vec<TrackItem> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut by_id: HashMap<String, TrackItem> = HashMap::new();
         for t in self
             .favorite_online
             .iter()
             .chain(self.tracks.iter().filter(|t| t.is_favorite))
         {
-            if self.favorite_ids.contains(&t.id) && seen.insert(t.id.clone()) {
+            if !self.favorite_ids.contains(&t.id) {
+                continue;
+            }
+            let entry = by_id.entry(t.id.clone()).or_insert_with(|| {
                 let mut cloned = t.clone();
                 cloned.is_favorite = true;
-                out.push(cloned);
+                cloned
+            });
+            let new_ts = t.favorited_at.unwrap_or(0);
+            let cur_ts = entry.favorited_at.unwrap_or(0);
+            if new_ts > cur_ts {
+                entry.favorited_at = t.favorited_at;
+            }
+            if entry.cover_url.is_none() && t.cover_url.is_some() {
+                entry.cover_url = t.cover_url.clone();
             }
         }
-        out.sort_by(|a, b| b.favorited_at.unwrap_or(0).cmp(&a.favorited_at.unwrap_or(0)));
+        let mut out: Vec<TrackItem> = by_id.into_values().collect();
+        out.sort_by(|a, b| {
+            b.favorited_at
+                .unwrap_or(0)
+                .cmp(&a.favorited_at.unwrap_or(0))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         out
     }
 
@@ -577,29 +815,62 @@ impl AppState {
 
     pub fn toggle_favorite(&mut self, track: &TrackItem, backend: &Backend) {
         let now_fav = !self.favorite_ids.contains(&track.id);
+        let now_ms = crate::backend::db::now_unix_ms();
+        let stamped_ts = if now_fav { Some(now_ms) } else { None };
+        let mut stamped = track.clone();
+        stamped.is_favorite = now_fav;
+        stamped.favorited_at = stamped_ts;
+
         if now_fav {
             self.favorite_ids.insert(track.id.clone());
-            if !self.favorite_online.iter().any(|t| t.id == track.id) {
-                let mut t = track.clone();
-                t.is_favorite = true;
-                t.favorited_at = Some(crate::backend::db::now_unix_ms());
-                self.favorite_online.insert(0, t);
+            self.favorite_online.retain(|t| t.id != track.id);
+            self.favorite_online.insert(0, stamped.clone());
+            self.disliked_ids.remove(&track.id);
+            let norm_id = track.id.trim_start_matches("ym-");
+            if !norm_id.is_empty() {
+                self.disliked_ids.remove(norm_id);
+            }
+            let ck = crate::backend::wave_engine::canonical_track_key(&track.artist, &track.title);
+            if !ck.is_empty() {
+                self.disliked_meta.remove(&ck);
+            }
+            let mk =
+                crate::backend::providers::canonical_wave_meta_key(&track.artist, &track.title);
+            if !mk.is_empty() {
+                self.disliked_meta.remove(&mk);
             }
         } else {
             self.favorite_ids.remove(&track.id);
             self.favorite_online.retain(|t| t.id != track.id);
         }
+        self.favorites_version = self.favorites_version.wrapping_add(1);
+        self.library_version = self.library_version.wrapping_add(1);
         for t in &mut self.tracks {
             if t.id == track.id {
                 t.is_favorite = now_fav;
+                t.favorited_at = stamped_ts;
             }
         }
         if let Some(ref mut cur) = self.current_track {
             if cur.id == track.id {
                 cur.is_favorite = now_fav;
+                cur.favorited_at = stamped_ts;
             }
         }
-        backend.set_track_favorite(track, now_fav);
+        for q in &mut self.queue {
+            if q.id == track.id {
+                q.is_favorite = now_fav;
+                q.favorited_at = stamped_ts;
+            }
+        }
+        backend.set_track_favorite_async(stamped.clone(), now_fav);
+        if now_fav {
+            crate::backend::wave_engine::record_wave_reaction(
+                &stamped,
+                crate::backend::wave_engine::WaveReaction::Like,
+                true,
+            );
+        }
         if self.is_wave_active && now_fav {
             backend.send_wave_feedback_async(
                 self.wave_settings.genre.clone(),
@@ -633,11 +904,14 @@ impl AppState {
                 .wrapping_add(nanos & 0xFFFF);
         }
         let favs = self.all_favorites();
-        self.daily_mix = curated::build_daily_mix_seeded(
+        self.daily_mix = curated::build_daily_mix_filtered(
             &favs,
             &self.recent_tracks,
             &self.curated_playlists,
             self.daily_mix_salt,
+            &self.disliked_ids,
+            &self.disliked_meta,
+            self.hide_ai_tracks,
         );
         if force_new_seed {
             self.push_toast(
@@ -667,13 +941,14 @@ impl AppState {
     pub fn delete_playlist_with_undo(&mut self, playlist_id: &str, backend: &Backend) {
         // Commit any previously pending deletion first so we never drop an unpersisted delete
         if let Some((old_pl, _, _)) = self.pending_deleted_playlist.take() {
-            let _ = backend.delete_playlist(&old_pl.id);
+            backend.delete_playlist_async(old_pl.id);
         }
 
         let Some(pos) = self.playlists.iter().position(|p| p.id == playlist_id) else {
             return;
         };
         let removed_pl = self.playlists.remove(pos);
+        self.library_version = self.library_version.wrapping_add(1);
         let removed_tracks = self
             .playlist_tracks_cache
             .remove(playlist_id)
@@ -694,6 +969,7 @@ impl AppState {
             let name = pl.name.clone();
             self.playlist_tracks_cache.insert(pl.id.clone(), tracks);
             self.playlists.insert(0, pl);
+            self.library_version = self.library_version.wrapping_add(1);
             self.push_toast(
                 ToastKind::Success,
                 format!("Плейлист «{}» восстановлен", name),
@@ -746,11 +1022,11 @@ impl AppState {
     }
 
     pub fn record_wave_cooldown(&mut self, track: &TrackItem) {
-        let meta = normalize_track_meta_key(&track.artist, &track.title);
+        let meta = crate::backend::wave_engine::canonical_track_key(&track.artist, &track.title);
         if self
             .wave_cooldown
             .iter()
-            .any(|(id, m)| id == &track.id || m == &meta)
+            .any(|(id, m)| id == &track.id || (!meta.is_empty() && m == &meta))
         {
             return;
         }
@@ -761,10 +1037,10 @@ impl AppState {
     }
 
     pub fn is_in_wave_cooldown(&self, track: &TrackItem) -> bool {
-        let meta = normalize_track_meta_key(&track.artist, &track.title);
+        let meta = crate::backend::wave_engine::canonical_track_key(&track.artist, &track.title);
         self.wave_cooldown
             .iter()
-            .any(|(id, m)| id == &track.id || m == &meta)
+            .any(|(id, m)| id == &track.id || (!meta.is_empty() && m == &meta))
     }
 
     // ── Shuffle Bag + History Helpers ───────────────────────────────────────
@@ -805,22 +1081,40 @@ impl AppState {
 
     // ── Core Playback & Queue Controls ──────────────────────────────────────
 
-    pub fn play_track_in_queue(
+    fn play_track_internal(
         &mut self,
         track: TrackItem,
         new_queue: Option<Vec<TrackItem>>,
+        explicit_idx: Option<usize>,
         allow_crossfade: bool,
+        from_room_sync: bool,
         backend: &Backend,
     ) {
-        if let Some(q) = new_queue {
-            self.queue = q;
-            self.queue_index = self
-                .queue
-                .iter()
-                .position(|t| t.id == track.id)
-                .unwrap_or(0);
+        if let Some(mut q) = new_queue {
+            if let Some(pos) = q.iter().position(|t| t.id == track.id) {
+                self.queue = q;
+                self.queue_index = pos;
+            } else {
+                q.insert(0, track.clone());
+                self.queue = q;
+                self.queue_index = 0;
+            }
             self.shuffle_history.clear();
             self.shuffle_bag.clear();
+        } else if let Some(idx) = explicit_idx {
+            if self
+                .queue
+                .get(idx)
+                .map(|t| t.id == track.id)
+                .unwrap_or(false)
+            {
+                self.queue_index = idx;
+            } else if let Some(pos) = self.queue.iter().position(|t| t.id == track.id) {
+                self.queue_index = pos;
+            } else {
+                self.queue.push(track.clone());
+                self.queue_index = self.queue.len().saturating_sub(1);
+            }
         } else if let Some(pos) = self.queue.iter().position(|t| t.id == track.id) {
             self.queue_index = pos;
         } else {
@@ -828,13 +1122,27 @@ impl AppState {
             self.queue_index = self.queue.len().saturating_sub(1);
         }
 
-        if self.is_wave_active {
-            self.record_wave_cooldown(&track);
+        // Prune old played Wave queue prefix once queue_index > 40 (keep 20 previous tracks)
+        if self.is_wave_active && self.queue_index > 40 {
+            let drain_count = self.queue_index - 20;
+            self.queue.drain(0..drain_count);
+            self.queue_index -= drain_count;
         }
 
+        if self.is_wave_active {
+            self.record_wave_cooldown(&track);
+        } else {
+            self.active_artist_wave = None;
+        }
+
+        self.play_generation = self.play_generation.wrapping_add(1);
         self.current_track = Some(track.clone());
+        self.stream_loaded = true;
+        self.restored_position_sec = 0;
         self.is_loading_stream = true;
         self.last_finished_handled = false;
+        self.crossfade_triggered_for_id = None;
+        self.pending_wave_advance = false;
         self.accumulated_listen_sec = 0;
         self.wave_track_started_at = Instant::now();
 
@@ -849,19 +1157,27 @@ impl AppState {
         self.lyrics_track_id = Some(track.id.clone());
         self.lyrics = ParsedLyrics::default();
         self.lyrics_loading = true;
+        self.lyrics_aligned_for_track_id = None;
         backend.load_lyrics_async(track.clone());
-        if !self.vocal_envelopes.contains_key(&track.audio_url) {
+        if !track.audio_url.trim().is_empty()
+            && !self.vocal_envelopes.contains_key(&track.audio_url)
+            && self.vocal_envelope_in_flight.insert(track.audio_url.clone())
+        {
+            if self.vocal_envelope_in_flight.len() > 64 {
+                self.vocal_envelope_in_flight.clear();
+                self.vocal_envelope_in_flight.insert(track.audio_url.clone());
+            }
             backend.load_vocal_envelope_async(track.audio_url.clone());
         }
 
-        // Persist queue state
+        // Persist queue state asynchronously (never block UI thread!)
         let qstate = QueueState {
             track_ids: self.queue.iter().map(|t| t.id.clone()).collect(),
             current_track_id: Some(track.id.clone()),
-            position_sec: 0,
+            position_sec: self.pending_seek_sec.unwrap_or(0),
             queue_tracks: self.queue.iter().take(120).cloned().collect(),
         };
-        backend.save_queue_state(&qstate);
+        backend.save_queue_state_async(qstate);
 
         // Push playback state for Cloud Handoff
         if self.yandex_authorized {
@@ -869,17 +1185,123 @@ impl AppState {
             backend.cloud_push_playback_async(
                 Some(track.clone()),
                 self.queue.iter().take(30).cloned().collect(),
-                0,
+                self.pending_seek_sec.unwrap_or(0),
                 true,
             );
         }
 
-        // If hosting a room, sync playback
-        if let Some(ref snap) = self.room_snapshot {
-            if snap.is_host || snap.permissions.allow_playback_control {
-                backend.room_sync_playback_async(snap.code.clone(), Some(track), 0.0, true);
+        // Sync room playback ONLY if this change did NOT come from a room sync snapshot!
+        if !from_room_sync {
+            if let Some(ref snap) = self.room_snapshot {
+                if snap.is_host || snap.permissions.allow_playback_control {
+                    let pos_sec = self.pending_seek_sec.map(|s| s as f64).unwrap_or(0.0);
+                    self.last_room_local_push_at = Some(Instant::now());
+                    backend.room_sync_playback_async(
+                        snap.code.clone(),
+                        Some(track),
+                        pos_sec,
+                        true,
+                    );
+                }
             }
         }
+    }
+
+    pub fn play_track_in_queue(
+        &mut self,
+        track: TrackItem,
+        new_queue: Option<Vec<TrackItem>>,
+        allow_crossfade: bool,
+        backend: &Backend,
+    ) {
+        self.play_track_internal(track, new_queue, None, allow_crossfade, false, backend);
+    }
+
+    pub fn play_queue_index(&mut self, index: usize, allow_crossfade: bool, backend: &Backend) {
+        if let Some(track) = self.queue.get(index).cloned() {
+            self.play_track_internal(track, None, Some(index), allow_crossfade, false, backend);
+        }
+    }
+
+    pub fn sync_room_seek(&self, pos_sec: f64, backend: &Backend) {
+        if let Some(ref snap) = self.room_snapshot {
+            if snap.is_host || snap.permissions.allow_playback_control {
+                backend.room_sync_playback_async(
+                    snap.code.clone(),
+                    self.current_track.clone(),
+                    pos_sec.max(0.0),
+                    self.playback.is_playing,
+                );
+            }
+        }
+    }
+
+    pub fn seek_to(&mut self, pos_sec: u64, backend: &Backend) {
+        let clamped = self
+            .current_track
+            .as_ref()
+            .map(|t| {
+                if t.duration_seconds > 0 {
+                    pos_sec.min(t.duration_seconds)
+                } else {
+                    pos_sec
+                }
+            })
+            .unwrap_or(pos_sec);
+
+        if !self.stream_loaded || !self.playback.has_loaded_source {
+            self.restored_position_sec = clamped;
+            self.playback.position_sec = clamped;
+            self.playback.position_ms = clamped.saturating_mul(1000);
+            if self.is_loading_stream {
+                self.pending_seek_sec = Some(clamped);
+            }
+        } else {
+            backend.seek(clamped);
+            self.playback.position_sec = clamped;
+            self.playback.position_ms = clamped.saturating_mul(1000);
+        }
+
+        self.crossfade_triggered_for_id = None;
+        if let Some(ref snap) = self.room_snapshot {
+            if snap.is_host || snap.permissions.allow_playback_control {
+                self.last_room_local_push_at = Some(Instant::now());
+            }
+        }
+        self.sync_room_seek(clamped as f64, backend);
+
+        if self.yandex_authorized {
+            self.last_handoff_push = Instant::now();
+            backend.cloud_push_playback_async(
+                self.current_track.clone(),
+                self.queue.iter().take(30).cloned().collect(),
+                clamped,
+                self.playback.is_playing,
+            );
+        }
+    }
+
+    fn start_restored_or_finished_current(&mut self, backend: &Backend) {
+        let Some(cur) = self.current_track.clone() else {
+            return;
+        };
+        let saved_pos = if !self.stream_loaded && self.restored_position_sec > 1 {
+            Some(self.restored_position_sec)
+        } else if !self.playback.is_finished && self.playback.position_sec > 1 {
+            Some(self.playback.position_sec)
+        } else {
+            None
+        };
+        self.restored_position_sec = 0;
+        if let Some(pos) = saved_pos {
+            let dur = cur.duration_seconds;
+            if dur == 0 || pos + 2 < dur {
+                self.pending_seek_sec = Some(pos);
+            }
+        }
+        self.pending_pause_after_start = false;
+        let idx = Some(self.queue_index);
+        self.play_track_internal(cur, None, idx, false, false, backend);
     }
 
     pub fn toggle_play_pause(&mut self, backend: &Backend) {
@@ -897,12 +1319,15 @@ impl AppState {
             }
             return;
         }
-        // If current_track was restored from saved queue on startup and audio stream isn't loaded yet, start it!
-        if !self.playback.is_playing && self.playback.position_ms == 0 && self.playback.is_finished {
-            if let Some(cur) = self.current_track.clone() {
-                self.play_track_in_queue(cur, None, false, backend);
-                return;
-            }
+        // If actively loading a stream, toggle pending pause instead of restarting the download
+        if self.is_loading_stream && self.stream_loaded && !self.playback.has_loaded_source {
+            self.pending_pause_after_start = !self.pending_pause_after_start;
+            return;
+        }
+        // If current_track was restored from saved queue on startup, stopped, or finished, reload stream!
+        if !self.stream_loaded || !self.playback.has_loaded_source || self.playback.is_finished {
+            self.start_restored_or_finished_current(backend);
+            return;
         }
         if self.playback.is_playing {
             backend.pause();
@@ -922,10 +1347,12 @@ impl AppState {
         }
         if let Some(ref snap) = self.room_snapshot {
             if snap.is_host || snap.permissions.allow_playback_control {
+                let pos_sec = self.playback.position_ms as f64 / 1000.0;
+                self.last_room_local_push_at = Some(Instant::now());
                 backend.room_sync_playback_async(
                     snap.code.clone(),
                     self.current_track.clone(),
-                    self.playback.position_sec as f64,
+                    pos_sec,
                     self.playback.is_playing,
                 );
             }
@@ -933,21 +1360,32 @@ impl AppState {
     }
 
     pub fn play_next(&mut self, allow_crossfade: bool, backend: &Backend) {
+        self.play_next_internal(allow_crossfade, true, backend);
+    }
+
+    fn play_next_internal(
+        &mut self,
+        allow_crossfade: bool,
+        send_wave_feedback: bool,
+        backend: &Backend,
+    ) {
         if self.queue.is_empty() {
             return;
         }
 
         // Wave telemetry + 4-consecutive-skip tail rebuild detection
         let mut rebuild_wave_tail = false;
-        if self.is_wave_active {
+        if self.is_wave_active && send_wave_feedback {
             if let Some(cur) = self.current_track.clone() {
-                let played_sec = self
-                    .playback
-                    .position_sec
-                    .max(self.wave_track_started_at.elapsed().as_secs());
+                let played_sec = self.playback.position_sec;
                 if allow_crossfade {
                     // Natural finish resets consecutive skips
                     self.wave_consecutive_skips = 0;
+                    crate::backend::wave_engine::record_wave_reaction(
+                        &cur,
+                        crate::backend::wave_engine::WaveReaction::Complete,
+                        self.favorite_ids.contains(&cur.id),
+                    );
                     backend.send_wave_feedback_async(
                         self.wave_settings.genre.clone(),
                         "trackFinished".to_string(),
@@ -957,6 +1395,18 @@ impl AppState {
                     );
                 } else {
                     // Manual skip
+                    let reaction = if played_sec < 15 {
+                        crate::backend::wave_engine::WaveReaction::FastSkip
+                    } else if played_sec < 45 {
+                        crate::backend::wave_engine::WaveReaction::SlowSkip
+                    } else {
+                        crate::backend::wave_engine::WaveReaction::Complete
+                    };
+                    crate::backend::wave_engine::record_wave_reaction(
+                        &cur,
+                        reaction,
+                        self.favorite_ids.contains(&cur.id),
+                    );
                     backend.send_wave_feedback_async(
                         self.wave_settings.genre.clone(),
                         "skip".to_string(),
@@ -979,7 +1429,8 @@ impl AppState {
 
         if self.repeat_mode == RepeatMode::One && allow_crossfade {
             if let Some(cur) = self.current_track.clone() {
-                self.play_track_in_queue(cur, None, false, backend);
+                let idx = Some(self.queue_index);
+                self.play_track_internal(cur, None, idx, false, false, backend);
                 return;
             }
         }
@@ -994,35 +1445,35 @@ impl AppState {
             );
             if self.queue_index + 1 < self.queue.len() {
                 let next_idx = self.queue_index + 1;
-                if let Some(next_track) = self.queue.get(next_idx).cloned() {
-                    self.queue_index = next_idx;
-                    self.play_track_in_queue(next_track, None, false, backend);
-                }
+                self.play_queue_index(next_idx, false, backend);
                 self.start_wave(true, backend);
+            } else if let Some((art_id, art_name)) = self.active_artist_wave.clone() {
+                self.start_artist_wave(art_id, art_name, backend);
             } else {
                 self.start_wave(false, backend);
             }
             return;
         }
 
-        let next_idx = if self.shuffle_enabled && self.queue.len() > 1 {
+        // Bypass shuffle_enabled when My Wave is active so the personalized stream order stays intact!
+        let next_idx = if self.shuffle_enabled && !self.is_wave_active && self.queue.len() > 1 {
             self.next_shuffle_index().unwrap_or(0)
         } else if self.queue_index + 1 < self.queue.len() {
             self.queue_index + 1
-        } else if self.repeat_mode == RepeatMode::All {
+        } else if self.repeat_mode == RepeatMode::All && !self.is_wave_active {
             0
         } else if self.is_wave_active {
-            // Auto-refill My Wave when approaching the end
-            self.start_wave(true, backend);
+            // Auto-refill My Wave when at the last track and advance once loaded
+            self.pending_wave_advance = true;
+            if !self.wave_loading {
+                self.start_wave(true, backend);
+            }
             return;
         } else {
             return;
         };
 
-        if let Some(next_track) = self.queue.get(next_idx).cloned() {
-            self.queue_index = next_idx;
-            self.play_track_in_queue(next_track, None, allow_crossfade, backend);
-        }
+        self.play_queue_index(next_idx, allow_crossfade, backend);
 
         // Proactive Wave refill when <= 2 tracks left
         if self.is_wave_active
@@ -1035,13 +1486,13 @@ impl AppState {
 
     pub fn play_prev(&mut self, backend: &Backend) {
         if self.playback.position_sec > 3 {
-            backend.seek(0);
+            self.seek_to(0, backend);
             return;
         }
         if self.queue.is_empty() {
             return;
         }
-        let prev_idx = if self.shuffle_enabled {
+        let prev_idx = if self.shuffle_enabled && !self.is_wave_active {
             self.prev_shuffle_index().unwrap_or_else(|| {
                 if self.queue_index > 0 {
                     self.queue_index - 1
@@ -1056,13 +1507,24 @@ impl AppState {
         } else {
             0
         };
-        if let Some(prev_track) = self.queue.get(prev_idx).cloned() {
-            self.queue_index = prev_idx;
-            self.play_track_in_queue(prev_track, None, false, backend);
-        }
+        self.play_queue_index(prev_idx, false, backend);
     }
 
     pub fn start_wave(&mut self, append: bool, backend: &Backend) {
+        // When refilling an active Artist Wave, stay on that Artist Wave instead of hijacking into My Wave
+        if append {
+            if let Some((art_id, art_name)) = self.active_artist_wave.clone() {
+                self.wave_generation += 1;
+                let gen = self.wave_generation;
+                self.is_wave_active = true;
+                self.wave_loading = true;
+                let q_id = self.current_track.as_ref().map(|t| t.id.clone());
+                backend.load_artist_wave_with_append_async(art_id, art_name, q_id, true, gen);
+                return;
+            }
+        }
+
+        self.wave_settings.source = normalize_wave_source(&self.wave_settings.source);
         if self.wave_settings.source == "yandex" && !self.yandex_authorized {
             self.settings_tab = SettingsTab::Account;
             self.open_overlay(ActiveOverlay::Settings);
@@ -1078,8 +1540,14 @@ impl AppState {
         self.wave_loading = true;
         self.consecutive_play_errors = 0;
         if !append {
+            self.active_artist_wave = None;
             self.wave_consecutive_skips = 0;
+            self.pending_wave_advance = false;
             self.is_loading_stream = true;
+            self.pending_seek_sec = None;
+            self.pending_pause_after_start = false;
+            self.last_finished_handled = false;
+            self.persist_wave_settings(backend);
         }
         let q_id = if append {
             self.current_track.as_ref().map(|t| t.id.clone())
@@ -1090,7 +1558,7 @@ impl AppState {
             .wave_settings
             .language
             .clone()
-            .filter(|l| l != "Любой");
+            .filter(|l| !l.trim().is_empty() && l != "Любой");
         backend.load_wave_async(
             self.wave_settings.mood.clone(),
             self.wave_settings.activity.clone(),
@@ -1104,28 +1572,129 @@ impl AppState {
         );
     }
 
+    pub fn start_artist_wave(
+        &mut self,
+        artist_id: Option<String>,
+        artist_name: String,
+        backend: &Backend,
+    ) {
+        let clean_name = artist_name.trim().to_string();
+        if clean_name.is_empty() {
+            return;
+        }
+        self.wave_generation += 1;
+        let gen = self.wave_generation;
+        self.is_wave_active = true;
+        self.active_artist_wave = Some((artist_id.clone(), clean_name.clone()));
+        self.wave_loading = true;
+        self.is_loading_stream = true;
+        self.wave_consecutive_skips = 0;
+        self.consecutive_play_errors = 0;
+        self.pending_seek_sec = None;
+        self.pending_pause_after_start = false;
+        self.last_finished_handled = false;
+        self.push_toast(
+            ToastKind::Info,
+            format!("Запускаем волну по «{}»...", clean_name),
+        );
+        backend.load_artist_wave_with_append_async(artist_id, clean_name, None, false, gen);
+    }
+
+    pub fn start_genre_wave(
+        &mut self,
+        genre: Option<String>,
+        mood: Option<String>,
+        backend: &Backend,
+    ) {
+        self.active_artist_wave = None;
+        self.wave_settings.genre = genre
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.wave_settings.mood = mood
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.wave_settings.activity = None;
+        self.wave_settings.character = None;
+        self.persist_wave_settings(backend);
+        let label = match (&self.wave_settings.genre, &self.wave_settings.mood) {
+            (Some(g), Some(m)) => format!("{} · {}", g, m),
+            (Some(g), None) => g.clone(),
+            (None, Some(m)) => m.clone(),
+            (None, None) => "Моя волна".to_string(),
+        };
+        self.push_toast(ToastKind::Info, format!("Запускаем волну: {}...", label));
+        self.start_wave(false, backend);
+    }
+
     pub fn dislike_track(&mut self, track: TrackItem, backend: &Backend) {
         let is_cur = self
             .current_track
             .as_ref()
             .map(|c| c.id == track.id)
             .unwrap_or(false);
-        self.record_wave_cooldown(&track);
-        self.queue.retain(|t| t.id != track.id);
-        if self.queue_index >= self.queue.len() && !self.queue.is_empty() {
-            self.queue_index = self.queue.len() - 1;
+        self.disliked_ids.insert(track.id.clone());
+        let norm_id = track.id.trim_start_matches("ym-");
+        if !norm_id.is_empty() {
+            self.disliked_ids.insert(norm_id.to_string());
         }
+        let ck = crate::backend::wave_engine::canonical_track_key(&track.artist, &track.title);
+        if !ck.is_empty() {
+            self.disliked_meta.insert(ck);
+        }
+        let mk = crate::backend::providers::canonical_wave_meta_key(&track.artist, &track.title);
+        if !mk.is_empty() {
+            self.disliked_meta.insert(mk);
+        }
+        self.record_wave_cooldown(&track);
+        crate::backend::wave_engine::record_wave_reaction(
+            &track,
+            crate::backend::wave_engine::WaveReaction::Dislike,
+            false,
+        );
+        if self.is_wave_active {
+            backend.send_wave_feedback_async(
+                self.wave_settings.genre.clone(),
+                "dislike".to_string(),
+                track.id.clone(),
+                self.playback.position_sec as f64,
+                track.artist_id.clone(),
+            );
+        }
+
+        let removed_before = self
+            .queue
+            .iter()
+            .take(self.queue_index)
+            .filter(|t| t.id == track.id)
+            .count();
+        self.queue.retain(|t| t.id != track.id);
+        self.queue_index = self.queue_index.saturating_sub(removed_before);
+
         backend.dislike_wave_track_async(track.clone());
         self.push_toast(
             ToastKind::Info,
             format!("Трек скрыт из рекомендаций: {}", track.title),
         );
         if is_cur {
-            if let Some(next) = self.queue.get(self.queue_index).cloned() {
-                self.play_track_in_queue(next, None, false, backend);
+            if self.queue_index < self.queue.len() {
+                self.play_queue_index(self.queue_index, false, backend);
+            } else if let Some((art_id, art_name)) = self.active_artist_wave.clone() {
+                self.start_artist_wave(art_id, art_name, backend);
             } else if self.is_wave_active {
                 self.start_wave(false, backend);
+            } else {
+                backend.stop();
+                self.play_generation = self.play_generation.wrapping_add(1);
+                self.last_handled_play_gen = self.play_generation;
+                self.current_track = None;
+                self.stream_loaded = false;
+                self.is_loading_stream = false;
+                self.restored_position_sec = 0;
+                self.playback.is_playing = false;
+                self.queue_index = self.queue.len().saturating_sub(1);
             }
+        } else if self.queue_index >= self.queue.len() && !self.queue.is_empty() {
+            self.queue_index = self.queue.len() - 1;
         }
     }
 
@@ -1146,7 +1715,7 @@ impl AppState {
         FrontendSyncPrefs {
             theme_id: Some(self.theme_id.clone()),
             is_night_mode: Some(self.is_night_mode),
-            wave_settings: None,
+            wave_settings: serde_json::to_value(&self.wave_settings).ok(),
             online_favs: self.favorite_online.clone(),
             liked_artists: vec![],
         }
@@ -1189,8 +1758,13 @@ impl AppState {
                     .collect();
                 self.recent_tracks = recent;
                 self.top_tracks = top;
-                for (i, g) in eq_gains.iter().take(5).enumerate() {
-                    self.eq_gains[i] = *g;
+                if let Some(arr) = crate::backend::audio::migrate_eq_gains(&eq_gains) {
+                    self.eq_gains = arr;
+                } else {
+                    self.eq_gains = [0.0; 10];
+                    for (i, g) in eq_gains.iter().take(10).enumerate() {
+                        self.eq_gains[i] = *g;
+                    }
                 }
                 self.crossfade_ms = crossfade_ms as u32;
                 self.cache_size_mb = cache_size_mb;
@@ -1198,12 +1772,30 @@ impl AppState {
                 self.loudness_norm = loudness_norm;
                 self.hide_ai_tracks = hide_ai_tracks;
 
+                {
+                    let conn = backend.db.lock().unwrap_or_else(|e| e.into_inner());
+                    let (d_ids, d_meta) = crate::backend::db::load_disliked_tracks(&conn);
+                    self.disliked_ids = d_ids;
+                    self.disliked_meta = d_meta;
+                }
+
+                self.favorites_version = self.favorites_version.wrapping_add(1);
+                self.library_version = self.library_version.wrapping_add(1);
+                self.playlist_tracks_cache.clear();
+                if let NavTab::Playlist(ref pid) = self.active_tab {
+                    backend.load_playlist_tracks_async(pid.clone());
+                }
+
                 let favs = self.all_favorites();
-                self.daily_mix = curated::build_daily_mix_seeded(
+                crate::backend::wave_engine::hydrate_taste_profile(&favs, &self.recent_tracks);
+                self.daily_mix = curated::build_daily_mix_filtered(
                     &favs,
                     &self.recent_tracks,
                     &self.curated_playlists,
                     self.daily_mix_salt,
+                    &self.disliked_ids,
+                    &self.disliked_meta,
+                    self.hide_ai_tracks,
                 );
 
                 // Restore saved queue on first load
@@ -1215,6 +1807,11 @@ impl AppState {
                                 if let Some(idx) = self.queue.iter().position(|t| t.id == cid) {
                                     self.queue_index = idx;
                                     self.current_track = Some(self.queue[idx].clone());
+                                    self.stream_loaded = false;
+                                    self.restored_position_sec = qstate.position_sec;
+                                    self.playback.position_sec = qstate.position_sec;
+                                    self.playback.position_ms =
+                                        qstate.position_sec.saturating_mul(1000);
                                 }
                             }
                         }
@@ -1266,12 +1863,15 @@ impl AppState {
                     }
                 }
                 self.tracks = all_tracks;
+                self.favorites_version = self.favorites_version.wrapping_add(1);
+                self.library_version = self.library_version.wrapping_add(1);
             }
             BackendEvent::PlaylistTracksLoaded {
                 playlist_id,
                 tracks,
             } => {
                 self.playlist_tracks_cache.insert(playlist_id, tracks);
+                self.library_version = self.library_version.wrapping_add(1);
             }
             BackendEvent::SearchResults { generation, result } => {
                 if generation == self.search_generation {
@@ -1292,6 +1892,7 @@ impl AppState {
                 let raw_tracks = match result {
                     Ok(t) => t,
                     Err(e) => {
+                        self.pending_wave_advance = false;
                         if !append {
                             self.is_loading_stream = false;
                             self.push_toast(ToastKind::Warning, e);
@@ -1300,6 +1901,7 @@ impl AppState {
                     }
                 };
                 if raw_tracks.is_empty() {
+                    self.pending_wave_advance = false;
                     if !append {
                         self.is_loading_stream = false;
                         self.push_toast(
@@ -1316,28 +1918,83 @@ impl AppState {
                     .filter(|t| !self.is_in_wave_cooldown(t))
                     .cloned()
                     .collect();
-                let tracks = if cooled.is_empty() {
+                let pre_ranked = if cooled.is_empty() {
                     raw_tracks
                 } else {
                     cooled
                 };
+                let wave_ctx = crate::backend::wave_engine::WaveContext {
+                    mood: self.wave_settings.mood.clone(),
+                    activity: self.wave_settings.activity.clone(),
+                    character: self.wave_settings.character.clone(),
+                    genre: self.wave_settings.genre.clone(),
+                    language: self.wave_settings.language.clone(),
+                    source: self.wave_settings.source.clone(),
+                    hide_ai: self.hide_ai_tracks,
+                    hour_of_day: crate::backend::wave_engine::current_local_hour(),
+                };
+                let prev_art = if append {
+                    self.queue
+                        .last()
+                        .or(self.current_track.as_ref())
+                        .map(|t| t.artist.as_str())
+                } else {
+                    self.current_track.as_ref().map(|t| t.artist.as_str())
+                };
+                let ranked = crate::backend::wave_engine::rerank_and_diversify_candidates(
+                    pre_ranked.clone(),
+                    &self.favorite_ids,
+                    &self.disliked_ids,
+                    &self.disliked_meta,
+                    &wave_ctx,
+                    prev_art,
+                );
+                let tracks = if ranked.is_empty() { pre_ranked } else { ranked };
 
                 if append {
-                    let existing_ids: HashSet<String> =
+                    let old_len = self.queue.len();
+                    let mut existing_ids: HashSet<String> =
                         self.queue.iter().map(|t| t.id.clone()).collect();
-                    let existing_meta: HashSet<String> = self
+                    let mut existing_meta: HashSet<String> = self
                         .queue
                         .iter()
-                        .map(|t| normalize_track_meta_key(&t.artist, &t.title))
+                        .map(|t| {
+                            crate::backend::wave_engine::canonical_track_key(&t.artist, &t.title)
+                        })
+                        .filter(|k| !k.is_empty())
                         .collect();
                     for t in tracks {
-                        let meta = normalize_track_meta_key(&t.artist, &t.title);
-                        if !existing_ids.contains(&t.id) && !existing_meta.contains(&meta) {
+                        let meta =
+                            crate::backend::wave_engine::canonical_track_key(&t.artist, &t.title);
+                        let meta_dup = !meta.is_empty() && existing_meta.contains(&meta);
+                        if !existing_ids.contains(&t.id) && !meta_dup {
+                            existing_ids.insert(t.id.clone());
+                            if !meta.is_empty() {
+                                existing_meta.insert(meta);
+                            }
                             self.queue.push(t);
                         }
                     }
+                    // Advance if user manually pressed Next on last Wave track OR playback finished awaiting refill
+                    if self.queue.len() > old_len
+                        && (self.pending_wave_advance
+                            || self.playback.is_finished
+                            || self.last_finished_handled)
+                        && self.queue_index + 1 < self.queue.len()
+                    {
+                        let allow_cf = !self.pending_wave_advance;
+                        self.pending_wave_advance = false;
+                        let next_idx = self.queue_index + 1;
+                        self.play_queue_index(next_idx, allow_cf, backend);
+                    } else {
+                        self.pending_wave_advance = false;
+                    }
                 } else {
                     let first = tracks[0].clone();
+                    self.pending_seek_sec = None;
+                    self.pending_pause_after_start = false;
+                    self.last_finished_handled = false;
+                    self.pending_wave_advance = false;
                     self.play_track_in_queue(first, Some(tracks), false, backend);
                 }
             }
@@ -1380,13 +2037,16 @@ impl AppState {
                         lyrics.instrumental,
                         dur_sec,
                     );
-                    if self.lyrics.is_synced {
+                    if self.lyrics.is_synced
+                        && self.lyrics_aligned_for_track_id.as_deref() != Some(track_id.as_str())
+                    {
                         if let Some(audio_url) =
                             self.current_track.as_ref().map(|t| t.audio_url.clone())
                         {
                             if let Some(env) = self.vocal_envelopes.get(&audio_url).cloned() {
                                 self.lyrics
                                     .align_with_vocal_envelope(&env.energy, env.frame_ms);
+                                self.lyrics_aligned_for_track_id = Some(track_id.clone());
                             }
                         }
                     }
@@ -1396,19 +2056,33 @@ impl AppState {
                 audio_url,
                 envelope,
             } => {
-                if self.vocal_envelopes.len() >= 16 {
-                    if let Some(first_key) = self.vocal_envelopes.keys().next().cloned() {
-                        self.vocal_envelopes.remove(&first_key);
+                self.vocal_envelope_in_flight.remove(&audio_url);
+                if self.vocal_envelopes.len() >= 16 && !self.vocal_envelopes.contains_key(&audio_url)
+                {
+                    let cur_url = self.current_track.as_ref().map(|t| t.audio_url.as_str());
+                    if let Some(evict_key) = self
+                        .vocal_envelopes
+                        .keys()
+                        .find(|k| Some(k.as_str()) != cur_url)
+                        .cloned()
+                    {
+                        self.vocal_envelopes.remove(&evict_key);
                     }
                 }
-                let is_current = self
+                let cur_id = self
                     .current_track
                     .as_ref()
-                    .map(|t| t.audio_url == audio_url)
-                    .unwrap_or(false);
-                if is_current && self.lyrics.is_synced {
-                    self.lyrics
-                        .align_with_vocal_envelope(&envelope.energy, envelope.frame_ms);
+                    .filter(|t| t.audio_url == audio_url)
+                    .map(|t| t.id.clone());
+                if let Some(cid) = cur_id {
+                    if self.lyrics.is_synced
+                        && self.lyrics_track_id.as_deref() == Some(cid.as_str())
+                        && self.lyrics_aligned_for_track_id.as_deref() != Some(cid.as_str())
+                    {
+                        self.lyrics
+                            .align_with_vocal_envelope(&envelope.energy, envelope.frame_ms);
+                        self.lyrics_aligned_for_track_id = Some(cid);
+                    }
                 }
                 self.vocal_envelopes.insert(audio_url, envelope);
             }
@@ -1437,7 +2111,11 @@ impl AppState {
                 self.cache_size_mb = mb;
             }
             BackendEvent::PlaybackStarted { track_id, ok } => {
-                if self.current_track.as_ref().map(|t| t.id.as_str()) == Some(&track_id) {
+                if self.current_track.as_ref().map(|t| t.id.as_str()) == Some(&track_id)
+                    && self.last_handled_play_gen != self.play_generation
+                    && self.is_loading_stream
+                {
+                    self.last_handled_play_gen = self.play_generation;
                     self.is_loading_stream = false;
                     match ok {
                         Ok(()) => {
@@ -1451,9 +2129,12 @@ impl AppState {
                                 backend.pause();
                                 self.playback.is_playing = false;
                             }
-                            // Retry vocal envelope analysis once track starts streaming/caching
+                            // Retry vocal envelope analysis once track starts streaming/caching (only if not already in-flight)
                             if let Some(ref cur) = self.current_track {
-                                if !self.vocal_envelopes.contains_key(&cur.audio_url) {
+                                if !cur.audio_url.trim().is_empty()
+                                    && !self.vocal_envelopes.contains_key(&cur.audio_url)
+                                    && self.vocal_envelope_in_flight.insert(cur.audio_url.clone())
+                                {
                                     backend.load_vocal_envelope_async(cur.audio_url.clone());
                                 }
                             }
@@ -1464,7 +2145,7 @@ impl AppState {
                             self.consecutive_play_errors =
                                 self.consecutive_play_errors.saturating_add(1);
                             if self.is_wave_active && self.consecutive_play_errors <= 3 {
-                                self.play_next(false, backend);
+                                self.play_next_internal(false, false, backend);
                             } else {
                                 self.push_toast(
                                     ToastKind::Error,
@@ -1477,24 +2158,65 @@ impl AppState {
             }
             BackendEvent::MediaControl(action) => match action.as_str() {
                 "play" => {
-                    backend.resume();
-                    self.playback.is_playing = true;
+                    if self.current_track.is_none() {
+                        self.toggle_play_pause(backend);
+                    } else if !self.is_loading_stream
+                        && (!self.stream_loaded
+                            || !self.playback.has_loaded_source
+                            || self.playback.is_finished)
+                    {
+                        self.start_restored_or_finished_current(backend);
+                    } else if self.is_loading_stream && self.stream_loaded {
+                        self.pending_pause_after_start = false;
+                    } else {
+                        backend.resume();
+                        self.playback.is_playing = true;
+                        if let Some(ref snap) = self.room_snapshot {
+                            if snap.is_host || snap.permissions.allow_playback_control {
+                                let pos_sec = self.playback.position_ms as f64 / 1000.0;
+                                self.last_room_local_push_at = Some(Instant::now());
+                                backend.room_sync_playback_async(
+                                    snap.code.clone(),
+                                    self.current_track.clone(),
+                                    pos_sec,
+                                    true,
+                                );
+                            }
+                        }
+                    }
                 }
                 "pause" => {
                     backend.pause();
                     self.playback.is_playing = false;
+                    if let Some(ref snap) = self.room_snapshot {
+                        if snap.is_host || snap.permissions.allow_playback_control {
+                            let pos_sec = self.playback.position_ms as f64 / 1000.0;
+                            self.last_room_local_push_at = Some(Instant::now());
+                            backend.room_sync_playback_async(
+                                snap.code.clone(),
+                                self.current_track.clone(),
+                                pos_sec,
+                                false,
+                            );
+                        }
+                    }
                 }
                 "toggle" => self.toggle_play_pause(backend),
                 "next" => self.play_next(false, backend),
                 "previous" => self.play_prev(backend),
                 "stop" => {
                     backend.stop();
+                    self.play_generation = self.play_generation.wrapping_add(1);
+                    self.last_handled_play_gen = self.play_generation;
+                    self.stream_loaded = false;
+                    self.is_loading_stream = false;
+                    self.restored_position_sec = 0;
                     self.playback.is_playing = false;
                 }
                 _ => {}
             },
             BackendEvent::MediaSeek(sec) => {
-                backend.seek(sec);
+                self.seek_to(sec, backend);
             }
             BackendEvent::LanHostStarted(info) => {
                 self.lan_host_info = Some(info);
@@ -1519,6 +2241,44 @@ impl AppState {
                 );
             }
             BackendEvent::SyncImported(summary) => {
+                if let Some(ref tid) = summary.frontend_prefs.theme_id {
+                    let trimmed = tid.trim();
+                    if !trimmed.is_empty() {
+                        self.theme_id = trimmed.to_string();
+                        backend.set_setting_async("ui_theme_id".to_string(), trimmed.to_string());
+                    }
+                }
+                if let Some(night) = summary.frontend_prefs.is_night_mode {
+                    self.is_night_mode = night;
+                    backend.set_setting_async(
+                        "ui_night_mode".to_string(),
+                        if night { "1" } else { "0" }.to_string(),
+                    );
+                }
+                if let Some(ref ws_val) = summary.frontend_prefs.wave_settings {
+                    if let Ok(mut ws) = serde_json::from_value::<WaveSettings>(ws_val.clone()) {
+                        ws.source = normalize_wave_source(&ws.source);
+                        if ws
+                            .language
+                            .as_deref()
+                            .map(|l| {
+                                let t = l.trim();
+                                t.is_empty()
+                                    || t.eq_ignore_ascii_case("любой")
+                                    || t.eq_ignore_ascii_case("any")
+                            })
+                            .unwrap_or(false)
+                        {
+                            ws.language = None;
+                        }
+                        self.wave_settings = ws;
+                        if let Ok(json_str) = serde_json::to_string(&self.wave_settings) {
+                            backend.set_setting_async("abyss_wave_settings".to_string(), json_str);
+                        }
+                    }
+                }
+                self.favorites_version = self.favorites_version.wrapping_add(1);
+                self.library_version = self.library_version.wrapping_add(1);
                 self.push_toast(
                     ToastKind::Success,
                     format!(
@@ -1564,18 +2324,25 @@ impl AppState {
                 self.update_info = Some(info);
             }
             BackendEvent::AppUpdateProgress { stage, percent, .. } => {
-                self.update_progress = Some((stage, percent));
+                if stage == "error" {
+                    self.update_progress = None;
+                } else {
+                    self.update_progress = Some((stage, percent));
+                }
             }
             BackendEvent::RemoteCuratedLoaded(json_str) => {
                 let parsed = curated::parse_curated_playlists_json(&json_str);
                 if !parsed.is_empty() {
                     self.curated_playlists = parsed;
                     let favs = self.all_favorites();
-                    self.daily_mix = curated::build_daily_mix_seeded(
+                    self.daily_mix = curated::build_daily_mix_filtered(
                         &favs,
                         &self.recent_tracks,
                         &self.curated_playlists,
                         self.daily_mix_salt,
+                        &self.disliked_ids,
+                        &self.disliked_meta,
+                        self.hide_ai_tracks,
                     );
                 }
             }
@@ -1616,14 +2383,57 @@ impl AppState {
                     Ok(snap) => {
                         if !snap.is_active {
                             self.room_snapshot = None;
+                            self.last_room_updated_at = None;
+                            self.last_room_local_push_at = None;
                             self.push_toast(ToastKind::Info, "Хост закрыл комнату");
                             return;
                         }
-                        // If guest: synchronize track, play/pause, and position drift > 3.5s
-                        if !snap.is_host {
-                            if let Some(ref host_track) = snap.current_track {
+                        let same_room = self
+                            .room_snapshot
+                            .as_ref()
+                            .map(|prev| prev.code == snap.code)
+                            .unwrap_or(false);
+                        if !same_room {
+                            self.last_room_updated_at = None;
+                            self.last_room_local_push_at = None;
+                        }
+
+                        // Drop stale snapshots older than last_room_updated_at
+                        if let Some(ref prev_ts) = self.last_room_updated_at {
+                            if !snap.updated_at.is_empty()
+                                && snap.updated_at.as_str() < prev_ts.as_str()
+                            {
+                                return;
+                            }
+                        }
+
+                        let updated_at_changed = self.last_room_updated_at.as_deref()
+                            != Some(snap.updated_at.as_str());
+                        let recent_local_push = self
+                            .last_room_local_push_at
+                            .map(|t| t.elapsed() < Duration::from_millis(1200))
+                            .unwrap_or(false);
+
+                        // Apply remote playback state:
+                        // - Guests ALWAYS follow room snapshot with from_room_sync = true (never echoing 0.0s back!)
+                        // - Hosts ALSO accept remote changes when allow_playback_control is true AND updated_at changed from another participant!
+                        let should_apply_remote = if !snap.is_host {
+                            true
+                        } else {
+                            snap.permissions.allow_playback_control
+                                && updated_at_changed
+                                && !recent_local_push
+                                && self.last_room_updated_at.is_some()
+                        };
+
+                        if should_apply_remote {
+                            if let Some(ref remote_track) = snap.current_track {
                                 let cur_id = self.current_track.as_ref().map(|t| t.id.as_str());
-                                if cur_id != Some(host_track.id.as_str()) {
+                                let needs_reload = cur_id != Some(remote_track.id.as_str())
+                                    || (!self.stream_loaded
+                                        && !self.is_loading_stream
+                                        && snap.is_playing);
+                                if needs_reload {
                                     self.is_wave_active = false;
                                     self.pending_seek_sec = if snap.position_sec > 2.0 {
                                         Some(snap.position_sec as u64)
@@ -1631,10 +2441,12 @@ impl AppState {
                                         None
                                     };
                                     self.pending_pause_after_start = !snap.is_playing;
-                                    self.play_track_in_queue(
-                                        host_track.clone(),
+                                    self.play_track_internal(
+                                        remote_track.clone(),
+                                        None,
                                         None,
                                         false,
+                                        true,
                                         backend,
                                     );
                                 } else {
@@ -1648,14 +2460,20 @@ impl AppState {
                                         backend.pause();
                                         self.playback.is_playing = false;
                                     }
-                                    let drift =
-                                        (self.playback.position_sec as f64 - snap.position_sec)
-                                            .abs();
+                                    let local_pos = self.playback.position_ms as f64 / 1000.0;
+                                    let drift = (local_pos - snap.position_sec).abs();
                                     if snap.is_playing && drift > 3.5 && !self.is_loading_stream {
                                         backend.seek(snap.position_sec.max(0.0) as u64);
                                     }
                                 }
                             }
+                        }
+
+                        if !snap.updated_at.is_empty() {
+                            if updated_at_changed && recent_local_push {
+                                self.last_room_local_push_at = None;
+                            }
+                            self.last_room_updated_at = Some(snap.updated_at.clone());
                         }
                         self.room_snapshot = Some(snap);
                     }
@@ -1668,6 +2486,8 @@ impl AppState {
             }
             BackendEvent::RoomClosed => {
                 self.room_snapshot = None;
+                self.last_room_updated_at = None;
+                self.last_room_local_push_at = None;
                 self.push_toast(ToastKind::Info, "Вы вышли из комнаты");
             }
             BackendEvent::Toast { kind, message } => {
@@ -1677,22 +2497,52 @@ impl AppState {
         }
     }
 
+    pub fn flush_before_exit(&mut self, backend: &Backend) {
+        if let Some((pl, _, _)) = self.pending_deleted_playlist.take() {
+            let _ = backend.delete_playlist(&pl.id);
+        }
+        if !self.queue.is_empty() || self.current_track.is_some() {
+            let pos = if self.stream_loaded || self.playback.has_loaded_source {
+                self.playback.position_sec
+            } else {
+                self.restored_position_sec.max(self.playback.position_sec)
+            };
+            let qstate = QueueState {
+                track_ids: self.queue.iter().map(|t| t.id.clone()).collect(),
+                current_track_id: self.current_track.as_ref().map(|t| t.id.clone()),
+                position_sec: pos,
+                queue_tracks: self.queue.iter().take(120).cloned().collect(),
+            };
+            backend.save_queue_state(&qstate);
+        }
+        backend.clear_discord_rpc();
+        backend.stop();
+        self.stream_loaded = false;
+        self.playback.is_playing = false;
+    }
+
     pub fn tick(&mut self, backend: &Backend) {
         self.prune_toasts();
 
-        // Commit pending playlist deletion after the 6-second Undo window expires
+        // Commit pending playlist deletion asynchronously after the 6-second Undo window expires
         if let Some((_, _, deleted_at)) = &self.pending_deleted_playlist {
             if deleted_at.elapsed() >= Duration::from_secs(UNDO_PLAYLIST_DELETE_SECS) {
                 if let Some((pl, _, _)) = self.pending_deleted_playlist.take() {
-                    if let Err(e) = backend.delete_playlist(&pl.id) {
-                        self.push_toast(ToastKind::Error, e);
-                    }
+                    backend.delete_playlist_async(pl.id);
                 }
             }
         }
 
         // Poll direct in-process playback status (microsecond atomic reads!)
-        let st = backend.playback_status();
+        let mut st = backend.playback_status();
+        if !st.has_loaded_source
+            && !self.stream_loaded
+            && self.current_track.is_some()
+            && self.restored_position_sec > 0
+        {
+            st.position_sec = self.restored_position_sec;
+            st.position_ms = self.restored_position_sec.saturating_mul(1000);
+        }
         self.playback = st;
 
         // Reset consecutive Wave skip streak once user has listened for >= 20s
@@ -1702,6 +2552,34 @@ impl AppState {
             && self.wave_consecutive_skips > 0
         {
             self.wave_consecutive_skips = 0;
+        }
+
+        // Proactive Crossfade before track finishes
+        if self.crossfade_ms > 0
+            && self.playback.is_playing
+            && self.playback.has_loaded_source
+            && self.repeat_mode != RepeatMode::One
+            && !self.is_loading_stream
+        {
+            if let Some(ref cur) = self.current_track {
+                let duration_ms = cur.duration_seconds.saturating_mul(1000);
+                let cf_ms = self.crossfade_ms as u64;
+                if duration_ms > cf_ms + 1500
+                    && duration_ms.saturating_sub(self.playback.position_ms) <= cf_ms
+                    && self.crossfade_triggered_for_id.as_deref() != Some(cur.id.as_str())
+                {
+                    let has_next = (self.shuffle_enabled
+                        && !self.is_wave_active
+                        && self.queue.len() > 1)
+                        || self.queue_index + 1 < self.queue.len()
+                        || (self.repeat_mode == RepeatMode::All && !self.queue.is_empty())
+                        || self.is_wave_active;
+                    if has_next {
+                        self.crossfade_triggered_for_id = Some(cur.id.clone());
+                        self.play_next(true, backend);
+                    }
+                }
+            }
         }
 
         // Auto-advance when track finishes
@@ -1731,13 +2609,13 @@ impl AppState {
             }
         }
 
-        // Record listening time every 5 seconds while playing
+        // Record listening time asynchronously every 5 seconds while playing
         if self.last_stats_tick.elapsed() >= Duration::from_secs(5) {
             self.last_stats_tick = Instant::now();
             if self.playback.is_playing {
                 if let Some(ref cur) = self.current_track {
                     self.accumulated_listen_sec += 5;
-                    backend.record_listening_time(cur, 5);
+                    backend.record_listening_time_async(cur.clone(), 5);
                 }
             }
         }
@@ -1764,13 +2642,30 @@ impl AppState {
             }
         }
 
-        // Update Discord RPC every 4 seconds
-        if self.last_discord_sync.elapsed() >= Duration::from_secs(4) {
-            self.last_discord_sync = Instant::now();
-            self.discord_rpc_status = backend.discord_rpc_status();
-            if let Some(ref cur) = self.current_track {
+        // Discord RPC: only push on track change, play/pause toggle, seek (>2s drift), or enable toggle;
+        // clear once when disabled or no current track.
+        if !self.discord_rpc_enabled || self.current_track.is_none() {
+            if !self.discord_rpc_cleared {
+                backend.clear_discord_rpc();
+                self.discord_rpc_cleared = true;
+                self.last_discord_track_id = None;
+                self.last_discord_enabled = self.discord_rpc_enabled;
+            }
+        } else if let Some(ref cur) = self.current_track {
+            let expected_pos = if self.last_discord_is_playing {
+                self.last_discord_pos_sec
+                    .saturating_add(self.last_discord_synced_at.elapsed().as_secs())
+            } else {
+                self.last_discord_pos_sec
+            };
+            let pos_drift = self.playback.position_sec.abs_diff(expected_pos);
+            let track_changed = self.last_discord_track_id.as_deref() != Some(cur.id.as_str());
+            let play_changed = self.last_discord_is_playing != self.playback.is_playing;
+            let toggle_changed = !self.last_discord_enabled || self.discord_rpc_cleared;
+
+            if track_changed || play_changed || toggle_changed || pos_drift > 2 {
                 backend.update_discord_rpc(DiscordRpcPayload {
-                    enabled: self.discord_rpc_enabled,
+                    enabled: true,
                     title: Some(cur.title.clone()),
                     artist: Some(cur.artist.clone()),
                     album: Some(cur.album.clone()),
@@ -1781,18 +2676,29 @@ impl AppState {
                     button_url: None,
                     button_label: None,
                 });
+                self.discord_rpc_cleared = false;
+                self.last_discord_track_id = Some(cur.id.clone());
+                self.last_discord_is_playing = self.playback.is_playing;
+                self.last_discord_enabled = true;
+                self.last_discord_pos_sec = self.playback.position_sec;
+                self.last_discord_synced_at = Instant::now();
             }
         }
+        if self.last_discord_sync.elapsed() >= Duration::from_secs(4) {
+            self.last_discord_sync = Instant::now();
+            self.discord_rpc_status = backend.discord_rpc_status();
+        }
 
-        // Poll listening room every 2.5 seconds when active (and keep host playback synced)
+        // Poll listening room every 2.5 seconds when active (host pushes heartbeat only when guests can't hijack)
         if self.last_room_poll.elapsed() >= Duration::from_millis(2500) {
             if let Some(ref snap) = self.room_snapshot {
                 self.last_room_poll = Instant::now();
-                if snap.is_host {
+                if snap.is_host && !snap.permissions.allow_playback_control {
+                    let pos_sec = self.playback.position_ms as f64 / 1000.0;
                     backend.room_sync_playback_async(
                         snap.code.clone(),
                         self.current_track.clone(),
-                        self.playback.position_sec as f64,
+                        pos_sec,
                         self.playback.is_playing,
                     );
                 }
@@ -1833,7 +2739,7 @@ mod tests {
         let mut cooldown: VecDeque<(String, String)> = VecDeque::new();
         for i in 0..75 {
             let t = dummy_track(i);
-            let meta = normalize_track_meta_key(&t.artist, &t.title);
+            let meta = crate::backend::wave_engine::canonical_track_key(&t.artist, &t.title);
             cooldown.push_back((t.id, meta));
             while cooldown.len() > WAVE_COOLDOWN_CAPACITY {
                 cooldown.pop_front();
