@@ -211,13 +211,42 @@ impl SessionTasteEngine {
 
     /// Gently blend session vector back toward long-term taste + current time-of-day hypercontext.
     fn effective_target_vec(&self, ctx: &WaveContext) -> TasteVec {
+        let has_targeted_style = ctx
+            .genre
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
+            || ctx
+                .mood
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+            || ctx
+                .activity
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some();
+
+        let (sess_w, lt_w) = if has_targeted_style {
+            (0.88_f32, 0.12_f32)
+        } else {
+            (0.72_f32, 0.28_f32)
+        };
         let mut target = [0.0f32; 6];
         for k in 0..6 {
-            target[k] = (self.session_vec[k] * 0.72 + self.long_term_vec[k] * 0.28).clamp(0.0, 1.0);
+            target[k] = (self.session_vec[k] * sess_w + self.long_term_vec[k] * lt_w).clamp(0.0, 1.0);
+        }
+        // When user requests a targeted genre/mood/activity, don't let long-term familiarity bias
+        // overpower fresh genre-accurate candidates (overridden below if character == "Любимое").
+        if has_targeted_style {
+            target[3] = 0.25;
         }
 
-        // Hyper-context: Time of day (subtle shift unless user explicitly picks mood/activity)
-        if ctx.mood.is_none() && ctx.activity.is_none() {
+        // Hyper-context: Time of day (subtle shift unless user explicitly picks genre/mood/activity)
+        if !has_targeted_style {
             let night_shift = match ctx.hour_of_day {
                 23 | 0..=5 => 0.16,
                 19..=22 => 0.06,
@@ -228,37 +257,122 @@ impl SessionTasteEngine {
         }
 
         // Explicit Wave settings override target vector dimensions
-        if let Some(ref lang) = ctx.language {
-            let l = lang.to_lowercase();
-            if l.contains("рус") {
-                target[0] = 0.95;
-            } else if l.contains("англ") {
-                target[0] = 0.05;
+        if let Some(ref g) = ctx.genre {
+            let gl = g.trim().to_lowercase();
+            if gl.contains("фонк") || gl.contains("phonk") {
+                target[1] = 0.72;
+                target[4] = 0.75;
+                target[5] = 0.70;
+            } else if gl.contains("хип-хоп") || gl.contains("хип") || gl.contains("рэп") {
+                target[1] = 0.78;
+                target[4] = 0.35;
+                target[5] = 0.45;
+            } else if gl.contains("метал") {
+                target[1] = 0.72;
+                target[2] = 0.65;
+                target[4] = 0.30;
+                target[5] = 0.28;
+            } else if gl.contains("рок") {
+                target[1] = 0.52;
+                target[2] = 0.58;
+                target[4] = 0.28;
+                target[5] = 0.34;
+            } else if gl.contains("синтвейв") || gl.contains("ночной вайб") {
+                target[1] = 0.20;
+                target[4] = 0.45;
+                target[5] = 0.86;
+            } else if gl.contains("электрон") || gl.contains("биг-бит") || gl.contains("битпоп") {
+                target[1] = 0.34;
+                target[4] = 0.55;
+                target[5] = 0.48;
+            } else if gl.contains("лоу-фай") || gl.contains("lofi") || gl.contains("lo-fi") {
+                target[1] = 0.12;
+                target[4] = 0.60;
+                target[5] = 0.92;
+            } else if gl.contains("инди") {
+                target[1] = 0.26;
+                target[4] = 0.45;
+                target[5] = 0.62;
+            } else if gl.contains("акуст") {
+                target[1] = 0.14;
+                target[4] = 0.22;
+                target[5] = 0.78;
+            } else if gl.contains("r'n'b") || gl.contains("rnb") || gl.contains("r&b") {
+                target[1] = 0.38;
+                target[4] = 0.25;
+                target[5] = 0.68;
+            } else if gl.contains("джаз") || gl.contains("бибоп") {
+                target[1] = 0.14;
+                target[2] = 0.70;
+                target[4] = 0.25;
+                target[5] = 0.72;
+            } else if gl.contains("классик") {
+                target[1] = 0.08;
+                target[2] = 0.82;
+                target[4] = 0.12;
+                target[5] = 0.75;
+            } else if gl.contains("шансон") {
+                target[0] = 0.92;
+                target[1] = 0.28;
+                target[4] = 0.18;
+                target[5] = 0.55;
+            } else if gl.contains("поп") {
+                target[1] = 0.28;
+                target[4] = 0.15;
+                target[5] = 0.30;
+            }
+        }
+        if let Some(ref m) = ctx.mood {
+            let ml = m.trim().to_lowercase();
+            if ml.contains("бодр") || ml.contains("весёл") || ml.contains("весел") {
+                target[5] = 0.15;
+            } else if ml.contains("романт") {
+                target[5] = 0.72;
+                target[1] = 0.20;
+            } else if ml.contains("спокой") || ml.contains("груст") {
+                target[5] = 0.85;
+                target[1] = 0.18;
+            } else if ml.contains("мрач") {
+                target[5] = 0.85;
+            }
+        }
+        if let Some(ref act) = ctx.activity {
+            let al = act.trim().to_lowercase();
+            if al.contains("трен") {
+                target[5] = 0.12;
+                target[1] = (target[1] + 0.18).min(1.0);
+            } else if al.contains("код") {
+                target[5] = 0.80;
+                target[1] = 0.15;
+            } else if al.contains("дорог") {
+                target[5] = 0.32;
+                target[1] = 0.55;
+            } else if al.contains("ноч") || al.contains("чилл") || al.contains("фокус") {
+                target[5] = 0.82;
+                target[1] = 0.18;
             }
         }
         if let Some(ref ch) = ctx.character {
-            let c = ch.to_lowercase();
+            let c = ch.trim().to_lowercase();
             if c.contains("любим") {
                 target[3] = 0.90;
             } else if c.contains("незнаком") || c.contains("новин") {
                 target[3] = 0.08;
             }
         }
-        if let Some(ref m) = ctx.mood {
-            let ml = m.to_lowercase();
-            if ml.contains("бодр") || ml.contains("весёл") || ml.contains("весел") {
-                target[5] = 0.15;
-            } else if ml.contains("спокой") || ml.contains("груст") || ml.contains("мрач") {
-                target[5] = 0.85;
-            }
-        }
-        if let Some(ref act) = ctx.activity {
-            let al = act.to_lowercase();
-            if al.contains("трен") {
-                target[5] = 0.12;
-                target[1] = (target[1] + 0.18).min(1.0);
-            } else if al.contains("ноч") || al.contains("чилл") || al.contains("фокус") {
-                target[5] = 0.82;
+        if let Some(ref lang) = ctx.language {
+            let l = lang.trim().to_lowercase();
+            if l.contains("рус") || l == "ru" || l == "russian" {
+                target[0] = 0.95;
+            } else if l.contains("англ")
+                || l.contains("иностр")
+                || l.contains("english")
+                || l == "en"
+            {
+                target[0] = 0.05;
+            } else if l.contains("без слов") || l.contains("инструм") || l.contains("instrumental")
+            {
+                target[1] = 0.08;
             }
         }
 
@@ -520,6 +634,69 @@ pub fn rerank_and_diversify_candidates(
         .into_iter()
         .filter_map(|k| best_by_canonical.remove(&k))
         .collect();
+
+    // Hard language filter (falls back to pre-filtered candidates only if 0 tracks survive)
+    let active_lang = ctx
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.eq_ignore_ascii_case("любой")
+                && !l.eq_ignore_ascii_case("any")
+        });
+    let deduped = if let Some(lang) = active_lang {
+        let lang_low = lang.to_lowercase();
+        let is_instrumental = lang_low.contains("без слов")
+            || lang_low.contains("инструм")
+            || lang_low.contains("instrumental");
+        let lang_filtered: Vec<TrackItem> = deduped
+            .iter()
+            .filter(|t| {
+                if is_instrumental && t.is_explicit {
+                    return false;
+                }
+                importer::matches_wave_language_filter(&t.title, &t.artist, Some(lang), false)
+            })
+            .cloned()
+            .collect();
+        if !lang_filtered.is_empty() {
+            lang_filtered
+        } else {
+            deduped
+        }
+    } else {
+        deduped
+    };
+
+    let char_low = ctx
+        .character
+        .as_deref()
+        .map(|c| c.trim().to_lowercase())
+        .unwrap_or_default();
+    let is_strict_unfamiliar = char_low.contains("незнаком");
+    let is_new_releases = char_low.contains("новин");
+    let want_unfamiliar = is_strict_unfamiliar || is_new_releases;
+    let want_familiar = char_low.contains("любим");
+    let want_popular = char_low.contains("популярн");
+
+    // Hard-exclude all favorites when user explicitly selected «Незнакомое»
+    // (fallback to pre-filtered candidates only if 0 non-favorite tracks remain)
+    let deduped = if is_strict_unfamiliar {
+        let non_favs: Vec<TrackItem> = deduped
+            .iter()
+            .filter(|t| !favorite_ids.contains(&t.id) && !t.is_favorite)
+            .cloned()
+            .collect();
+        if !non_favs.is_empty() {
+            non_favs
+        } else {
+            deduped
+        }
+    } else {
+        deduped
+    };
+
     if deduped.len() <= 1 {
         return deduped;
     }
@@ -536,19 +713,24 @@ pub fn rerank_and_diversify_candidates(
         )
     };
 
-    let want_unfamiliar = ctx
-        .character
+    let has_targeted_style = ctx
+        .genre
         .as_deref()
-        .map(|c| {
-            let l = c.to_lowercase();
-            l.contains("незнаком") || l.contains("новин")
-        })
-        .unwrap_or(false);
-    let want_familiar = ctx
-        .character
-        .as_deref()
-        .map(|c| c.to_lowercase().contains("любим"))
-        .unwrap_or(false);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+        || ctx
+            .mood
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
+        || ctx
+            .activity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
 
     struct ScoredTrack {
         track: TrackItem,
@@ -582,7 +764,7 @@ pub fn rerank_and_diversify_candidates(
         .map(|(orig_idx, track)| {
             let ak = primary_artist_key(&track.artist);
             let pk = provider_of(&track);
-            let is_fav = favorite_ids.contains(&track.id);
+            let is_fav = favorite_ids.contains(&track.id) || track.is_favorite;
             let lt_aff = lt_artists.get(&ak).copied().unwrap_or(0.0);
             let is_familiar = is_fav || lt_aff >= 0.8;
             let features = extract_track_features(&track, is_familiar);
@@ -590,11 +772,28 @@ pub fn rerank_and_diversify_candidates(
             // Base cosine similarity with session+long-term+hypercontext target
             let mut score = cosine_similarity(&features, &target_vec) * 1.25;
 
-            // Preserve gentle upstream order relevance (Yandex Sona / Deezer order signal)
-            score += 0.22 * (1.0 - (orig_idx as f32 / 40.0).min(1.0));
+            // Preserve upstream order relevance (strongest for «Популярное» & targeted genre/mood/activity)
+            let order_score = 1.0 - (orig_idx as f32 / 40.0).min(1.0);
+            let order_weight = if want_popular {
+                0.55
+            } else if has_targeted_style {
+                0.42
+            } else {
+                0.22
+            };
+            score += order_weight * order_score;
 
-            // Long-term artist affinity (mild cap so favorites don't drown out discoveries)
-            score += (lt_aff.min(3.0) / 3.0) * if want_unfamiliar { -0.25 } else { 0.30 };
+            // Long-term artist affinity (strongly penalized for «Незнакомое», dampened for targeted styles)
+            let lt_weight = if is_strict_unfamiliar {
+                -0.55
+            } else if is_new_releases {
+                -0.25
+            } else if has_targeted_style {
+                0.06
+            } else {
+                0.30
+            };
+            score += (lt_aff.min(3.0) / 3.0) * lt_weight;
 
             // Real-time session feedback delta (immediate reaction to skips & likes!)
             if let Some(&d) = sess_delta.get(&ak) {
@@ -605,8 +804,12 @@ pub fn rerank_and_diversify_candidates(
             }
 
             // Exploitation / Exploration shaping
-            if want_familiar && is_familiar {
-                score += 0.55;
+            if want_familiar {
+                if is_fav {
+                    score += 0.85;
+                } else if is_familiar {
+                    score += 0.45;
+                }
             } else if want_unfamiliar && !is_fav {
                 score += 0.65;
             }
@@ -656,14 +859,17 @@ pub fn rerank_and_diversify_candidates(
             .iter()
             .rev()
             .take(9)
-            .filter(|t| favorite_ids.contains(&t.id))
+            .filter(|t| favorite_ids.contains(&t.id) || t.is_favorite)
             .count();
         let fav_cap_hit = !want_familiar && has_non_fav_available && favs_in_last_10 >= 6;
+        let must_pick_non_fav =
+            (force_non_fav_slot || fav_cap_hit) && !want_familiar && has_non_fav_available;
 
-        // Track minimum provider count among currently available providers for fair YM/SP/SC mixing
+        // Track minimum provider count among eligible candidates for fair YM/SP/SC mixing
         let min_prov_cnt = if is_all_mode {
             remaining
                 .iter()
+                .filter(|c| !(must_pick_non_fav && c.is_favorite))
                 .map(|c| provider_counts.get(c.provider_key).copied().unwrap_or(0))
                 .min()
                 .unwrap_or(0)
@@ -675,6 +881,11 @@ pub fn rerank_and_diversify_candidates(
         let mut best_mmr = f32::NEG_INFINITY;
 
         for (i, cand) in remaining.iter().enumerate() {
+            // Hard discovery slot enforcement: favorites can NEVER override a discovery slot
+            if must_pick_non_fav && cand.is_favorite {
+                continue;
+            }
+
             let max_sim = picked_features
                 .iter()
                 .rev()
@@ -696,14 +907,8 @@ pub fn rerank_and_diversify_candidates(
                 mmr -= 0.65;
             }
 
-            // Guarantee >= 30% non-favorite discoveries in every 10-track window
-            if (force_non_fav_slot || fav_cap_hit) && has_non_fav_available {
-                if !cand.is_favorite {
-                    mmr += 2.2;
-                } else {
-                    mmr -= 1.8;
-                }
-            } else if !want_familiar && !cand.is_familiar && (slot_idx % 3 == 2) {
+            // Additional gentle boost for unfamiliar tracks on non-forced slots
+            if !want_familiar && !cand.is_familiar && (slot_idx % 3 == 2) {
                 mmr += 0.40;
             }
 
@@ -746,6 +951,8 @@ pub fn rerank_and_diversify_candidates(
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn mk_track(id: &str, artist: &str, title: &str, src: &str) -> TrackItem {
         TrackItem {
             id: id.to_string(),
@@ -766,6 +973,8 @@ mod tests {
 
     #[test]
     fn canonical_dedup_prefers_better_source_and_strips_noise() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_taste_engine();
         let ctx = WaveContext {
             mood: None,
             activity: None,
@@ -796,6 +1005,8 @@ mod tests {
 
     #[test]
     fn mmr_separates_consecutive_same_artist() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_taste_engine();
         let ctx = WaveContext {
             mood: None,
             activity: None,
@@ -820,5 +1031,280 @@ mod tests {
             Some("Artist A"),
         );
         assert_eq!(out[0].artist, "Artist B");
+    }
+
+    #[test]
+    fn unfamiliar_character_hard_excludes_all_favorites() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_taste_engine();
+
+        let mut fav_tracks = Vec::new();
+        let mut fav_ids = HashSet::new();
+        for i in 0..5 {
+            let mut t = mk_track(
+                &format!("fav-{}", i),
+                &format!("FavArtist {}", i),
+                &format!("Hit Song {}", i),
+                "yandex",
+            );
+            if i >= 3 {
+                t.is_favorite = true; // test TrackItem.is_favorite flag even without favorite_ids
+            } else {
+                fav_ids.insert(t.id.clone());
+            }
+            fav_tracks.push(t);
+        }
+        hydrate_taste_profile(&fav_tracks, &[]);
+
+        let mut candidates = fav_tracks;
+        for i in 0..10 {
+            candidates.push(mk_track(
+                &format!("new-{}", i),
+                &format!("FreshArtist {}", i),
+                &format!("Discovery {}", i),
+                "spotify",
+            ));
+        }
+
+        let ctx = WaveContext {
+            mood: None,
+            activity: None,
+            character: Some("Незнакомое".to_string()),
+            genre: None,
+            language: None,
+            source: "all".to_string(),
+            hide_ai: true,
+            hour_of_day: 16,
+        };
+        let out = rerank_and_diversify_candidates(
+            candidates,
+            &fav_ids,
+            &HashSet::new(),
+            &HashSet::new(),
+            &ctx,
+            None,
+        );
+
+        assert_eq!(out.len(), 10);
+        assert!(
+            out.iter()
+                .all(|t| !fav_ids.contains(&t.id) && !t.is_favorite),
+            "Expected 0 favorites in «Незнакомое» output"
+        );
+    }
+
+    #[test]
+    fn standard_wave_guarantees_at_least_three_discovery_tracks_per_ten() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_taste_engine();
+
+        let mut fav_ids = HashSet::new();
+        let mut fav_tracks = Vec::new();
+        for i in 0..10 {
+            let t = mk_track(
+                &format!("fav-{}", i),
+                &format!("TopFavArtist {}", i),
+                &format!("Beloved {}", i),
+                "yandex",
+            );
+            fav_ids.insert(t.id.clone());
+            fav_tracks.push(t);
+        }
+        // Hydrate heavily so favorites have much higher affinity than discovery tracks
+        let mut repeated_favs = Vec::new();
+        for _ in 0..3 {
+            repeated_favs.extend(fav_tracks.clone());
+        }
+        hydrate_taste_profile(&repeated_favs, &fav_tracks);
+
+        let mut candidates = fav_tracks;
+        for i in 0..4 {
+            let mut disc = mk_track(
+                &format!("disc-{}", i),
+                "SameDiscoveryArtist",
+                &format!("Unknown Track {}", i),
+                "yandex",
+            );
+            disc.cover_url = None; // lower base score to verify hard-skip enforcement
+            candidates.push(disc);
+        }
+
+        let ctx = WaveContext {
+            mood: None,
+            activity: None,
+            character: None,
+            genre: None,
+            language: None,
+            source: "yandex".to_string(),
+            hide_ai: true,
+            hour_of_day: 15,
+        };
+        let out = rerank_and_diversify_candidates(
+            candidates,
+            &fav_ids,
+            &HashSet::new(),
+            &HashSet::new(),
+            &ctx,
+            None,
+        );
+
+        assert!(out.len() >= 10);
+        let non_favs_in_first_10 = out
+            .iter()
+            .take(10)
+            .filter(|t| !fav_ids.contains(&t.id) && !t.is_favorite)
+            .count();
+        assert!(
+            non_favs_in_first_10 >= 3,
+            "Expected at least 3 discovery tracks in first 10, got {}",
+            non_favs_in_first_10
+        );
+    }
+
+    #[test]
+    fn language_filter_enforces_russian_english_and_instrumental() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_taste_engine();
+
+        let mut explicit_inst = mk_track("sc-inst-exp", "PhonkLab", "Dark Phonk Beat", "soundcloud");
+        explicit_inst.is_explicit = true;
+
+        let pool = vec![
+            mk_track("ym-ru-1", "Кино", "Группа крови", "yandex"),
+            mk_track("ym-ru-2", "Скриптонит", "Положение", "yandex"),
+            mk_track("sp-en-1", "The Weeknd", "Blinding Lights", "spotify"),
+            mk_track("sp-en-2", "Radiohead", "Creep", "spotify"),
+            mk_track("sp-inst-1", "Ludovico Einaudi", "Nuvole Bianche Piano", "spotify"),
+            mk_track("sc-inst-2", "Chillhop", "Midnight Lofi Beat", "soundcloud"),
+            explicit_inst,
+        ];
+
+        // 1) Russian filter
+        let ru_ctx = WaveContext {
+            mood: None,
+            activity: None,
+            character: None,
+            genre: None,
+            language: Some("Русский".to_string()),
+            source: "all".to_string(),
+            hide_ai: true,
+            hour_of_day: 14,
+        };
+        let ru_out = rerank_and_diversify_candidates(
+            pool.clone(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &ru_ctx,
+            None,
+        );
+        assert_eq!(ru_out.len(), 2);
+        assert!(ru_out.iter().all(|t| t.id.starts_with("ym-ru-")));
+
+        // 2) English filter
+        let en_ctx = WaveContext {
+            language: Some("Английский".to_string()),
+            ..ru_ctx.clone()
+        };
+        let en_out = rerank_and_diversify_candidates(
+            pool.clone(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &en_ctx,
+            None,
+        );
+        assert!(!en_out.is_empty());
+        assert!(en_out.iter().all(|t| !t.id.starts_with("ym-ru-")));
+        assert!(en_out.iter().any(|t| t.id == "sp-en-1"));
+        assert!(en_out.iter().any(|t| t.id == "sp-en-2"));
+
+        // 3) Instrumental ("Без слов") filter — excludes vocal tracks and explicit tracks
+        let inst_ctx = WaveContext {
+            language: Some("Без слов".to_string()),
+            ..ru_ctx
+        };
+        let inst_out = rerank_and_diversify_candidates(
+            pool,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &inst_ctx,
+            None,
+        );
+        assert_eq!(inst_out.len(), 2);
+        assert!(inst_out.iter().all(|t| !t.is_explicit));
+        assert!(inst_out.iter().any(|t| t.id == "sp-inst-1"));
+        assert!(inst_out.iter().any(|t| t.id == "sc-inst-2"));
+    }
+
+    #[test]
+    fn targeted_genre_wave_preserves_upstream_genre_order_over_global_favorites() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_taste_engine();
+
+        // Hydrate global taste profile heavily with explicit Russian rap favorites
+        let mut rap_favs = Vec::new();
+        let mut fav_ids = HashSet::new();
+        for (id, artist, title) in [
+            ("rap-1", "PHARAOH", "Дико, например"),
+            ("rap-2", "KIZARU", "Дежавю"),
+            ("rap-3", "Big Baby Tape", "Гимме зе лут"),
+        ] {
+            let mut t = mk_track(id, artist, title, "yandex");
+            t.is_explicit = true;
+            t.duration_seconds = 140;
+            fav_ids.insert(t.id.clone());
+            rap_favs.push(t);
+        }
+        let mut heavy_history = Vec::new();
+        for _ in 0..4 {
+            heavy_history.extend(rap_favs.clone());
+        }
+        hydrate_taste_profile(&heavy_history, &rap_favs);
+
+        // Upstream classical candidates first, followed by global rap favorites
+        let mut classical_tracks = Vec::new();
+        for (id, artist, title) in [
+            ("cls-1", "Ludwig van Beethoven", "Moonlight Sonata Acoustic"),
+            ("cls-2", "Wolfgang Amadeus Mozart", "Requiem"),
+            ("cls-3", "Frederic Chopin", "Nocturne Op 9"),
+            ("cls-4", "Antonio Vivaldi", "Four Seasons"),
+        ] {
+            let mut t = mk_track(id, artist, title, "yandex");
+            t.is_explicit = false;
+            t.duration_seconds = 320;
+            classical_tracks.push(t);
+        }
+
+        let mut candidates = classical_tracks;
+        candidates.extend(rap_favs);
+
+        let ctx = WaveContext {
+            mood: None,
+            activity: None,
+            character: None,
+            genre: Some("Классика".to_string()),
+            language: None,
+            source: "yandex".to_string(),
+            hide_ai: true,
+            hour_of_day: 14,
+        };
+        let out = rerank_and_diversify_candidates(
+            candidates,
+            &fav_ids,
+            &HashSet::new(),
+            &HashSet::new(),
+            &ctx,
+            None,
+        );
+
+        assert_eq!(out.len(), 7);
+        assert!(
+            out.iter().take(4).all(|t| t.id.starts_with("cls-")),
+            "Expected top 4 tracks to be classical genre tracks over global rap favorites, got {:?}",
+            out.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()
+        );
+        assert_eq!(out[0].id, "cls-1");
     }
 }

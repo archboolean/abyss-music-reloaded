@@ -36,10 +36,15 @@ impl Default for ResetUiState {
 
 fn draw_ui_switch(ui: &mut Ui, id: Id, rect: Rect, on: bool, colors: &AbyssColors) {
     let t = MotionSpec::animate_bool(ui, id, on, MotionPreset::InteractivePress);
+    let off_col = if colors.is_light {
+        Color32::from_rgba_unmultiplied(15, 17, 24, 46)
+    } else {
+        Color32::from_rgb(52, 52, 60)
+    };
     ui.painter().rect_filled(
         rect,
         CornerRadius::same(12),
-        blend(Color32::from_rgb(52, 52, 60), colors.accent, t),
+        blend(off_col, colors.accent, t),
     );
     let knob_x = rect.left() + 12.0 + t * (rect.width() - 24.0);
     ui.painter()
@@ -169,8 +174,15 @@ pub fn show_settings_modal(
     let screen = ctx.screen_rect();
     let top_y = screen.top() + 34.0;
     let backdrop_size = Vec2::new(screen.width(), (screen.height() - 34.0).max(100.0));
-    // Dimmed backdrop strictly below 34px frameless titlebar
-    egui::Area::new(Id::new("settings_backdrop"))
+    let card_size = Vec2::new(
+        680.0_f32.min(screen.width() - 40.0),
+        680.0_f32.min((screen.height() - 56.0).max(260.0)),
+    );
+    let card_center = Pos2::new(screen.center().x, top_y + (screen.height() - 34.0) * 0.5);
+    let card_pos = card_center - card_size * 0.5 + Vec2::new(0.0, (1.0 - anim) * 14.0);
+    let card_r = Rect::from_min_size(card_pos, card_size);
+
+    egui::Area::new(Id::new("abyss_settings_overlay"))
         .order(egui::Order::Foreground)
         .constrain(false)
         .fade_in(false)
@@ -178,35 +190,22 @@ pub fn show_settings_modal(
         .fixed_pos(Pos2::new(screen.left(), top_y))
         .show(ctx, |ui| {
             let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
+            let dim_a = if colors.is_light { 92.0 } else { 160.0 };
             ui.painter().rect_filled(
                 bg_r,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (165.0 * anim) as u8),
+                Color32::from_rgba_unmultiplied(10, 12, 18, (dim_a * anim).round() as u8),
             );
-            if bg_resp.clicked() {
-                rst.confirm_open = false;
-                state.close_all_overlays();
-            }
-        });
 
-    let card_size = Vec2::new(
-        680.0_f32.min(screen.width() - 40.0),
-        680.0_f32.min((screen.height() - 56.0).max(260.0)),
-    );
-    let card_center = Pos2::new(screen.center().x, top_y + (screen.height() - 34.0) * 0.5);
-    let card_pos = card_center - card_size * 0.5 + Vec2::new(0.0, (1.0 - anim) * 14.0);
-
-    egui::Area::new(Id::new("abyss_settings_modal_card"))
-        .order(egui::Order::Foreground)
-        .constrain(false)
-        .fade_in(false)
-        .default_size(card_size)
-        .fixed_pos(card_pos)
-        .show(ctx, |ui| {
-            ui.multiply_opacity(anim);
-            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::click());
+            let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_r));
+            card_ui.multiply_opacity(anim);
+            card_ui.painter().rect_filled(
+                card_r.translate(Vec2::new(0.0, 10.0)).expand(2.0),
+                RadiusToken::Xl.corner(),
+                Color32::from_rgba_unmultiplied(0, 0, 0, if colors.is_light { 28 } else { 110 }),
+            );
             paint_glass_surface(
-                ui.painter(),
+                card_ui.painter(),
                 card_r,
                 shaders,
                 RadiusToken::Xl.px(),
@@ -217,7 +216,7 @@ pub fn show_settings_modal(
                 0.0,
             );
 
-            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(24.0)));
+            let mut inner = card_ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(24.0)));
 
             // Header
             inner.horizontal(|ui| {
@@ -1240,6 +1239,15 @@ pub fn show_settings_modal(
                         });
                     }
                 });
+
+            if bg_resp.clicked() {
+                if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                    if !card_r.contains(pos) {
+                        rst.confirm_open = false;
+                        state.close_all_overlays();
+                    }
+                }
+            }
         });
 
     ctx.data_mut(|d| d.insert_temp(rst_id, rst));

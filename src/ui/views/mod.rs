@@ -430,13 +430,20 @@ pub fn paint_adaptive_banner(
     paint_diagonal_gradient(
         &clipped,
         rect,
-        with_alpha(tint, if colors.is_light { 34 } else { 52 }),
+        with_alpha(tint, if colors.is_light { 30 } else { 52 }),
         Color32::TRANSPARENT,
     );
     ui.painter().rect_stroke(
         rect,
         RadiusToken::Lg.corner(),
-        Stroke::new(1.0_f32, with_alpha(tint, 56)),
+        Stroke::new(
+            1.0_f32,
+            if colors.is_light {
+                with_alpha(tint, 78)
+            } else {
+                with_alpha(tint, 56)
+            },
+        ),
         egui::StrokeKind::Inside,
     );
 }
@@ -466,11 +473,10 @@ pub fn show_adaptive_hero_banner<R>(
 
     let inner_w = (hdr_r.width() - 44.0).max(120.0);
     let inner_max = Rect::from_min_size(hdr_r.min + Vec2::splat(22.0), Vec2::new(inner_w, 4000.0));
-    let inner_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(inner_max), |ui| {
-        ui.set_width(inner_w);
-        add_contents(ui)
-    });
-    let measured_h = (inner_resp.response.rect.height() + 44.0).max(min_height);
+    let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_max));
+    inner_ui.set_width(inner_w);
+    let result = add_contents(&mut inner_ui);
+    let measured_h = (inner_ui.min_rect().height() + 44.0).max(min_height);
     if (measured_h - cached_h).abs() > 1.0 {
         ui.ctx().data_mut(|d| d.insert_temp(h_key, measured_h));
         ui.ctx().request_repaint();
@@ -478,7 +484,7 @@ pub fn show_adaptive_hero_banner<R>(
     if measured_h > hdr_r.height() {
         ui.add_space(measured_h - hdr_r.height());
     }
-    inner_resp.inner
+    result
 }
 
 /// Standard `+40` «Показать ещё (N)» pagination button

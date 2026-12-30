@@ -1078,6 +1078,24 @@ impl Backend {
                 _ => "all".to_string(),
             };
 
+            let has_targeted_style = genre.is_some() || mood.is_some() || activity.is_some();
+            let char_low = character.as_deref().unwrap_or("").to_lowercase();
+            let lang_low = language.as_deref().unwrap_or("").to_lowercase();
+            let char_is_familiar = char_low.contains("любим");
+            let char_is_unfamiliar_or_new =
+                char_low.contains("незнаком") || char_low.contains("новин");
+            let lang_is_instrumental_or_foreign = lang_low.contains("без слов")
+                || lang_low.contains("инструм")
+                || lang_low == "instrumental"
+                || lang_low.contains("англ")
+                || lang_low.contains("иностр")
+                || lang_low == "english"
+                || lang_low == "en";
+            let skip_fav_fetch = source_mode == "yandex"
+                || has_targeted_style
+                || char_is_unfamiliar_or_new
+                || (lang_is_instrumental_or_foreign && !(char_is_familiar && !has_targeted_style));
+
             let (token, seed_artists, seed_sc_ids, fav_candidates) = {
                 let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
                 if !append {
@@ -1098,7 +1116,7 @@ impl Backend {
                     .flatten()
                     .unwrap_or_default();
                 let (artists, sc_ids) = db::get_wave_seed_context(&conn);
-                let favs = if source_mode == "yandex" {
+                let favs = if skip_fav_fetch {
                     Vec::new()
                 } else {
                     db::get_wave_favorite_candidates(&conn, &source_mode, 36)
@@ -1259,16 +1277,20 @@ impl Backend {
                     sc_res = run_sc_wave(None, &empty);
                 }
                 sc_res.and_then(|raw| {
-                    let blended = sanitize_wave(importer::blend_favorites_into_wave(
-                        raw,
-                        fav_candidates,
-                        mood.as_deref(),
-                        activity.as_deref(),
-                        character.as_deref(),
-                        genre.as_deref(),
-                        language.as_deref(),
-                        &exclude_ids,
-                    ));
+                    let blended = if !skip_fav_fetch && !fav_candidates.is_empty() {
+                        sanitize_wave(importer::blend_favorites_into_wave(
+                            raw,
+                            fav_candidates,
+                            mood.as_deref(),
+                            activity.as_deref(),
+                            character.as_deref(),
+                            genre.as_deref(),
+                            language.as_deref(),
+                            &exclude_ids,
+                        ))
+                    } else {
+                        raw
+                    };
                     if blended.is_empty() {
                         Err("Не удалось подобрать треки SoundCloud для Моей волны".to_string())
                     } else {
@@ -1283,16 +1305,20 @@ impl Backend {
                     sp_res = run_sp_wave(&empty);
                 }
                 sp_res.and_then(|raw| {
-                    let blended = sanitize_wave(importer::blend_favorites_into_wave(
-                        raw,
-                        fav_candidates,
-                        mood.as_deref(),
-                        activity.as_deref(),
-                        character.as_deref(),
-                        genre.as_deref(),
-                        language.as_deref(),
-                        &exclude_ids,
-                    ));
+                    let blended = if !skip_fav_fetch && !fav_candidates.is_empty() {
+                        sanitize_wave(importer::blend_favorites_into_wave(
+                            raw,
+                            fav_candidates,
+                            mood.as_deref(),
+                            activity.as_deref(),
+                            character.as_deref(),
+                            genre.as_deref(),
+                            language.as_deref(),
+                            &exclude_ids,
+                        ))
+                    } else {
+                        raw
+                    };
                     if blended.is_empty() {
                         Err("Не удалось подобрать треки Spotify для Моей волны".to_string())
                     } else {
@@ -1430,31 +1456,36 @@ impl Backend {
                 if mixed.is_empty() {
                     Err("Не удалось подобрать треки для Моей волны".to_string())
                 } else {
-                    // Strip unreachable sc:// tracks from favorites when VPN/SC is off,
-                    // and cap favorite injection so >= 30%+ fresh non-favorite tracks stay in pool!
-                    let safe_favs: Vec<TrackItem> = fav_candidates
-                        .into_iter()
-                        .filter(|t| {
-                            if !sc_ok
-                                && (t.source_type == "soundcloud"
-                                    || t.audio_url.starts_with("sc://"))
-                            {
-                                return false;
-                            }
-                            true
-                        })
-                        .take(6)
-                        .collect();
-                    let blended = sanitize_wave(importer::blend_favorites_into_wave(
-                        mixed,
-                        safe_favs,
-                        mood.as_deref(),
-                        activity.as_deref(),
-                        character.as_deref(),
-                        genre.as_deref(),
-                        language.as_deref(),
-                        &exclude_ids,
-                    ));
+                    let blended = if !skip_fav_fetch && !fav_candidates.is_empty() {
+                        // Strip unreachable sc:// tracks from favorites when VPN/SC is off.
+                        // Pass full reachable favorite slice (no premature .take(6)) so language,
+                        // dislike & seen filtering inside blend_favorites_into_wave still has
+                        // plenty of candidates while keeping the balanced YM/SP/SC mix intact.
+                        let safe_favs: Vec<TrackItem> = fav_candidates
+                            .into_iter()
+                            .filter(|t| {
+                                !(!sc_ok
+                                    && (t.source_type == "soundcloud"
+                                        || t.audio_url.starts_with("sc://")))
+                            })
+                            .collect();
+                        if safe_favs.is_empty() {
+                            mixed
+                        } else {
+                            sanitize_wave(importer::blend_favorites_into_wave(
+                                mixed,
+                                safe_favs,
+                                mood.as_deref(),
+                                activity.as_deref(),
+                                character.as_deref(),
+                                genre.as_deref(),
+                                language.as_deref(),
+                                &exclude_ids,
+                            ))
+                        }
+                    } else {
+                        mixed
+                    };
                     if blended.is_empty() {
                         Err("Не удалось подобрать треки для Моей волны".to_string())
                     } else {
@@ -1556,12 +1587,19 @@ impl Backend {
             let mut tracks: Vec<TrackItem> = Vec::new();
             let mut tried_ym_primary = false;
 
-            // 1) Primary Yandex artist wave when authorized and not an external Spotify/SoundCloud artist ID
-            if !token.trim().is_empty() && !is_ext_artist {
+            // 1) ALWAYS try Yandex artist wave FIRST by verified `artist_name` when authorized
+            // (even if the artist card was opened via Spotify/Deezer with `sp-artist-...`,
+            // because Yandex Rotor `artist:<verified_ym_id>` knows CIS/Russian & similar artists accurately!)
+            if !token.trim().is_empty() {
                 tried_ym_primary = true;
+                let ym_id_hint = if is_ext_artist {
+                    None
+                } else {
+                    artist_id.as_deref()
+                };
                 if let Ok(raw) = providers::get_yandex_artist_wave(
                     &token,
-                    artist_id.as_deref(),
+                    ym_id_hint,
                     &artist_name,
                     queue_track_id.as_deref(),
                 ) {
@@ -1569,65 +1607,36 @@ impl Backend {
                 }
             }
 
-            // 2) Robust waterfall fallback: Spotify -> Spotify (no excl) -> SoundCloud -> SoundCloud (no excl) -> YM by name
+            // 2) Robust waterfall fallback using dedicated artist radio (no generic top-hits fallback):
+            //    Spotify Artist -> Spotify Artist (relaxed) -> SoundCloud Artist -> SoundCloud Artist (relaxed) -> YM by name
             if tracks.is_empty() {
-                let seeds = vec![artist_name.clone()];
                 let empty_excl: HashSet<String> = HashSet::new();
 
-                if let Ok(raw) = importer::wave_spotify(
-                    &seeds,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    &exclude_ids,
-                ) {
+                if let Ok(raw) = importer::wave_spotify_artist(&artist_name, &exclude_ids, false) {
                     tracks = sanitize(raw);
                 }
 
-                if tracks.is_empty() && !exclude_ids.is_empty() {
-                    if let Ok(raw) = importer::wave_spotify(
-                        &seeds,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &empty_excl,
+                if tracks.is_empty() {
+                    if let Ok(raw) = importer::wave_spotify_artist(&artist_name, &empty_excl, true) {
+                        tracks = sanitize(raw);
+                    }
+                }
+
+                if tracks.is_empty() && is_soundcloud_reachable() {
+                    if let Ok(raw) = importer::wave_soundcloud_artist(
+                        &artist_name,
+                        queue_track_id.as_deref(),
+                        &exclude_ids,
+                        false,
                     ) {
                         tracks = sanitize(raw);
                     }
                 }
 
                 if tracks.is_empty() && is_soundcloud_reachable() {
-                    if let Ok(raw) = importer::wave_soundcloud(
-                        &seeds,
-                        &[],
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        queue_track_id.as_deref(),
-                        &exclude_ids,
-                    ) {
-                        tracks = sanitize(raw);
-                    }
-                }
-
-                if tracks.is_empty() && !exclude_ids.is_empty() && is_soundcloud_reachable() {
-                    if let Ok(raw) = importer::wave_soundcloud(
-                        &seeds,
-                        &[],
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        &empty_excl,
-                    ) {
+                    if let Ok(raw) =
+                        importer::wave_soundcloud_artist(&artist_name, None, &empty_excl, true)
+                    {
                         tracks = sanitize(raw);
                     }
                 }

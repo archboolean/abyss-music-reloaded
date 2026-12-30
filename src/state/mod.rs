@@ -877,7 +877,7 @@ impl AppState {
                 "like".to_string(),
                 track.id.clone(),
                 self.playback.position_sec as f64,
-                track.artist_id.clone(),
+                self.wave_feedback_artist_arg(),
             );
         }
         self.push_toast(
@@ -1019,6 +1019,16 @@ impl AppState {
             return None;
         }
         self.queue.get(self.queue_index + 1)
+    }
+
+    fn wave_feedback_artist_arg(&self) -> Option<String> {
+        self.active_artist_wave.as_ref().map(|(id, _)| {
+            id.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| "__artist_wave__".to_string())
+        })
     }
 
     pub fn record_wave_cooldown(&mut self, track: &TrackItem) {
@@ -1377,7 +1387,14 @@ impl AppState {
         let mut rebuild_wave_tail = false;
         if self.is_wave_active && send_wave_feedback {
             if let Some(cur) = self.current_track.clone() {
-                let played_sec = self.playback.position_sec;
+                let played_sec = if self.is_loading_stream {
+                    0
+                } else {
+                    self.playback
+                        .position_sec
+                        .min(self.wave_track_started_at.elapsed().as_secs())
+                };
+                let wave_artist_arg = self.wave_feedback_artist_arg();
                 if allow_crossfade {
                     // Natural finish resets consecutive skips
                     self.wave_consecutive_skips = 0;
@@ -1391,7 +1408,7 @@ impl AppState {
                         "trackFinished".to_string(),
                         cur.id,
                         played_sec as f64,
-                        cur.artist_id,
+                        wave_artist_arg,
                     );
                 } else {
                     // Manual skip
@@ -1412,7 +1429,7 @@ impl AppState {
                         "skip".to_string(),
                         cur.id,
                         played_sec as f64,
-                        cur.artist_id,
+                        wave_artist_arg,
                     );
                     if played_sec < WAVE_SKIP_WINDOW_SECS {
                         self.wave_consecutive_skips = self.wave_consecutive_skips.saturating_add(1);
@@ -1439,10 +1456,12 @@ impl AppState {
             // Discard stale tail beyond the next track and immediately fetch fresh Wave candidates
             let keep_len = (self.queue_index + 2).min(self.queue.len());
             self.queue.truncate(keep_len);
-            self.push_toast(
-                ToastKind::Info,
-                "4 пропуска подряд — пересобираем поток Моей волны...",
-            );
+            let toast_msg = if let Some((_, ref art)) = self.active_artist_wave {
+                format!("4 пропуска подряд — обновляем волну по «{}»...", art)
+            } else {
+                "4 пропуска подряд — пересобираем поток Моей волны...".to_string()
+            };
+            self.push_toast(ToastKind::Info, toast_msg);
             if self.queue_index + 1 < self.queue.len() {
                 let next_idx = self.queue_index + 1;
                 self.play_queue_index(next_idx, false, backend);
@@ -1606,6 +1625,16 @@ impl AppState {
         mood: Option<String>,
         backend: &Backend,
     ) {
+        self.wave_settings.source = normalize_wave_source(&self.wave_settings.source);
+        if self.wave_settings.source == "yandex" && !self.yandex_authorized {
+            self.settings_tab = SettingsTab::Account;
+            self.open_overlay(ActiveOverlay::Settings);
+            self.push_toast(
+                ToastKind::Info,
+                "Войдите через Яндекс ID, чтобы запустить волну Яндекс Музыки",
+            );
+            return;
+        }
         self.active_artist_wave = None;
         self.wave_settings.genre = genre
             .map(|s| s.trim().to_string())
@@ -1615,7 +1644,9 @@ impl AppState {
             .filter(|s| !s.is_empty());
         self.wave_settings.activity = None;
         self.wave_settings.character = None;
+        self.wave_settings.language = None;
         self.persist_wave_settings(backend);
+        backend.cloud_push_prefs_async(self.frontend_sync_prefs());
         let label = match (&self.wave_settings.genre, &self.wave_settings.mood) {
             (Some(g), Some(m)) => format!("{} · {}", g, m),
             (Some(g), None) => g.clone(),
@@ -1657,7 +1688,7 @@ impl AppState {
                 "dislike".to_string(),
                 track.id.clone(),
                 self.playback.position_sec as f64,
-                track.artist_id.clone(),
+                self.wave_feedback_artist_arg(),
             );
         }
 
@@ -1678,6 +1709,12 @@ impl AppState {
         if is_cur {
             if self.queue_index < self.queue.len() {
                 self.play_queue_index(self.queue_index, false, backend);
+                if self.is_wave_active
+                    && !self.wave_loading
+                    && self.queue.len().saturating_sub(self.queue_index) <= 2
+                {
+                    self.start_wave(true, backend);
+                }
             } else if let Some((art_id, art_name)) = self.active_artist_wave.clone() {
                 self.start_artist_wave(art_id, art_name, backend);
             } else if self.is_wave_active {
@@ -1693,8 +1730,16 @@ impl AppState {
                 self.playback.is_playing = false;
                 self.queue_index = self.queue.len().saturating_sub(1);
             }
-        } else if self.queue_index >= self.queue.len() && !self.queue.is_empty() {
-            self.queue_index = self.queue.len() - 1;
+        } else {
+            if self.queue_index >= self.queue.len() && !self.queue.is_empty() {
+                self.queue_index = self.queue.len() - 1;
+            }
+            if self.is_wave_active
+                && !self.wave_loading
+                && self.queue.len().saturating_sub(self.queue_index) <= 2
+            {
+                self.start_wave(true, backend);
+            }
         }
     }
 
@@ -1923,33 +1968,88 @@ impl AppState {
                 } else {
                     cooled
                 };
-                let wave_ctx = crate::backend::wave_engine::WaveContext {
-                    mood: self.wave_settings.mood.clone(),
-                    activity: self.wave_settings.activity.clone(),
-                    character: self.wave_settings.character.clone(),
-                    genre: self.wave_settings.genre.clone(),
-                    language: self.wave_settings.language.clone(),
-                    source: self.wave_settings.source.clone(),
-                    hide_ai: self.hide_ai_tracks,
-                    hour_of_day: crate::backend::wave_engine::current_local_hour(),
+                let is_allowed_track = |t: &TrackItem| -> bool {
+                    let norm_id = t.id.trim_start_matches("ym-");
+                    let id_disliked = self.disliked_ids.contains(&t.id)
+                        || (!norm_id.is_empty() && self.disliked_ids.contains(norm_id));
+                    let ck =
+                        crate::backend::wave_engine::canonical_track_key(&t.artist, &t.title);
+                    let mk =
+                        crate::backend::providers::canonical_wave_meta_key(&t.artist, &t.title);
+                    let meta_disliked = (!ck.is_empty() && self.disliked_meta.contains(&ck))
+                        || (!mk.is_empty() && self.disliked_meta.contains(&mk));
+                    !id_disliked
+                        && !meta_disliked
+                        && (!self.hide_ai_tracks
+                            || !crate::backend::importer::is_ai_track_item(t))
                 };
-                let prev_art = if append {
-                    self.queue
-                        .last()
-                        .or(self.current_track.as_ref())
-                        .map(|t| t.artist.as_str())
+                // For Artist Wave (`active_artist_wave.is_some()`), preserve the artist station's
+                // native ordering instead of pulling unrelated global taste/foreign tracks ahead!
+                let tracks = if let Some((_, ref target_artist)) = self.active_artist_wave {
+                    let target_lc = target_artist.trim().to_lowercase();
+                    let mut filtered: Vec<TrackItem> = pre_ranked
+                        .into_iter()
+                        .filter(is_allowed_track)
+                        .collect();
+                    // On fresh Artist Wave start, ensure the very first track is by the artist
+                    // themselves (if available in the batch) so the vibe starts on-target!
+                    if !append && !target_lc.is_empty() {
+                        if let Some(pos) = filtered
+                            .iter()
+                            .position(|t| t.artist.to_lowercase().contains(&target_lc))
+                        {
+                            if pos > 0 {
+                                let first = filtered.remove(pos);
+                                filtered.insert(0, first);
+                            }
+                        }
+                    }
+                    filtered
                 } else {
-                    self.current_track.as_ref().map(|t| t.artist.as_str())
+                    let wave_ctx = crate::backend::wave_engine::WaveContext {
+                        mood: self.wave_settings.mood.clone(),
+                        activity: self.wave_settings.activity.clone(),
+                        character: self.wave_settings.character.clone(),
+                        genre: self.wave_settings.genre.clone(),
+                        language: self.wave_settings.language.clone(),
+                        source: self.wave_settings.source.clone(),
+                        hide_ai: self.hide_ai_tracks,
+                        hour_of_day: crate::backend::wave_engine::current_local_hour(),
+                    };
+                    let prev_art = if append {
+                        self.queue
+                            .last()
+                            .or(self.current_track.as_ref())
+                            .map(|t| t.artist.as_str())
+                    } else {
+                        self.current_track.as_ref().map(|t| t.artist.as_str())
+                    };
+                    let ranked = crate::backend::wave_engine::rerank_and_diversify_candidates(
+                        pre_ranked.clone(),
+                        &self.favorite_ids,
+                        &self.disliked_ids,
+                        &self.disliked_meta,
+                        &wave_ctx,
+                        prev_art,
+                    );
+                    if ranked.is_empty() {
+                        pre_ranked.into_iter().filter(is_allowed_track).collect()
+                    } else {
+                        ranked
+                    }
                 };
-                let ranked = crate::backend::wave_engine::rerank_and_diversify_candidates(
-                    pre_ranked.clone(),
-                    &self.favorite_ids,
-                    &self.disliked_ids,
-                    &self.disliked_meta,
-                    &wave_ctx,
-                    prev_art,
-                );
-                let tracks = if ranked.is_empty() { pre_ranked } else { ranked };
+
+                if tracks.is_empty() {
+                    self.pending_wave_advance = false;
+                    if !append {
+                        self.is_loading_stream = false;
+                        self.push_toast(
+                            ToastKind::Warning,
+                            "Не удалось подобрать подходящие треки для волны",
+                        );
+                    }
+                    return;
+                }
 
                 if append {
                     let old_len = self.queue.len();
@@ -2548,7 +2648,9 @@ impl AppState {
         // Reset consecutive Wave skip streak once user has listened for >= 20s
         if self.is_wave_active
             && self.playback.is_playing
+            && !self.is_loading_stream
             && self.playback.position_sec >= WAVE_SKIP_WINDOW_SECS
+            && self.wave_track_started_at.elapsed().as_secs() >= WAVE_SKIP_WINDOW_SECS
             && self.wave_consecutive_skips > 0
         {
             self.wave_consecutive_skips = 0;

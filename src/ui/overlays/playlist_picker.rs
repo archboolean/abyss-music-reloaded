@@ -50,28 +50,6 @@ pub fn show_playlist_picker(
     let screen = ctx.screen_rect();
     let top_y = screen.top() + 34.0;
     let backdrop_size = Vec2::new(screen.width(), (screen.height() - 34.0).max(100.0));
-    let mut done = false;
-    let mut action: Option<PickerAction> = None;
-
-    egui::Area::new(Id::new("pl_picker_backdrop"))
-        .order(egui::Order::Foreground)
-        .constrain(false)
-        .fade_in(false)
-        .fixed_pos(Pos2::new(screen.left(), top_y))
-        .default_size(backdrop_size)
-        .show(ctx, |ui| {
-            ui.ctx().move_to_top(ui.layer_id());
-            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
-            ui.painter().rect_filled(
-                bg_r,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (155.0 * anim).round() as u8),
-            );
-            if bg_resp.clicked() {
-                done = true;
-            }
-        });
-
     let card_size = Vec2::new(
         380.0_f32.min(screen.width() - 32.0),
         360.0_f32.min((screen.height() - 56.0).max(220.0)),
@@ -80,20 +58,34 @@ pub fn show_playlist_picker(
         screen.center().x - card_size.x * 0.5,
         top_y + ((backdrop_size.y - card_size.y) * 0.5).max(8.0) + (1.0 - anim) * 12.0,
     );
+    let card_r = Rect::from_min_size(card_pos, card_size);
+    let mut done = false;
+    let mut action: Option<PickerAction> = None;
 
-    egui::Area::new(Id::new("abyss_playlist_picker_card"))
+    egui::Area::new(Id::new("abyss_playlist_picker_overlay"))
         .order(egui::Order::Foreground)
         .constrain(false)
         .fade_in(false)
-        .fixed_pos(card_pos)
-        .default_size(card_size)
+        .fixed_pos(Pos2::new(screen.left(), top_y))
+        .default_size(backdrop_size)
         .show(ctx, |ui| {
-            ui.ctx().move_to_top(ui.layer_id());
-            ui.multiply_opacity(anim);
+            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
+            let dim_a = if colors.is_light { 90.0 } else { 150.0 };
+            ui.painter().rect_filled(
+                bg_r,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(10, 12, 18, (dim_a * anim).round() as u8),
+            );
 
-            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::click());
+            let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_r));
+            card_ui.multiply_opacity(anim);
+            card_ui.painter().rect_filled(
+                card_r.translate(Vec2::new(0.0, 10.0)).expand(2.0),
+                RadiusToken::Xl.corner(),
+                Color32::from_rgba_unmultiplied(0, 0, 0, if colors.is_light { 28 } else { 110 }),
+            );
             paint_glass_surface(
-                ui.painter(),
+                card_ui.painter(),
                 card_r,
                 shaders,
                 RadiusToken::Xl.px(),
@@ -104,7 +96,7 @@ pub fn show_playlist_picker(
                 0.0,
             );
 
-            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(20.0)));
+            let mut inner = card_ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(20.0)));
             inner.horizontal(|ui| {
                 ui.label(FontRole::Section.text("Добавить в плейлист", colors.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -275,6 +267,14 @@ pub fn show_playlist_picker(
                         }
                     }
                 });
+
+            if bg_resp.clicked() {
+                if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                    if !card_r.contains(pos) {
+                        done = true;
+                    }
+                }
+            }
         });
 
     match action {

@@ -55,26 +55,6 @@ pub fn show_queue_drawer(
     let screen = ctx.screen_rect();
     let top_y = screen.top() + 34.0;
     let backdrop_size = Vec2::new(screen.width(), (screen.height() - 34.0).max(100.0));
-
-    egui::Area::new(Id::new("queue_backdrop"))
-        .order(egui::Order::Foreground)
-        .constrain(false)
-        .fade_in(false)
-        .fixed_pos(Pos2::new(screen.left(), top_y))
-        .default_size(backdrop_size)
-        .show(ctx, |ui| {
-            ui.ctx().move_to_top(ui.layer_id());
-            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
-            ui.painter().rect_filled(
-                bg_r,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * anim).round() as u8),
-            );
-            if bg_resp.clicked() {
-                state.close_all_overlays();
-            }
-        });
-
     let drawer_w = 346.0_f32.min((screen.width() - 28.0).max(260.0));
     let bottom_clearance = if screen.width() <= 900.0 { 132.0 } else { 102.0 };
     let x = screen.right() + 14.0 - (drawer_w + 28.0) * anim;
@@ -85,19 +65,31 @@ pub fn show_queue_drawer(
 
     let mut action: Option<QueueAction> = None;
 
-    egui::Area::new(Id::new("queue_drawer_area"))
+    egui::Area::new(Id::new("abyss_queue_overlay"))
         .order(egui::Order::Foreground)
         .constrain(false)
         .fade_in(false)
-        .fixed_pos(drawer_rect.min)
-        .default_size(drawer_rect.size())
+        .fixed_pos(Pos2::new(screen.left(), top_y))
+        .default_size(backdrop_size)
         .show(ctx, |ui| {
-            ui.ctx().move_to_top(ui.layer_id());
-            ui.multiply_opacity(anim);
+            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
+            let dim_a = if colors.is_light { 74.0 } else { 110.0 };
+            ui.painter().rect_filled(
+                bg_r,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(10, 12, 18, (dim_a * anim).round() as u8),
+            );
 
-            let (card_r, _) = ui.allocate_exact_size(drawer_rect.size(), Sense::click());
+            let card_r = drawer_rect;
+            let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_r));
+            card_ui.multiply_opacity(anim);
+            card_ui.painter().rect_filled(
+                card_r.translate(Vec2::new(0.0, 8.0)).expand(2.0),
+                RadiusToken::Lg.corner(),
+                Color32::from_rgba_unmultiplied(0, 0, 0, if colors.is_light { 24 } else { 96 }),
+            );
             paint_glass_surface(
-                ui.painter(),
+                card_ui.painter(),
                 card_r,
                 shaders,
                 RadiusToken::Lg.px(),
@@ -108,7 +100,7 @@ pub fn show_queue_drawer(
                 0.0,
             );
 
-            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(16.0)));
+            let mut inner = card_ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(16.0)));
             inner.horizontal(|ui| {
                 ui.label(FontRole::Section.text(
                     format!("Очередь ({})", state.queue.len()),
@@ -297,6 +289,14 @@ pub fn show_queue_drawer(
                         }
                     }
                 });
+
+            if bg_resp.clicked() {
+                if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                    if !card_r.contains(pos) {
+                        state.close_all_overlays();
+                    }
+                }
+            }
         });
 
     match action {

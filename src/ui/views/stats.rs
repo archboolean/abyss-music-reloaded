@@ -209,7 +209,9 @@ pub fn show_stats_view(
 
         let inner_w = (hero_r.width() - 44.0).max(160.0);
         let inner_max = Rect::from_min_size(hero_r.min + Vec2::splat(22.0), Vec2::new(inner_w, 2000.0));
-        let hero_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(inner_max), |ui| {
+        let mut hero_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner_max));
+        {
+            let ui = &mut hero_ui;
             ui.set_width(inner_w);
             let render_stats_summary = |ui: &mut Ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -296,9 +298,9 @@ pub fn show_stats_view(
                     });
                 });
             }
-        });
+        }
 
-        let measured_hero_h = (hero_resp.response.rect.height() + 44.0).max(min_hero_h);
+        let measured_hero_h = (hero_ui.min_rect().height() + 44.0).max(min_hero_h);
         if (measured_hero_h - cached_hero_h).abs() > 1.0 {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(hero_h_key, measured_hero_h));

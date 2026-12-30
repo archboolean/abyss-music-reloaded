@@ -53,6 +53,63 @@ pub struct AbyssApp {
     scroll_to_top_requested: bool,
 }
 
+#[cfg(target_os = "windows")]
+fn apply_win_rounded_corners(window_title: &str) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+        fn SetWindowRgn(hwnd: isize, hrgn: isize, redraw: i32) -> i32;
+        fn GetWindowRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
+    }
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, cx: i32, cy: i32) -> isize;
+    }
+
+    let wide: Vec<u16> = window_title
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        if hwnd == 0 {
+            return;
+        }
+        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2 (native Win11 rounded corners + OS drop shadow)
+        let pref: u32 = 2;
+        let hr = DwmSetWindowAttribute(
+            hwnd,
+            33,
+            (&pref as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        if hr != 0 {
+            // Windows 10 fallback: clip window region to smooth rounded rectangle
+            let mut rc = [0i32; 4];
+            if GetWindowRect(hwnd, &mut rc) != 0 {
+                let w = (rc[2] - rc[0]).max(1);
+                let h = (rc[3] - rc[1]).max(1);
+                let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 20, 20);
+                if rgn != 0 {
+                    SetWindowRgn(hwnd, rgn, 1);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_win_rounded_corners(_window_title: &str) {}
+
 impl AbyssApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -662,10 +719,11 @@ impl AbyssApp {
             return;
         };
 
-        let popup_size = Vec2::new(236.0, 224.0);
+        // Compact Telegram-style popup with native Windows 11 DWM rounded corners + OS drop shadow
+        let popup_size = Vec2::new(204.0, 174.0);
         let ppp = ctx.pixels_per_point().max(1.0);
         let logical_x = (anchor.x / ppp - popup_size.x * 0.5).max(8.0);
-        let logical_y = (anchor.y / ppp - popup_size.y - 12.0).max(8.0);
+        let logical_y = (anchor.y / ppp - popup_size.y - 10.0).max(8.0);
 
         let vp_id = ViewportId::from_hash_of("abyss_custom_tray_menu");
         let builder = ViewportBuilder::default()
@@ -673,6 +731,7 @@ impl AbyssApp {
             .with_inner_size(popup_size)
             .with_position(Pos2::new(logical_x, logical_y))
             .with_decorations(false)
+            .with_transparent(false)
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(false);
@@ -696,7 +755,7 @@ impl AbyssApp {
             .current_track
             .as_ref()
             .map(|t| t.artist.clone())
-            .unwrap_or_else(|| "Abyss Music Reloaded".to_string());
+            .unwrap_or_else(|| "Abyss Music".to_string());
         let is_playing = self.state.playback.is_playing;
         let opened_recently = self.tray_menu_opened_at.elapsed() < Duration::from_millis(450);
         let mut focus_sent = self.tray_menu_focus_sent;
@@ -705,6 +764,7 @@ impl AbyssApp {
         ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
             if !focus_sent {
                 vctx.send_viewport_cmd(ViewportCommand::Focus);
+                apply_win_rounded_corners("Abyss Tray");
                 focus_sent = true;
             }
             let is_focused = vctx.input(|i| i.focused);
@@ -722,52 +782,54 @@ impl AbyssApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(colors.bg_surface)
-                        .stroke(Stroke::new(1.0_f32, colors.border_hover))
-                        .inner_margin(egui::Margin::same(10)),
+                        .inner_margin(egui::Margin::symmetric(8, 7)),
                 )
                 .show(vctx, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.label(
-                        egui::RichText::new("ABYSS MUSIC")
-                            .font(FontId::new(10.0, egui::FontFamily::Name("extrabold".into())))
-                            .color(colors.accent),
-                    );
-                    let clip_w = ui.available_width();
-                    let clip_r = Rect::from_min_size(ui.cursor().min, Vec2::new(clip_w, 32.0));
-                    let _ = ui.allocate_exact_size(Vec2::new(clip_w, 32.0), Sense::hover());
-                    let p = ui.painter().with_clip_rect(clip_r);
+                    let inner = ui;
+                    inner.spacing_mut().item_spacing.y = 3.0;
+
+                    // Compact header + track title/artist
+                    let clip_w = inner.available_width();
+                    let info_r =
+                        Rect::from_min_size(inner.cursor().min, Vec2::new(clip_w, 30.0));
+                    let _ = inner.allocate_exact_size(Vec2::new(clip_w, 30.0), Sense::hover());
+                    let p = inner.painter().with_clip_rect(info_r);
                     p.text(
-                        Pos2::new(clip_r.left(), clip_r.top() + 8.0),
+                        Pos2::new(info_r.left() + 4.0, info_r.top() + 8.0),
                         Align2::LEFT_CENTER,
                         &track_title,
-                        FontRole::Card.font_id(),
+                        FontId::new(12.5, crate::ui::design_system::font_semibold()),
                         colors.text_primary,
                     );
                     p.text(
-                        Pos2::new(clip_r.left(), clip_r.top() + 24.0),
+                        Pos2::new(info_r.left() + 4.0, info_r.top() + 22.0),
                         Align2::LEFT_CENTER,
                         &track_artist,
                         FontRole::Micro.font_id(),
                         colors.text_muted,
                     );
 
-                    let (tr_r, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 28.0),
+                    // Sleek compact transport capsule
+                    let (tr_r, _) = inner.allocate_exact_size(
+                        Vec2::new(inner.available_width(), 28.0),
                         Sense::hover(),
                     );
-                    ui.painter()
-                        .rect_filled(tr_r, CornerRadius::same(9), colors.bg_elevated);
+                    inner.painter().rect_filled(
+                        tr_r,
+                        CornerRadius::same(10),
+                        colors.bg_elevated,
+                    );
                     let cx = tr_r.center().x;
                     let cy = tr_r.center().y;
 
                     let prev_r =
-                        Rect::from_center_size(Pos2::new(cx - 44.0, cy), Vec2::splat(24.0));
-                    let prev_resp = ui
+                        Rect::from_center_size(Pos2::new(cx - 42.0, cy), Vec2::splat(24.0));
+                    let prev_resp = inner
                         .interact(prev_r, Id::new("tray_prev"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     draw_icon(
-                        ui.painter(),
-                        prev_r.shrink(5.0),
+                        inner.painter(),
+                        prev_r.shrink(5.5),
                         Icon::Prev,
                         if prev_resp.hovered() {
                             colors.text_primary
@@ -780,13 +842,20 @@ impl AbyssApp {
                     }
 
                     let play_r = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(24.0));
-                    let play_resp = ui
+                    let play_resp = inner
                         .interact(play_r, Id::new("tray_play"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    ui.painter()
-                        .circle_filled(play_r.center(), 11.5, colors.accent);
+                    inner.painter().circle_filled(
+                        play_r.center(),
+                        11.0,
+                        if play_resp.hovered() {
+                            blend(colors.accent, Color32::WHITE, 0.12)
+                        } else {
+                            colors.accent
+                        },
+                    );
                     draw_icon(
-                        ui.painter(),
+                        inner.painter(),
                         play_r.shrink(6.0),
                         if is_playing { Icon::Pause } else { Icon::Play },
                         colors.accent_on,
@@ -796,13 +865,13 @@ impl AbyssApp {
                     }
 
                     let next_r =
-                        Rect::from_center_size(Pos2::new(cx + 44.0, cy), Vec2::splat(24.0));
-                    let next_resp = ui
+                        Rect::from_center_size(Pos2::new(cx + 42.0, cy), Vec2::splat(24.0));
+                    let next_resp = inner
                         .interact(next_r, Id::new("tray_next"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     draw_icon(
-                        ui.painter(),
-                        next_r.shrink(5.0),
+                        inner.painter(),
+                        next_r.shrink(5.5),
                         Icon::Next,
                         if next_resp.hovered() {
                             colors.text_primary
@@ -814,24 +883,42 @@ impl AbyssApp {
                         do_next = true;
                     }
 
-                    ui.add_space(2.0);
+                    // Hairline Telegram-style divider
+                    let (div_r, _) = inner.allocate_exact_size(
+                        Vec2::new(inner.available_width(), 5.0),
+                        Sense::hover(),
+                    );
+                    inner.painter().line_segment(
+                        [
+                            Pos2::new(div_r.left() + 4.0, div_r.center().y),
+                            Pos2::new(div_r.right() - 4.0, div_r.center().y),
+                        ],
+                        Stroke::new(1.0_f32, colors.border),
+                    );
 
                     if tray_menu_row(
-                        ui,
+                        inner,
                         "tray_open",
                         Icon::Home,
-                        "Открыть Abyss Music",
+                        "Открыть плеер",
                         false,
                         colors,
                     ) {
                         do_show = true;
                         close_popup = true;
                     }
-                    if tray_menu_row(ui, "tray_wave", Icon::Wave, "Моя волна", false, colors) {
+                    if tray_menu_row(
+                        inner,
+                        "tray_wave",
+                        Icon::Wave,
+                        "Моя волна",
+                        false,
+                        colors,
+                    ) {
                         do_wave = true;
                         close_popup = true;
                     }
-                    if tray_menu_row(ui, "tray_quit", Icon::LogOut, "Выход", true, colors) {
+                    if tray_menu_row(inner, "tray_quit", Icon::LogOut, "Выход", true, colors) {
                         do_quit = true;
                         close_popup = true;
                     }
@@ -880,14 +967,14 @@ fn tray_menu_row(
     danger: bool,
     colors: &AbyssColors,
 ) -> bool {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
     if resp.hovered() {
         let hover_bg = if danger {
-            with_alpha(colors.danger, 36)
+            with_alpha(colors.danger, if colors.is_light { 26 } else { 36 })
         } else {
             blend(colors.bg_elevated, colors.accent, 0.14)
         };
-        ui.painter().rect_filled(r, CornerRadius::same(7), hover_bg);
+        ui.painter().rect_filled(r, CornerRadius::same(8), hover_bg);
     }
     let fg = if danger {
         colors.danger
@@ -898,19 +985,86 @@ fn tray_menu_row(
     };
     draw_icon(
         ui.painter(),
-        Rect::from_center_size(Pos2::new(r.left() + 16.0, r.center().y), Vec2::splat(14.5)),
+        Rect::from_center_size(Pos2::new(r.left() + 14.0, r.center().y), Vec2::splat(13.5)),
         icon,
         fg,
     );
     ui.painter().text(
-        Pos2::new(r.left() + 32.0, r.center().y),
+        Pos2::new(r.left() + 28.0, r.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(12.5, egui::FontFamily::Name("semibold".into())),
+        FontId::new(12.0, crate::ui::design_system::font_semibold()),
         fg,
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
+}
+
+/// Enables smooth 8-direction edge/corner resizing on frameless (`with_decorations(false)`) windows.
+fn handle_frameless_resize(ctx: &egui::Context) {
+    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_max {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    if screen.width() < 100.0 || screen.height() < 100.0 {
+        return;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let edge = 5.5_f32;
+    let corner = 11.0_f32;
+    let near_l = pos.x <= screen.left() + edge;
+    let near_r = pos.x >= screen.right() - edge;
+    let near_t = pos.y <= screen.top() + edge;
+    let near_b = pos.y >= screen.bottom() - edge;
+
+    let corner_l = pos.x <= screen.left() + corner;
+    let corner_r = pos.x >= screen.right() - corner;
+    let corner_t = pos.y <= screen.top() + corner;
+    let corner_b = pos.y >= screen.bottom() - corner;
+
+    let dir = if (near_l || near_t) && corner_l && corner_t {
+        Some(egui::ResizeDirection::NorthWest)
+    } else if (near_r || near_t) && corner_r && corner_t {
+        Some(egui::ResizeDirection::NorthEast)
+    } else if (near_l || near_b) && corner_l && corner_b {
+        Some(egui::ResizeDirection::SouthWest)
+    } else if (near_r || near_b) && corner_r && corner_b {
+        Some(egui::ResizeDirection::SouthEast)
+    } else if near_l {
+        Some(egui::ResizeDirection::West)
+    } else if near_r {
+        Some(egui::ResizeDirection::East)
+    } else if near_t {
+        Some(egui::ResizeDirection::North)
+    } else if near_b {
+        Some(egui::ResizeDirection::South)
+    } else {
+        None
+    };
+
+    if let Some(d) = dir {
+        let cursor = match d {
+            egui::ResizeDirection::North | egui::ResizeDirection::South => {
+                egui::CursorIcon::ResizeVertical
+            }
+            egui::ResizeDirection::East | egui::ResizeDirection::West => {
+                egui::CursorIcon::ResizeHorizontal
+            }
+            egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
+                egui::CursorIcon::ResizeNwSe
+            }
+            egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
+                egui::CursorIcon::ResizeNeSw
+            }
+        };
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(d));
+        }
+    }
 }
 
 impl eframe::App for AbyssApp {
@@ -959,6 +1113,16 @@ impl eframe::App for AbyssApp {
         if self.window_hidden && self.tray_menu_pos.is_none() {
             ctx.request_repaint_after(Duration::from_millis(500));
             return;
+        }
+
+        // Guard against Windows restoring a tiny frameless window (e.g. after tray/minimize)
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !self.window_hidden && !is_minimized {
+            let sr = ctx.screen_rect();
+            if sr.width() > 1.0 && sr.height() > 1.0 && (sr.width() < 440.0 || sr.height() < 440.0) {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1180.0, 760.0)));
+            }
+            handle_frameless_resize(ctx);
         }
 
         self.images.poll_uploads(ctx);

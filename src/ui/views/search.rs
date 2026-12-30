@@ -49,7 +49,7 @@ const GENRE_MOOD_CARDS: &[GenreMoodCard] = &[
         subtitle: "Главные хиты и чарты",
         search_query: "поп хиты",
         accent: Color32::from_rgb(0xec, 0x48, 0x99),
-        wave_genre: None,
+        wave_genre: Some("Поп"),
         wave_mood: None,
     },
     GenreMoodCard {
@@ -73,7 +73,7 @@ const GENRE_MOOD_CARDS: &[GenreMoodCard] = &[
         subtitle: "Дрифт-фонк и тяжёлый бас",
         search_query: "phonk",
         accent: Color32::from_rgb(0xa8, 0x55, 0xf7),
-        wave_genre: None,
+        wave_genre: Some("Фонк"),
         wave_mood: None,
     },
     GenreMoodCard {
@@ -134,7 +134,346 @@ const GENRE_MOOD_CARDS: &[GenreMoodCard] = &[
     },
 ];
 
-/// Exact 1:1 Search View matching `src/views/search_view.tsx` (NO duplicate search TextEdit!)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchCategoryTab {
+    Top,
+    Tracks,
+    Artists,
+    Wave,
+    Albums,
+    Playlists,
+}
+
+struct WaveOrbItem {
+    title: &'static str,
+    subtitle: &'static str,
+    aliases: &'static str,
+    color_a: Color32,
+    color_b: Color32,
+    wave_genre: Option<&'static str>,
+    wave_mood: Option<&'static str>,
+    fallback_query: &'static str,
+}
+
+const WAVE_ORB_CATALOG: &[WaveOrbItem] = &[
+    WaveOrbItem {
+        title: "Хип-хоп",
+        subtitle: "Моя волна по жанру",
+        aliases: "hip hop hip-hop rap рэп трэп",
+        color_a: Color32::from_rgb(0xe1, 0x1d, 0x48),
+        color_b: Color32::from_rgb(0xfb, 0x71, 0x85),
+        wave_genre: Some("Хип-хоп"),
+        wave_mood: None,
+        fallback_query: "Хип-хоп",
+    },
+    WaveOrbItem {
+        title: "R'n'B",
+        subtitle: "Моя волна по жанру",
+        aliases: "rnb r'n'b рнб bi soul соул",
+        color_a: Color32::from_rgb(0x4d, 0x5c, 0x26),
+        color_b: Color32::from_rgb(0xa3, 0xb8, 0x6c),
+        wave_genre: Some("R'n'B"),
+        wave_mood: None,
+        fallback_query: "R'n'B",
+    },
+    WaveOrbItem {
+        title: "Биг-бит",
+        subtitle: "Сет Моей волны по жанру",
+        aliases: "big beat big-beat bi бигбит электроника",
+        color_a: Color32::from_rgb(0x3a, 0x8f, 0x99),
+        color_b: Color32::from_rgb(0x9a, 0xe3, 0xe8),
+        wave_genre: Some("Биг-бит"),
+        wave_mood: None,
+        fallback_query: "big beat",
+    },
+    WaveOrbItem {
+        title: "Бибоп",
+        subtitle: "Моя волна по жанру",
+        aliases: "bebop bi jazz джаз",
+        color_a: Color32::from_rgb(0xd9, 0x46, 0x9b),
+        color_b: Color32::from_rgb(0xf9, 0xa8, 0xd4),
+        wave_genre: Some("Бибоп"),
+        wave_mood: None,
+        fallback_query: "bebop jazz",
+    },
+    WaveOrbItem {
+        title: "Битпоп",
+        subtitle: "Моя волна по жанру",
+        aliases: "bitpop bi pop электропоп chiptune",
+        color_a: Color32::from_rgb(0x7c, 0x6f, 0xb8),
+        color_b: Color32::from_rgb(0xd8, 0xd0, 0xf8),
+        wave_genre: Some("Битпоп"),
+        wave_mood: None,
+        fallback_query: "bitpop",
+    },
+    WaveOrbItem {
+        title: "Поп",
+        subtitle: "Моя волна по жанру",
+        aliases: "pop хиты чарты",
+        color_a: Color32::from_rgb(0xec, 0x48, 0x99),
+        color_b: Color32::from_rgb(0xfd, 0xba, 0x74),
+        wave_genre: Some("Поп"),
+        wave_mood: None,
+        fallback_query: "поп хиты",
+    },
+    WaveOrbItem {
+        title: "Рок",
+        subtitle: "Моя волна по жанру",
+        aliases: "rock альтернатива панк метал",
+        color_a: Color32::from_rgb(0xdc, 0x26, 0x26),
+        color_b: Color32::from_rgb(0xfc, 0xa5, 0xa5),
+        wave_genre: Some("Рок"),
+        wave_mood: None,
+        fallback_query: "Рок",
+    },
+    WaveOrbItem {
+        title: "Электроника",
+        subtitle: "Моя волна по жанру",
+        aliases: "electronic edm house techno хаус техно",
+        color_a: Color32::from_rgb(0x08, 0x91, 0xb2),
+        color_b: Color32::from_rgb(0x99, 0xf6, 0xe4),
+        wave_genre: Some("Электроника"),
+        wave_mood: None,
+        fallback_query: "Электроника",
+    },
+    WaveOrbItem {
+        title: "Фонк",
+        subtitle: "Сет Моей волны по жанру",
+        aliases: "phonk drift дрифт бас",
+        color_a: Color32::from_rgb(0x7e, 0x22, 0xce),
+        color_b: Color32::from_rgb(0xd8, 0xb4, 0xfe),
+        wave_genre: Some("Фонк"),
+        wave_mood: None,
+        fallback_query: "phonk",
+    },
+    WaveOrbItem {
+        title: "Инди",
+        subtitle: "Моя волна по жанру",
+        aliases: "indie альтернатива синти",
+        color_a: Color32::from_rgb(0x05, 0x96, 0x69),
+        color_b: Color32::from_rgb(0x6e, 0xe7, 0xb7),
+        wave_genre: Some("Инди"),
+        wave_mood: None,
+        fallback_query: "Инди",
+    },
+    WaveOrbItem {
+        title: "Лоу-фай",
+        subtitle: "Сет Моей волны по настроению",
+        aliases: "lofi lo-fi фокус чилл chill",
+        color_a: Color32::from_rgb(0x4f, 0x46, 0xe5),
+        color_b: Color32::from_rgb(0xa5, 0xb4, 0xfc),
+        wave_genre: Some("Лоу-фай"),
+        wave_mood: Some("Спокойное"),
+        fallback_query: "lo-fi",
+    },
+    WaveOrbItem {
+        title: "Бодрое",
+        subtitle: "Моя волна по настроению",
+        aliases: "energy workout тренировка драйв",
+        color_a: Color32::from_rgb(0xd9, 0x9a, 0x16),
+        color_b: Color32::from_rgb(0xfd, 0xe6, 0x8a),
+        wave_genre: None,
+        wave_mood: Some("Бодрое"),
+        fallback_query: "Бодрое",
+    },
+    WaveOrbItem {
+        title: "Спокойное",
+        subtitle: "Моя волна по настроению",
+        aliases: "calm relax вечер чилл",
+        color_a: Color32::from_rgb(0x25, 0x63, 0xeb),
+        color_b: Color32::from_rgb(0x93, 0xc5, 0xfd),
+        wave_genre: None,
+        wave_mood: Some("Спокойное"),
+        fallback_query: "Спокойное",
+    },
+    WaveOrbItem {
+        title: "Мрачное",
+        subtitle: "Моя волна по настроению",
+        aliases: "dark андеграунд ночь",
+        color_a: Color32::from_rgb(0x58, 0x1c, 0x87),
+        color_b: Color32::from_rgb(0xc0, 0x84, 0xfc),
+        wave_genre: None,
+        wave_mood: Some("Мрачное"),
+        fallback_query: "Мрачное",
+    },
+    WaveOrbItem {
+        title: "Акустика",
+        subtitle: "Моя волна по жанру",
+        aliases: "acoustic гитара живой звук",
+        color_a: Color32::from_rgb(0xb4, 0x53, 0x09),
+        color_b: Color32::from_rgb(0xfc, 0xd3, 0x4d),
+        wave_genre: Some("Акустика"),
+        wave_mood: None,
+        fallback_query: "Акустика",
+    },
+    WaveOrbItem {
+        title: "Ночной вайб",
+        subtitle: "Сет Моей волны по настроению",
+        aliases: "night drive synthwave синтвейв дорога",
+        color_a: Color32::from_rgb(0x0f, 0x76, 0x6e),
+        color_b: Color32::from_rgb(0x5e, 0xea, 0xd4),
+        wave_genre: Some("Синтвейв"),
+        wave_mood: None,
+        fallback_query: "synthwave night",
+    },
+    WaveOrbItem {
+        title: "Джаз",
+        subtitle: "Моя волна по жанру",
+        aliases: "jazz джаз блюз blues саксофон",
+        color_a: Color32::from_rgb(0x9a, 0x34, 0x12),
+        color_b: Color32::from_rgb(0xf5, 0x9e, 0x0b),
+        wave_genre: Some("Джаз"),
+        wave_mood: None,
+        fallback_query: "jazz",
+    },
+    WaveOrbItem {
+        title: "Метал",
+        subtitle: "Моя волна по жанру",
+        aliases: "metal метал рок тяжелый heavy thrash",
+        color_a: Color32::from_rgb(0x47, 0x55, 0x69),
+        color_b: Color32::from_rgb(0xef, 0x44, 0x44),
+        wave_genre: Some("Метал"),
+        wave_mood: None,
+        fallback_query: "metal",
+    },
+];
+
+fn paint_wave_orb_grid(
+    ui: &mut Ui,
+    query: &str,
+    colors: &AbyssColors,
+) -> Option<(Option<String>, Option<String>, &'static str)> {
+    let q_lc = query.trim().to_lowercase();
+    let items: Vec<&WaveOrbItem> = if q_lc.is_empty() {
+        WAVE_ORB_CATALOG.iter().collect()
+    } else {
+        let matched: Vec<&WaveOrbItem> = WAVE_ORB_CATALOG
+            .iter()
+            .filter(|w| {
+                w.title.to_lowercase().contains(&q_lc)
+                    || w.subtitle.to_lowercase().contains(&q_lc)
+                    || w.aliases.to_lowercase().contains(&q_lc)
+            })
+            .collect();
+        if matched.is_empty() {
+            WAVE_ORB_CATALOG.iter().take(8).collect()
+        } else {
+            matched
+        }
+    };
+
+    let avail_w = ui.available_width().max(240.0);
+    let gap = 18.0;
+    let cols = if avail_w >= 960.0 {
+        4
+    } else if avail_w >= 640.0 {
+        3
+    } else {
+        2
+    };
+    let cell_w = ((avail_w - gap * (cols as f32 - 1.0) - 2.0) / cols as f32)
+        .floor()
+        .clamp(136.0, 210.0);
+    let orb_d = (cell_w - 14.0).clamp(112.0, 168.0);
+    let cell_h = orb_d + 48.0;
+    let mut picked: Option<(Option<String>, Option<String>, &'static str)> = None;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(gap, 20.0);
+        for item in items {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell_w, cell_h), Sense::click());
+            let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+            let ht = MotionSpec::animate_bool(
+                ui,
+                Id::new("wave_orb_h").with(item.title),
+                hovered,
+                MotionPreset::InteractivePress,
+            );
+
+            let center = Pos2::new(rect.center().x, rect.top() + orb_d * 0.5);
+            let r = orb_d * 0.5 * (1.0 + 0.025 * ht);
+
+            // Layered Yandex-style luminous circular wave orb
+            ui.painter().circle_filled(center, r, item.color_a);
+            ui.painter().circle_filled(
+                center + Vec2::new(r * 0.14, -r * 0.12),
+                r * 0.78,
+                with_alpha(item.color_b, 165),
+            );
+            ui.painter().circle_filled(
+                center + Vec2::new(r * 0.18, -r * 0.18),
+                r * 0.44,
+                with_alpha(Color32::WHITE, (130.0 + 50.0 * ht) as u8),
+            );
+            ui.painter().circle_stroke(
+                center,
+                r,
+                Stroke::new(
+                    1.2_f32,
+                    with_alpha(
+                        if colors.is_light {
+                            Color32::from_rgb(15, 17, 24)
+                        } else {
+                            Color32::WHITE
+                        },
+                        (26.0 + 50.0 * ht) as u8,
+                    ),
+                ),
+            );
+
+            // Translucent centered play button (intensifies on hover like YM!)
+            let play_r_px = 20.0 + 3.0 * ht;
+            ui.painter().circle_filled(
+                center,
+                play_r_px,
+                Color32::from_rgba_unmultiplied(
+                    255,
+                    255,
+                    255,
+                    (115.0 + 115.0 * ht).round() as u8,
+                ),
+            );
+            draw_icon(
+                ui.painter(),
+                Rect::from_center_size(center + Vec2::new(1.5, 0.0), Vec2::splat(16.0)),
+                Icon::Play,
+                Color32::from_rgb(20, 20, 26),
+            );
+
+            // Title + subtitle centered beneath orb
+            let text_top = rect.top() + orb_d + 10.0;
+            ui.painter().text(
+                Pos2::new(rect.center().x, text_top + 8.0),
+                Align2::CENTER_CENTER,
+                item.title,
+                FontRole::Card.font_id(),
+                colors.text_primary,
+            );
+            ui.painter().text(
+                Pos2::new(rect.center().x, text_top + 26.0),
+                Align2::CENTER_CENTER,
+                item.subtitle,
+                FontRole::Micro.font_id(),
+                colors.text_muted,
+            );
+
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                picked = Some((
+                    item.wave_genre.map(str::to_string),
+                    item.wave_mood.map(str::to_string),
+                    item.fallback_query,
+                ));
+            }
+        }
+    });
+
+    picked
+}
+
+/// Exact 1:1 Search View matching `src/views/search_view.tsx` + Yandex-style category tabs & Wave orbs!
 pub fn show_search_view(
     ui: &mut Ui,
     state: &mut AppState,
@@ -143,19 +482,24 @@ pub fn show_search_view(
     colors: &AbyssColors,
 ) {
     let trimmed_query = state.search_query.trim().to_string();
+    let cat_id = Id::new("search_category_tab");
+    let mut cat_tab = ui
+        .ctx()
+        .data(|d| d.get_temp::<SearchCategoryTab>(cat_id))
+        .unwrap_or(SearchCategoryTab::Top);
 
     ui.add_space(4.0);
 
-    // Header: `"Результаты: «{query}»"` or `"Поиск музыки"` when empty
+    // Header: `"Результаты: «{query}»"` or `"Поиск"` when empty
     ui.horizontal_wrapped(|ui| {
         let heading = if trimmed_query.is_empty() {
-            "Поиск музыки".to_string()
+            "Поиск".to_string()
         } else {
             format!("Результаты: «{}»", trimmed_query)
         };
         ui.label(
             egui::RichText::new(heading)
-                .font(FontId::new(24.0, egui::FontFamily::Name("bold".into())))
+                .font(FontId::new(24.0, crate::ui::design_system::font_bold()))
                 .color(colors.text_primary),
         );
         if state.is_searching {
@@ -172,21 +516,278 @@ pub fn show_search_view(
 
     ui.add_space(10.0);
 
-    // 4 SourceFilterBar pills (`Все источники`, `Яндекс Музыка`, `Spotify`, `SoundCloud`)
-    if let Some(new_src) = show_horizontal_source_filter_bar(
-        ui,
-        "search_src_bar",
-        &state.search_source,
-        "Все источники",
-        colors,
-    ) {
-        state.search_source = new_src;
-        if !trimmed_query.is_empty() {
-            state.trigger_search(backend);
+    // Yandex-style Category Pills (`Топ`, `Треки`, `Исполнители`, `Моя волна`, `Альбомы`, `Плейлисты`)
+    let cat_tabs: [(SearchCategoryTab, &str); 6] = [
+        (SearchCategoryTab::Top, "Топ"),
+        (SearchCategoryTab::Tracks, "Треки"),
+        (SearchCategoryTab::Artists, "Исполнители"),
+        (SearchCategoryTab::Wave, "Моя волна"),
+        (SearchCategoryTab::Albums, "Альбомы"),
+        (SearchCategoryTab::Playlists, "Плейлисты"),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        let font = FontId::new(13.0, crate::ui::design_system::font_semibold());
+        for (tab, label) in cat_tabs {
+            let active = cat_tab == tab;
+            let g = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), font.clone(), colors.text_primary);
+            let pill_w = g.size().x + 26.0;
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 32.0), Sense::click());
+            let ht = MotionSpec::animate_bool(
+                ui,
+                Id::new("srch_cat_h").with(label),
+                resp.hovered(),
+                MotionPreset::InteractivePress,
+            );
+            let bg = if active {
+                with_alpha(colors.accent, if colors.is_light { 24 } else { 30 })
+            } else {
+                blend(colors.bg_surface, colors.bg_elevated, ht)
+            };
+            let stroke_col = if active {
+                colors.accent
+            } else {
+                BorderKind::Glow.color(colors, ht)
+            };
+            ui.painter().rect_filled(r, RadiusToken::Pill.corner(), bg);
+            ui.painter().rect_stroke(
+                r,
+                RadiusToken::Pill.corner(),
+                Stroke::new(if active { 1.5_f32 } else { 1.0_f32 }, stroke_col),
+                egui::StrokeKind::Inside,
+            );
+            let fg = if active {
+                colors.text_primary
+            } else {
+                blend(colors.text_secondary, colors.text_primary, ht)
+            };
+            ui.painter().galley(
+                Pos2::new(
+                    r.center().x - g.size().x * 0.5,
+                    r.center().y - g.size().y * 0.5,
+                ),
+                g,
+                fg,
+            );
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                cat_tab = tab;
+                ui.ctx().data_mut(|d| d.insert_temp(cat_id, cat_tab));
+            }
         }
+    });
+
+    ui.add_space(10.0);
+
+    // 4 SourceFilterBar pills (`Все источники`, `Яндекс Музыка`, `Spotify`, `SoundCloud`)
+    if cat_tab != SearchCategoryTab::Wave && cat_tab != SearchCategoryTab::Playlists {
+        if let Some(new_src) = show_horizontal_source_filter_bar(
+            ui,
+            "search_src_bar",
+            &state.search_source,
+            "Все источники",
+            colors,
+        ) {
+            state.search_source = new_src;
+            if !trimmed_query.is_empty() {
+                state.trigger_search(backend);
+            }
+        }
+        ui.add_space(16.0);
+    } else {
+        ui.add_space(8.0);
     }
 
-    ui.add_space(18.0);
+    // ── Dedicated «Моя волна» Category Tab (Yandex-style circular glowing orbs!) ──
+    if cat_tab == SearchCategoryTab::Wave {
+        if let Some((genre, mood, fallback_q)) = paint_wave_orb_grid(ui, &trimmed_query, colors) {
+            if genre.is_some() || mood.is_some() {
+                state.start_genre_wave(genre, mood, backend);
+            } else {
+                state.search_query = fallback_q.to_string();
+                state.pending_search_query = None;
+                cat_tab = SearchCategoryTab::Top;
+                ui.ctx().data_mut(|d| d.insert_temp(cat_id, cat_tab));
+                state.trigger_search(backend);
+            }
+        }
+        return;
+    }
+
+    // ── Dedicated «Плейлисты» Category Tab (User + Curated matching query) ──
+    if cat_tab == SearchCategoryTab::Playlists {
+        let q_lc = trimmed_query.to_lowercase();
+        let mut open_nav: Option<NavTab> = None;
+
+        let curated_matches: Vec<(String, String, String, String, Option<String>)> = state
+            .curated_playlists
+            .iter()
+            .filter(|c| {
+                q_lc.is_empty()
+                    || c.title.to_lowercase().contains(&q_lc)
+                    || c.description.to_lowercase().contains(&q_lc)
+            })
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    c.title.clone(),
+                    c.description.clone(),
+                    c.cover_key.clone(),
+                    c.cover_url.clone(),
+                )
+            })
+            .collect();
+
+        let user_matches: Vec<(String, String, usize, Option<String>)> = state
+            .playlists
+            .iter()
+            .filter(|p| q_lc.is_empty() || p.name.to_lowercase().contains(&q_lc))
+            .map(|p| {
+                let cov = p.cover_url.clone().or_else(|| {
+                    state
+                        .playlist_tracks_cache
+                        .get(&p.id)
+                        .and_then(|v| v.first())
+                        .and_then(|t| t.cover_url.clone())
+                });
+                (p.id.clone(), p.name.clone(), p.track_ids.len(), cov)
+            })
+            .collect();
+
+        if curated_matches.is_empty() && user_matches.is_empty() {
+            ui.label(FontRole::Body.text("Плейлисты не найдены", colors.text_muted));
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(14.0);
+                for (cid, title, desc, ckey, curl) in curated_matches {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(164.0, 210.0), Sense::click());
+                    let ht = MotionSpec::animate_bool(
+                        ui,
+                        Id::new("srch_cur_pl").with(&cid),
+                        resp.hovered(),
+                        MotionPreset::InteractivePress,
+                    );
+                    ui.painter().rect_filled(
+                        r,
+                        RadiusToken::Md.corner(),
+                        blend(colors.bg_surface, colors.bg_elevated, ht),
+                    );
+                    ui.painter().rect_stroke(
+                        r,
+                        RadiusToken::Md.corner(),
+                        BorderKind::Glow.stroke(colors, ht),
+                        egui::StrokeKind::Inside,
+                    );
+                    let cov_r = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::splat(140.0));
+                    draw_cover_art(
+                        ui,
+                        cov_r,
+                        12,
+                        curl.as_deref(),
+                        Some(&ckey),
+                        &title,
+                        images,
+                        false,
+                        false,
+                        0.0,
+                        colors,
+                    );
+                    let clip = Rect::from_min_max(
+                        Pos2::new(r.left() + 12.0, cov_r.bottom() + 8.0),
+                        Pos2::new(r.right() - 12.0, r.bottom() - 8.0),
+                    );
+                    let p = ui.painter().with_clip_rect(clip);
+                    p.text(
+                        Pos2::new(clip.left(), clip.top() + 10.0),
+                        Align2::LEFT_CENTER,
+                        &title,
+                        FontRole::Card.font_id(),
+                        colors.text_primary,
+                    );
+                    p.text(
+                        Pos2::new(clip.left(), clip.top() + 28.0),
+                        Align2::LEFT_CENTER,
+                        &desc,
+                        FontRole::Micro.font_id(),
+                        colors.text_muted,
+                    );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        open_nav = Some(NavTab::Curated(cid));
+                    }
+                }
+                for (pid, name, count, cov) in user_matches {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(164.0, 210.0), Sense::click());
+                    let ht = MotionSpec::animate_bool(
+                        ui,
+                        Id::new("srch_usr_pl").with(&pid),
+                        resp.hovered(),
+                        MotionPreset::InteractivePress,
+                    );
+                    ui.painter().rect_filled(
+                        r,
+                        RadiusToken::Md.corner(),
+                        blend(colors.bg_surface, colors.bg_elevated, ht),
+                    );
+                    ui.painter().rect_stroke(
+                        r,
+                        RadiusToken::Md.corner(),
+                        BorderKind::Glow.stroke(colors, ht),
+                        egui::StrokeKind::Inside,
+                    );
+                    let cov_r = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::splat(140.0));
+                    draw_cover_art(
+                        ui,
+                        cov_r,
+                        12,
+                        cov.as_deref(),
+                        None,
+                        &name,
+                        images,
+                        false,
+                        false,
+                        0.0,
+                        colors,
+                    );
+                    let clip = Rect::from_min_max(
+                        Pos2::new(r.left() + 12.0, cov_r.bottom() + 8.0),
+                        Pos2::new(r.right() - 12.0, r.bottom() - 8.0),
+                    );
+                    let p = ui.painter().with_clip_rect(clip);
+                    p.text(
+                        Pos2::new(clip.left(), clip.top() + 10.0),
+                        Align2::LEFT_CENTER,
+                        &name,
+                        FontRole::Card.font_id(),
+                        colors.text_primary,
+                    );
+                    p.text(
+                        Pos2::new(clip.left(), clip.top() + 28.0),
+                        Align2::LEFT_CENTER,
+                        format_ru_tracks_count(count),
+                        FontRole::Micro.font_id(),
+                        colors.text_muted,
+                    );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        open_nav = Some(NavTab::Playlist(pid));
+                    }
+                }
+            });
+        }
+        if let Some(tab) = open_nav {
+            state.navigate(tab, backend);
+        }
+        return;
+    }
 
     // ── Empty query state: «Жанры и настроения» + «Недавно слушали» + hint ───
     if trimmed_query.is_empty() {
@@ -607,8 +1208,114 @@ pub fn show_search_view(
             }
         };
 
-    // ── Results: «Исполнители» row (up to 8 circular cards) ──────────────────
-    if !matched_artists.is_empty() {
+    // ── Dedicated «Альбомы» Category Tab (Albums derived from search results) ──
+    if cat_tab == SearchCategoryTab::Albums {
+        let mut albums_map: BTreeMap<String, (String, String, Option<String>, Option<String>, usize)> =
+            BTreeMap::new();
+        for tr in &state.search_tracks {
+            let alb = tr.album.trim();
+            if alb.is_empty() || alb == "Неизвестный альбом" {
+                continue;
+            }
+            let key = alb.to_lowercase();
+            let entry = albums_map.entry(key).or_insert_with(|| {
+                (
+                    alb.to_string(),
+                    tr.artist.clone(),
+                    None::<String>,
+                    tr.cover_url.clone(),
+                    0,
+                )
+            });
+            entry.4 += 1;
+            if entry.3.is_none() && tr.cover_url.is_some() {
+                entry.3 = tr.cover_url.clone();
+            }
+        }
+        let mut albums: Vec<_> = albums_map.into_values().collect();
+        albums.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| a.0.cmp(&b.0)));
+
+        if albums.is_empty() {
+            ui.label(FontRole::Body.text("Альбомы не найдены", colors.text_muted));
+        } else {
+            let mut open_alb: Option<NavTab> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(14.0);
+                for (title, artist, aid, cov, cnt) in albums.into_iter().take(24) {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(156.0, 202.0), Sense::click());
+                    let ht = MotionSpec::animate_bool(
+                        ui,
+                        Id::new("srch_alb_card").with((&title, &artist)),
+                        resp.hovered(),
+                        MotionPreset::InteractivePress,
+                    );
+                    ui.painter().rect_filled(
+                        r,
+                        RadiusToken::Md.corner(),
+                        blend(colors.bg_surface, colors.bg_elevated, ht),
+                    );
+                    ui.painter().rect_stroke(
+                        r,
+                        RadiusToken::Md.corner(),
+                        BorderKind::Glow.stroke(colors, ht),
+                        egui::StrokeKind::Inside,
+                    );
+                    let cov_r = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::splat(132.0));
+                    draw_cover_art(
+                        ui,
+                        cov_r,
+                        10,
+                        cov.as_deref(),
+                        None,
+                        &title,
+                        images,
+                        false,
+                        false,
+                        0.0,
+                        colors,
+                    );
+                    let clip = Rect::from_min_max(
+                        Pos2::new(r.left() + 10.0, cov_r.bottom() + 8.0),
+                        Pos2::new(r.right() - 10.0, r.bottom() - 8.0),
+                    );
+                    let p = ui.painter().with_clip_rect(clip);
+                    p.text(
+                        Pos2::new(clip.left(), clip.top() + 10.0),
+                        Align2::LEFT_CENTER,
+                        &title,
+                        FontRole::Card.font_id(),
+                        colors.text_primary,
+                    );
+                    p.text(
+                        Pos2::new(clip.left(), clip.top() + 28.0),
+                        Align2::LEFT_CENTER,
+                        format!("{} • {}", artist, format_ru_tracks_count(cnt)),
+                        FontRole::Micro.font_id(),
+                        colors.text_muted,
+                    );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        open_alb = Some(NavTab::Album {
+                            id: aid,
+                            name: title,
+                            artist: Some(artist),
+                        });
+                    }
+                }
+            });
+            if let Some(nav) = open_alb {
+                state.navigate(nav, backend);
+            }
+        }
+        return;
+    }
+
+    // ── Results: «Исполнители» row (shown in Top & Artists tabs) ────────────
+    if (cat_tab == SearchCategoryTab::Top || cat_tab == SearchCategoryTab::Artists)
+        && !matched_artists.is_empty()
+    {
         ui.label(FontRole::Section.text("Исполнители", colors.text_primary));
         ui.add_space(10.0);
 
@@ -695,8 +1402,10 @@ pub fn show_search_view(
         ui.add_space(20.0);
     }
 
-    // ── Results: «Треки (N)» (full viewport-culled list, zero per-frame clone) ──
-    if !state.search_tracks.is_empty() {
+    // ── Results: «Треки (N)» (shown in Top & Tracks tabs, viewport-culled) ──
+    if (cat_tab == SearchCategoryTab::Top || cat_tab == SearchCategoryTab::Tracks)
+        && !state.search_tracks.is_empty()
+    {
         let total = state.search_tracks.len();
         ui.label(FontRole::Section.text(
             format!("Треки ({})", total),

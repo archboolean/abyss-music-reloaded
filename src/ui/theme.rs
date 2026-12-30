@@ -227,29 +227,29 @@ impl AbyssColors {
         if is_light {
             let safe_accent = get_light_safe_accent(preset.accent, preset.accent2);
             let safe_accent2 = get_light_safe_accent(preset.accent2, preset.accent);
-            let bg_base = blend(hex(0xf8, 0xf8, 0xfa), safe_accent, 0.045);
-            let bg_sidebar = blend(hex(0xf1, 0xf2, 0xf5), safe_accent, 0.09);
-            let bg_elevated = blend(hex(0xf0, 0xf1, 0xf4), safe_accent, 0.045);
+            let bg_base = blend(hex(0xf6, 0xf7, 0xfa), safe_accent, 0.020);
+            let bg_sidebar = blend(hex(0xee, 0xf0, 0xf4), safe_accent, 0.042);
+            let bg_elevated = blend(hex(0xf0, 0xf2, 0xf6), safe_accent, 0.032);
             Self {
                 bg_base,
                 bg_sidebar,
                 bg_surface: hex(0xff, 0xff, 0xff),
                 bg_elevated,
-                bg_glass: Color32::from_rgba_unmultiplied(255, 255, 255, 238),
-                bg_hover: Color32::from_rgba_unmultiplied(17, 17, 22, 13),
-                specular_top: Color32::from_rgba_unmultiplied(255, 255, 255, 220),
-                border: Color32::from_rgba_unmultiplied(17, 17, 22, 22),
-                border_hover: Color32::from_rgba_unmultiplied(17, 17, 22, 42),
-                text_primary: hex(0x14, 0x14, 0x17),
-                text_secondary: hex(0x52, 0x52, 0x5b),
-                text_muted: hex(0x71, 0x71, 0x7a),
+                bg_glass: Color32::from_rgba_unmultiplied(255, 255, 255, 246),
+                bg_hover: Color32::from_rgba_unmultiplied(15, 17, 24, 15),
+                specular_top: Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                border: Color32::from_rgba_unmultiplied(15, 17, 24, 26),
+                border_hover: Color32::from_rgba_unmultiplied(15, 17, 24, 52),
+                text_primary: hex(0x13, 0x15, 0x1a),
+                text_secondary: hex(0x4b, 0x50, 0x5c),
+                text_muted: hex(0x6e, 0x74, 0x82),
                 accent: safe_accent,
                 accent2: safe_accent2,
                 accent_on: compute_accent_contrast(safe_accent),
-                contrast_btn_bg: hex(0x14, 0x14, 0x17),
-                contrast_btn_fg: Color32::WHITE,
+                contrast_btn_bg: safe_accent,
+                contrast_btn_fg: compute_accent_contrast(safe_accent),
                 danger: hex(0xe1, 0x1d, 0x48),
-                success: hex(0x10, 0xb9, 0x81),
+                success: hex(0x05, 0x96, 0x69),
                 is_light: true,
             }
         } else {

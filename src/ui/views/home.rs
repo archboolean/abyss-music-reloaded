@@ -4,7 +4,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke,
 
 use crate::backend::models::TrackItem;
 use crate::backend::Backend;
-use crate::state::{ActiveOverlay, AppState, NavTab, SettingsTab};
+use crate::state::{ActiveOverlay, AppState, NavTab, SettingsTab, ToastKind};
 use crate::ui::design_system::{
     BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken, ScrollKind,
 };
@@ -31,23 +31,31 @@ pub fn show_home_view(
     shaders: &SharedShaders,
     colors: &AbyssColors,
 ) {
+    let artist_wave_name = if state.is_wave_active {
+        state.active_artist_wave.as_ref().map(|(_, name)| name.clone())
+    } else {
+        None
+    };
+
     // Collect active wave filter tags (`.wave-tags-row`)
     let mut active_tags: Vec<String> = Vec::new();
-    if let Some(ref m) = state.wave_settings.mood {
-        active_tags.push(m.clone());
-    }
-    if let Some(ref a) = state.wave_settings.activity {
-        active_tags.push(a.clone());
-    }
-    if let Some(ref c) = state.wave_settings.character {
-        active_tags.push(c.clone());
-    }
-    if let Some(ref g) = state.wave_settings.genre {
-        active_tags.push(g.clone());
-    }
-    if let Some(ref l) = state.wave_settings.language {
-        if l != "Любой" {
-            active_tags.push(l.clone());
+    if artist_wave_name.is_none() {
+        if let Some(ref m) = state.wave_settings.mood {
+            active_tags.push(m.clone());
+        }
+        if let Some(ref a) = state.wave_settings.activity {
+            active_tags.push(a.clone());
+        }
+        if let Some(ref c) = state.wave_settings.character {
+            active_tags.push(c.clone());
+        }
+        if let Some(ref g) = state.wave_settings.genre {
+            active_tags.push(g.clone());
+        }
+        if let Some(ref l) = state.wave_settings.language {
+            if l != "Любой" {
+                active_tags.push(l.clone());
+            }
         }
     }
 
@@ -58,15 +66,19 @@ pub fn show_home_view(
     let is_compact_hero = hero_w < 680.0;
     let is_ultra_narrow = hero_w < 480.0;
     let min_hero_h = if is_ultra_narrow {
-        260.0
+        268.0
     } else if is_compact_hero {
-        228.0
+        234.0
     } else if active_tags.is_empty() {
-        186.0
+        196.0
     } else {
-        212.0
+        218.0
     };
-    let hero_h_key = Id::new("wave_hero_dyn_h").with(((hero_w / 8.0).round() as i32, active_tags.len()));
+    let hero_h_key = Id::new("wave_hero_dyn_h").with((
+        (hero_w / 8.0).round() as i32,
+        active_tags.len(),
+        artist_wave_name.as_deref(),
+    ));
     let hero_h_px = ui
         .ctx()
         .data(|d| d.get_temp::<f32>(hero_h_key))
@@ -140,27 +152,40 @@ pub fn show_home_view(
     let mut play_clicked = false;
     let mut cfg_clicked = false;
 
-    let subtitle = match state.wave_settings.source.as_str() {
-        "spotify" => {
-            "Бесконечный поток из каталога Spotify — похожие артисты, мировые релизы и хиты"
-        }
-        "soundcloud" => {
-            "Бесконечный поток SoundCloud — андеграунд, ремиксы и треки, которых нет в ЯМ"
-        }
-        "yandex" => {
-            if state.yandex_authorized {
-                "Бесконечный поток Яндекс Музыки — подбирает треки по одному без повторов"
-            } else {
-                "Подключи Яндекс ID, чтобы запустить поток Яндекс Музыки, или выбери Spotify / SoundCloud"
+    let hero_title = if let Some(ref artist_name) = artist_wave_name {
+        format!("Волна: {}", artist_name)
+    } else {
+        "Моя волна".to_string()
+    };
+    let subtitle: String = if let Some(ref artist_name) = artist_wave_name {
+        format!(
+            "Бесконечный поток по исполнителю «{}» и похожим артистам",
+            artist_name
+        )
+    } else {
+        match state.wave_settings.source.as_str() {
+            "spotify" => {
+                "Бесконечный поток из каталога Spotify — похожие артисты, мировые релизы и хиты"
+            }
+            "soundcloud" => {
+                "Бесконечный поток SoundCloud — андеграунд, ремиксы и треки, которых нет в ЯМ"
+            }
+            "yandex" => {
+                if state.yandex_authorized {
+                    "Бесконечный поток Яндекс Музыки — подбирает треки по одному без повторов"
+                } else {
+                    "Подключи Яндекс ID, чтобы запустить поток Яндекс Музыки, или выбери Spotify / SoundCloud"
+                }
+            }
+            _ => {
+                if state.yandex_authorized {
+                    "Умный поток по всем площадкам — Яндекс Музыка + рекомендации из Spotify и SoundCloud"
+                } else {
+                    "Поток Spotify и SoundCloud доступен сразу — или подключи Яндекс ID для полной волны"
+                }
             }
         }
-        _ => {
-            if state.yandex_authorized {
-                "Умный поток по всем площадкам — Яндекс Музыка + рекомендации из Spotify и SoundCloud"
-            } else {
-                "Поток Spotify и SoundCloud доступен сразу — или подключи Яндекс ID для полной волны"
-            }
-        }
+        .to_string()
     };
     let is_wave_playing = state.is_wave_active && state.playback.is_playing;
     let wave_loading = state.wave_loading;
@@ -351,7 +376,9 @@ pub fn show_home_view(
     if is_ultra_narrow {
         let inner_w = (hero_r.width() - 36.0).max(160.0);
         let inner_max = Rect::from_min_size(hero_r.min + Vec2::new(18.0, 18.0), Vec2::new(inner_w, 2000.0));
-        let inner_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(inner_max), |ui| {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_max));
+        {
+            let ui = &mut child;
             ui.set_width(inner_w);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(14.0, 6.0);
@@ -377,9 +404,9 @@ pub fn show_home_view(
                 Stroke::new(1.0_f32, colors.border),
             );
             ui.add_space(12.0);
-            ui.label(FontRole::Hero.text("Моя волна", title_col));
+            ui.add(egui::Label::new(FontRole::Hero.text(&hero_title, title_col)).wrap());
             ui.add_space(6.0);
-            ui.add(egui::Label::new(FontRole::Body.text(subtitle, colors.text_secondary)).wrap());
+            ui.add(egui::Label::new(FontRole::Body.text(&subtitle, colors.text_secondary)).wrap());
             if !active_tags.is_empty() {
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
@@ -409,8 +436,8 @@ pub fn show_home_view(
                     cfg_clicked = true;
                 }
             });
-        });
-        measured_hero_h = (inner_resp.response.rect.height() + 36.0).max(min_hero_h);
+        }
+        measured_hero_h = (child.min_rect().height() + 36.0).max(min_hero_h);
     } else if is_compact_hero {
         let left_col_w = 188.0;
         let div_x = hero_r.left() + left_col_w;
@@ -443,11 +470,13 @@ pub fn show_home_view(
             Pos2::new(content_x, hero_r.top() + 22.0),
             Vec2::new(content_w, 2000.0),
         );
-        let inner_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(content_max), |ui| {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content_max));
+        {
+            let ui = &mut child;
             ui.set_width(content_w);
-            ui.label(FontRole::Hero.text("Моя волна", title_col));
+            ui.add(egui::Label::new(FontRole::Hero.text(&hero_title, title_col)).wrap());
             ui.add_space(6.0);
-            ui.add(egui::Label::new(FontRole::Body.text(subtitle, colors.text_secondary)).wrap());
+            ui.add(egui::Label::new(FontRole::Body.text(&subtitle, colors.text_secondary)).wrap());
             if !active_tags.is_empty() {
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
@@ -477,9 +506,9 @@ pub fn show_home_view(
                     cfg_clicked = true;
                 }
             });
-        });
-        let left_col_h = 22.0 + 4.0 * 36.0 + 18.0;
-        measured_hero_h = (inner_resp.response.rect.height() + 44.0)
+        }
+        let left_col_h = 22.0 + 4.0 * 36.0 + 22.0;
+        measured_hero_h = (child.min_rect().height() + 44.0)
             .max(left_col_h)
             .max(min_hero_h);
     } else {
@@ -518,11 +547,13 @@ pub fn show_home_view(
             Pos2::new(div_x + 28.0, hero_r.top() + 30.0),
             Vec2::new(center_w, 2000.0),
         );
-        let center_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(center_max), |ui| {
+        let mut center_ui = ui.new_child(egui::UiBuilder::new().max_rect(center_max));
+        {
+            let ui = &mut center_ui;
             ui.set_width(center_w);
-            ui.label(FontRole::Hero.text("Моя волна", title_col));
+            ui.add(egui::Label::new(FontRole::Hero.text(&hero_title, title_col)).wrap());
             ui.add_space(6.0);
-            ui.add(egui::Label::new(FontRole::Body.text(subtitle, colors.text_secondary)).wrap());
+            ui.add(egui::Label::new(FontRole::Body.text(&subtitle, colors.text_secondary)).wrap());
             if !active_tags.is_empty() {
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
@@ -539,7 +570,7 @@ pub fn show_home_view(
                     }
                 });
             }
-        });
+        }
 
         let play_r = Rect::from_center_size(
             Pos2::new(right_x + 26.0, hero_r.center().y),
@@ -556,7 +587,10 @@ pub fn show_home_view(
             cfg_clicked = true;
         }
 
-        measured_hero_h = (center_resp.response.rect.height() + 56.0).max(min_hero_h);
+        let left_col_h = 22.0 + 4.0 * 36.0 + 22.0;
+        measured_hero_h = (center_ui.min_rect().height() + 56.0)
+            .max(left_col_h)
+            .max(min_hero_h);
     }
 
     if (measured_hero_h - hero_h_px).abs() > 1.0 {
@@ -568,10 +602,20 @@ pub fn show_home_view(
     }
 
     if let Some(new_src) = clicked_source {
-        state.wave_settings.source = new_src;
-        state.persist_wave_settings(backend);
-        if state.is_wave_active {
-            state.start_wave(false, backend);
+        if new_src == "yandex" && !state.yandex_authorized {
+            state.settings_tab = SettingsTab::Account;
+            state.open_overlay(ActiveOverlay::Settings);
+            state.push_toast(
+                ToastKind::Info,
+                "Войдите через Яндекс ID, чтобы запустить волну Яндекс Музыки",
+            );
+        } else {
+            state.wave_settings.source = new_src;
+            state.persist_wave_settings(backend);
+            backend.cloud_push_prefs_async(state.frontend_sync_prefs());
+            if state.is_wave_active {
+                state.start_wave(false, backend);
+            }
         }
     }
     if play_clicked {
@@ -595,11 +639,15 @@ pub fn show_home_view(
             .inner_margin(egui::Margin::symmetric(20, 22))
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    let msg = match state.wave_settings.source.as_str() {
-                        "spotify" => "Запускаем «Мою волну» Spotify...",
-                        "soundcloud" => "Запускаем «Мою волну» SoundCloud...",
-                        "yandex" => "Запускаем «Мою волну» Яндекс Музыки...",
-                        _ => "Запускаем «Мою волну»...",
+                    let msg = if let Some((_, ref artist_name)) = state.active_artist_wave {
+                        format!("Запускаем волну по «{}»...", artist_name)
+                    } else {
+                        match state.wave_settings.source.as_str() {
+                            "spotify" => "Запускаем «Мою волну» Spotify...".to_string(),
+                            "soundcloud" => "Запускаем «Мою волну» SoundCloud...".to_string(),
+                            "yandex" => "Запускаем «Мою волну» Яндекс Музыки...".to_string(),
+                            _ => "Запускаем «Мою волну»...".to_string(),
+                        }
                     };
                     ui.label(FontRole::Card.text(msg, colors.text_primary));
                 });

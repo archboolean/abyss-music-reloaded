@@ -172,8 +172,13 @@ pub fn smooth_slider(
 
     let thumb_r = 5.2 + 1.2 * active_t;
     if max > min && (*value > min || active_t > 0.02) {
-        ui.painter()
-            .circle_filled(Pos2::new(fill_x, cy), thumb_r, Color32::WHITE);
+        let tc = Pos2::new(fill_x, cy);
+        ui.painter().circle_filled(tc, thumb_r, Color32::WHITE);
+        ui.painter().circle_stroke(
+            tc,
+            thumb_r,
+            Stroke::new(1.25_f32, with_alpha(accent, 190)),
+        );
     }
 
     (resp.on_hover_cursor(egui::CursorIcon::PointingHand), changed)

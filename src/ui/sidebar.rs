@@ -459,6 +459,17 @@ pub fn show_sidebar(
     }
     if nav_pill(
         ui,
+        "search",
+        Icon::Search,
+        "Поиск",
+        state.active_tab == NavTab::Search,
+        None,
+        colors,
+    ) {
+        state.navigate(NavTab::Search, backend);
+    }
+    if nav_pill(
+        ui,
         "favorites",
         Icon::Heart,
         "Мне нравится",

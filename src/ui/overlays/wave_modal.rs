@@ -1,7 +1,7 @@
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Stroke, Vec2};
 
 use crate::backend::Backend;
-use crate::state::AppState;
+use crate::state::{ActiveOverlay, AppState, SettingsTab, ToastKind, WaveSettings};
 use crate::ui::design_system::{
     font_semibold, BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken, ScrollKind,
 };
@@ -13,7 +13,18 @@ use crate::ui::widgets::icon_button;
 const MOODS: &[&str] = &["Спокойное", "Бодрое", "Грустное", "Весёлое", "Мрачное", "Романтичное"];
 const ACTIVITIES: &[&str] = &["Для фокуса", "В дорогу", "Тренировка", "Вечерний чилл", "Ночью", "Для кода"];
 const CHARACTERS: &[&str] = &["Любимое", "Незнакомое", "Популярное", "Новинки"];
-const GENRES: &[&str] = &["Рок", "Инди", "Электроника", "Хип-хоп", "Лоу-фай", "Акустика"];
+const GENRES: &[&str] = &[
+    "Рок",
+    "Инди",
+    "Электроника",
+    "Хип-хоп",
+    "Поп",
+    "R'n'B",
+    "Джаз",
+    "Фонк",
+    "Лоу-фай",
+    "Акустика",
+];
 const LANGUAGES: &[&str] = &["Русский", "Английский", "Без слов", "Любой"];
 
 fn filter_pill(ui: &mut egui::Ui, label: &str, active: bool, colors: &AbyssColors) -> bool {
@@ -61,9 +72,20 @@ pub fn show_wave_modal(
     shaders: &SharedShaders,
     colors: &AbyssColors,
 ) {
+    let is_open = state.active_overlay.is_wave();
+    let draft_id = Id::new("wave_modal_draft");
+    let was_open_id = Id::new("wave_modal_was_open");
+    let was_open = ctx
+        .data(|d| d.get_temp::<bool>(was_open_id))
+        .unwrap_or(false);
+    if is_open && !was_open {
+        ctx.data_mut(|d| d.insert_temp(draft_id, state.wave_settings.clone()));
+    }
+    ctx.data_mut(|d| d.insert_temp(was_open_id, is_open));
+
     let raw = ctx.animate_bool_with_time(
         Id::new("wave_modal_anim"),
-        state.active_overlay.is_wave(),
+        is_open,
         MotionSpec::BASE_SEC,
     );
     if raw > 0.001 && raw < 0.999 {
@@ -74,29 +96,13 @@ pub fn show_wave_modal(
         return;
     }
 
+    let mut draft = ctx
+        .data(|d| d.get_temp::<WaveSettings>(draft_id))
+        .unwrap_or_else(|| state.wave_settings.clone());
+
     let screen = ctx.screen_rect();
     let top_y = screen.top() + 34.0;
     let backdrop_size = Vec2::new(screen.width(), (screen.height() - 34.0).max(100.0));
-
-    egui::Area::new(Id::new("wave_modal_backdrop"))
-        .order(egui::Order::Foreground)
-        .constrain(false)
-        .fade_in(false)
-        .fixed_pos(Pos2::new(screen.left(), top_y))
-        .default_size(backdrop_size)
-        .show(ctx, |ui| {
-            ui.ctx().move_to_top(ui.layer_id());
-            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
-            ui.painter().rect_filled(
-                bg_r,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (165.0 * anim).round() as u8),
-            );
-            if bg_resp.clicked() {
-                state.close_all_overlays();
-            }
-        });
-
     let card_size = Vec2::new(
         560.0_f32.min(screen.width() - 40.0),
         610.0_f32.min((screen.height() - 56.0).max(260.0)),
@@ -105,21 +111,33 @@ pub fn show_wave_modal(
         screen.center().x - card_size.x * 0.5,
         top_y + ((backdrop_size.y - card_size.y) * 0.5).max(8.0) + (1.0 - anim) * 16.0,
     );
+    let card_r = Rect::from_min_size(card_pos, card_size);
     let mut launch = false;
 
-    egui::Area::new(Id::new("abyss_wave_modal_card"))
+    egui::Area::new(Id::new("abyss_wave_modal_overlay"))
         .order(egui::Order::Foreground)
         .constrain(false)
         .fade_in(false)
-        .fixed_pos(card_pos)
-        .default_size(card_size)
+        .fixed_pos(Pos2::new(screen.left(), top_y))
+        .default_size(backdrop_size)
         .show(ctx, |ui| {
-            ui.ctx().move_to_top(ui.layer_id());
-            ui.multiply_opacity(anim);
+            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
+            let dim_a = if colors.is_light { 92.0 } else { 160.0 };
+            ui.painter().rect_filled(
+                bg_r,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(10, 12, 18, (dim_a * anim).round() as u8),
+            );
 
-            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::click());
+            let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_r));
+            card_ui.multiply_opacity(anim);
+            card_ui.painter().rect_filled(
+                card_r.translate(Vec2::new(0.0, 10.0)).expand(2.0),
+                RadiusToken::Xl.corner(),
+                Color32::from_rgba_unmultiplied(0, 0, 0, if colors.is_light { 28 } else { 110 }),
+            );
             paint_glass_surface(
-                ui.painter(),
+                card_ui.painter(),
                 card_r,
                 shaders,
                 RadiusToken::Xl.px(),
@@ -130,7 +148,7 @@ pub fn show_wave_modal(
                 0.0,
             );
 
-            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(24.0)));
+            let mut inner = card_ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(24.0)));
 
             // Header
             inner.horizontal(|ui| {
@@ -168,7 +186,7 @@ pub fn show_wave_modal(
                             ("spotify", "Spotify"),
                             ("soundcloud", "SoundCloud"),
                         ] {
-                            let active = state.wave_settings.source == id;
+                            let active = draft.source == id;
                             let font = FontId::new(12.5, font_semibold());
                             let g = ui
                                 .painter()
@@ -232,7 +250,7 @@ pub fn show_wave_modal(
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                state.wave_settings.source = id.to_string();
+                                draft.source = id.to_string();
                             }
                         }
                     });
@@ -242,10 +260,9 @@ pub fn show_wave_modal(
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         for &m in MOODS {
-                            let active = state.wave_settings.mood.as_deref() == Some(m);
+                            let active = draft.mood.as_deref() == Some(m);
                             if filter_pill(ui, m, active, colors) {
-                                state.wave_settings.mood =
-                                    if active { None } else { Some(m.to_string()) };
+                                draft.mood = if active { None } else { Some(m.to_string()) };
                             }
                         }
                     });
@@ -255,10 +272,9 @@ pub fn show_wave_modal(
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         for &a in ACTIVITIES {
-                            let active = state.wave_settings.activity.as_deref() == Some(a);
+                            let active = draft.activity.as_deref() == Some(a);
                             if filter_pill(ui, a, active, colors) {
-                                state.wave_settings.activity =
-                                    if active { None } else { Some(a.to_string()) };
+                                draft.activity = if active { None } else { Some(a.to_string()) };
                             }
                         }
                     });
@@ -268,10 +284,9 @@ pub fn show_wave_modal(
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         for &c in CHARACTERS {
-                            let active = state.wave_settings.character.as_deref() == Some(c);
+                            let active = draft.character.as_deref() == Some(c);
                             if filter_pill(ui, c, active, colors) {
-                                state.wave_settings.character =
-                                    if active { None } else { Some(c.to_string()) };
+                                draft.character = if active { None } else { Some(c.to_string()) };
                             }
                         }
                     });
@@ -281,10 +296,19 @@ pub fn show_wave_modal(
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         for &g in GENRES {
-                            let active = state.wave_settings.genre.as_deref() == Some(g);
+                            let active = draft.genre.as_deref() == Some(g);
                             if filter_pill(ui, g, active, colors) {
-                                state.wave_settings.genre =
-                                    if active { None } else { Some(g.to_string()) };
+                                draft.genre = if active { None } else { Some(g.to_string()) };
+                            }
+                        }
+                        if let Some(custom_g) = draft
+                            .genre
+                            .as_deref()
+                            .filter(|g| !GENRES.contains(g))
+                            .map(str::to_string)
+                        {
+                            if filter_pill(ui, &custom_g, true, colors) {
+                                draft.genre = None;
                             }
                         }
                     });
@@ -294,10 +318,10 @@ pub fn show_wave_modal(
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         for &l in LANGUAGES {
-                            let active = state.wave_settings.language.as_deref() == Some(l)
-                                || (l == "Любой" && state.wave_settings.language.is_none());
+                            let active = draft.language.as_deref() == Some(l)
+                                || (l == "Любой" && draft.language.is_none());
                             if filter_pill(ui, l, active, colors) {
-                                state.wave_settings.language = if l == "Любой" || active {
+                                draft.language = if l == "Любой" || active {
                                     None
                                 } else {
                                     Some(l.to_string())
@@ -350,10 +374,15 @@ pub fn show_wave_modal(
                         state.hide_ai_tracks,
                         MotionPreset::InteractivePress,
                     );
+                    let sw_off = if colors.is_light {
+                        Color32::from_rgb(203, 213, 225)
+                    } else {
+                        colors.bg_base
+                    };
                     ui.painter().rect_filled(
                         sw_r,
                         CornerRadius::same(11),
-                        blend(colors.bg_base, colors.accent, sw_t),
+                        blend(sw_off, colors.accent, sw_t),
                     );
                     ui.painter().circle_filled(
                         Pos2::new(sw_r.left() + 11.0 + sw_t * 18.0, sw_r.center().y),
@@ -391,14 +420,12 @@ pub fn show_wave_modal(
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
-                    state.wave_settings.mood = None;
-                    state.wave_settings.activity = None;
-                    state.wave_settings.character = None;
-                    state.wave_settings.genre = None;
-                    state.wave_settings.language = None;
-                    state.wave_settings.source = "all".to_string();
-                    state.persist_wave_settings(backend);
-                    backend.cloud_push_prefs_async(state.frontend_sync_prefs());
+                    draft.mood = None;
+                    draft.activity = None;
+                    draft.character = None;
+                    draft.genre = None;
+                    draft.language = None;
+                    draft.source = "all".to_string();
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -426,10 +453,33 @@ pub fn show_wave_modal(
                     }
                 });
             });
+
+            if bg_resp.clicked() {
+                if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                    if !card_r.contains(pos) {
+                        state.close_all_overlays();
+                    }
+                }
+            }
         });
 
+    ctx.data_mut(|d| d.insert_temp(draft_id, draft.clone()));
+
     if launch {
-        state.close_all_overlays();
-        state.start_wave(false, backend);
+        if draft.source == "yandex" && !state.yandex_authorized {
+            state.settings_tab = SettingsTab::Account;
+            state.open_overlay(ActiveOverlay::Settings);
+            state.push_toast(
+                ToastKind::Info,
+                "Войдите через Яндекс ID, чтобы запустить волну Яндекс Музыки",
+            );
+        } else {
+            state.wave_settings = draft;
+            state.active_artist_wave = None;
+            state.persist_wave_settings(backend);
+            backend.cloud_push_prefs_async(state.frontend_sync_prefs());
+            state.close_all_overlays();
+            state.start_wave(false, backend);
+        }
     }
 }

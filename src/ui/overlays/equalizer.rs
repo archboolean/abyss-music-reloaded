@@ -95,26 +95,6 @@ pub fn show_equalizer_modal(
     let screen = ctx.screen_rect();
     let top_y = screen.top() + 34.0;
     let backdrop_size = Vec2::new(screen.width(), (screen.height() - 34.0).max(100.0));
-
-    egui::Area::new(Id::new("eq_backdrop"))
-        .order(egui::Order::Foreground)
-        .constrain(false)
-        .fade_in(false)
-        .fixed_pos(Pos2::new(screen.left(), top_y))
-        .default_size(backdrop_size)
-        .show(ctx, |ui| {
-            ui.ctx().move_to_top(ui.layer_id());
-            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
-            ui.painter().rect_filled(
-                bg_r,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (160.0 * anim).round() as u8),
-            );
-            if bg_resp.clicked() {
-                state.close_all_overlays();
-            }
-        });
-
     let card_size = Vec2::new(
         680.0_f32.min(screen.width() - 32.0),
         590.0_f32.min((screen.height() - 56.0).max(260.0)),
@@ -123,20 +103,32 @@ pub fn show_equalizer_modal(
         screen.center().x - card_size.x * 0.5,
         top_y + ((backdrop_size.y - card_size.y) * 0.5).max(8.0) + (1.0 - anim) * 14.0,
     );
+    let card_r = Rect::from_min_size(card_pos, card_size);
 
-    egui::Area::new(Id::new("abyss_eq_modal_card"))
+    egui::Area::new(Id::new("abyss_eq_overlay"))
         .order(egui::Order::Foreground)
         .constrain(false)
         .fade_in(false)
-        .fixed_pos(card_pos)
-        .default_size(card_size)
+        .fixed_pos(Pos2::new(screen.left(), top_y))
+        .default_size(backdrop_size)
         .show(ctx, |ui| {
-            ui.ctx().move_to_top(ui.layer_id());
-            ui.multiply_opacity(anim);
+            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
+            let dim_a = if colors.is_light { 92.0 } else { 155.0 };
+            ui.painter().rect_filled(
+                bg_r,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(10, 12, 18, (dim_a * anim).round() as u8),
+            );
 
-            let (card_r, _) = ui.allocate_exact_size(card_size, Sense::click());
+            let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_r));
+            card_ui.multiply_opacity(anim);
+            card_ui.painter().rect_filled(
+                card_r.translate(Vec2::new(0.0, 10.0)).expand(2.0),
+                RadiusToken::Xl.corner(),
+                Color32::from_rgba_unmultiplied(0, 0, 0, if colors.is_light { 28 } else { 110 }),
+            );
             paint_glass_surface(
-                ui.painter(),
+                card_ui.painter(),
                 card_r,
                 shaders,
                 RadiusToken::Xl.px(),
@@ -147,7 +139,7 @@ pub fn show_equalizer_modal(
                 0.0,
             );
 
-            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(22.0)));
+            let mut inner = card_ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(22.0)));
 
             // Header
             inner.horizontal(|ui| {
@@ -442,5 +434,13 @@ pub fn show_equalizer_modal(
                         });
                     ui.add_space(4.0);
                 });
+
+            if bg_resp.clicked() {
+                if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                    if !card_r.contains(pos) {
+                        state.close_all_overlays();
+                    }
+                }
+            }
         });
 }

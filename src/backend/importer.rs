@@ -285,6 +285,62 @@ fn has_unwanted_variant(expected_title: &str, candidate_title: &str) -> bool {
     false
 }
 
+fn extract_variant_segments(title: &str) -> Vec<String> {
+    let mut segments: Vec<String> = Vec::new();
+    let mut depth_paren = 0usize;
+    let mut depth_brack = 0usize;
+    let mut buf = String::new();
+    for ch in title.chars() {
+        match ch {
+            '(' => {
+                if depth_paren == 0 && depth_brack == 0 {
+                    buf.clear();
+                } else {
+                    buf.push(' ');
+                }
+                depth_paren += 1;
+            }
+            ')' => {
+                if depth_paren > 0 {
+                    depth_paren -= 1;
+                    if depth_paren == 0 && depth_brack == 0 && !buf.trim().is_empty() {
+                        segments.push(std::mem::take(&mut buf));
+                    }
+                }
+            }
+            '[' => {
+                if depth_paren == 0 && depth_brack == 0 {
+                    buf.clear();
+                } else {
+                    buf.push(' ');
+                }
+                depth_brack += 1;
+            }
+            ']' => {
+                if depth_brack > 0 {
+                    depth_brack -= 1;
+                    if depth_paren == 0 && depth_brack == 0 && !buf.trim().is_empty() {
+                        segments.push(std::mem::take(&mut buf));
+                    }
+                }
+            }
+            _ => {
+                if depth_paren > 0 || depth_brack > 0 {
+                    buf.push(ch);
+                }
+            }
+        }
+    }
+    let normalized_dashes = title.replace(" — ", " - ").replace(" – ", " - ");
+    for part in normalized_dashes.split(" - ").skip(1) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            segments.push(trimmed.to_string());
+        }
+    }
+    segments
+}
+
 fn has_unwanted_wave_variant(candidate_title: &str, allow_instrumental: bool, allow_acoustic: bool) -> bool {
     const ALWAYS_UNWANTED: &[&str] = &[
         "slowed",
@@ -295,23 +351,33 @@ fn has_unwanted_wave_variant(candidate_title: &str, allow_instrumental: bool, al
         "remix",
         "rmx",
         "ремикс",
-        "cover",
         "кавер",
         "karaoke",
         "караоке",
         "bass boosted",
         "8d",
-        "live",
         "mashup",
         "мэшап",
         "hardstyle",
         "phonk edit",
-        "edit",
     ];
     let cand = normalize_match_str(candidate_title);
     let padded_cand = format!(" {} ", cand);
     for tag in ALWAYS_UNWANTED {
         if padded_cand.contains(&format!(" {} ", tag)) {
+            return true;
+        }
+    }
+    // Контекстно-зависимые теги ("live", "cover", "edit") проверяем только внутри (...)/[...] или после " - ",
+    // разрешая "radio edit" и не отсекая "Live Forever" / "Under Cover of Darkness".
+    for seg in extract_variant_segments(candidate_title) {
+        let seg_norm = normalize_match_str(&seg);
+        let padded_seg = format!(" {} ", seg_norm);
+        if padded_seg.contains(" live ") || padded_seg.contains(" cover ") {
+            return true;
+        }
+        let without_radio_edit = padded_seg.replace(" radio edit ", " ");
+        if without_radio_edit.contains(" edit ") {
             return true;
         }
     }
@@ -4037,9 +4103,112 @@ pub(crate) fn isrc_is_non_english_country(isrc: &str) -> bool {
         )
 }
 
+pub(crate) fn isrc_is_clearly_non_cis_country(isrc: &str) -> bool {
+    let clean = isrc.trim().to_ascii_uppercase();
+    if clean.len() < 2 {
+        return false;
+    }
+    if isrc_is_cis_country(&clean) {
+        return false;
+    }
+    matches!(
+        &clean[..2],
+        "US" | "GB"
+            | "UK"
+            | "CA"
+            | "AU"
+            | "NZ"
+            | "IE"
+            | "FR"
+            | "DE"
+            | "AT"
+            | "CH"
+            | "ES"
+            | "IT"
+            | "JP"
+            | "KR"
+            | "CN"
+            | "TW"
+            | "BR"
+            | "MX"
+            | "CO"
+            | "AR"
+            | "CL"
+            | "PE"
+            | "PT"
+            | "SE"
+            | "NO"
+            | "DK"
+            | "FI"
+            | "NL"
+            | "BE"
+            | "PL"
+            | "TR"
+            | "RO"
+            | "BG"
+            | "CZ"
+            | "SK"
+            | "HU"
+            | "GR"
+            | "TH"
+            | "VN"
+            | "ID"
+            | "IN"
+            | "ZA"
+            | "IL"
+            | "NG"
+    )
+}
+
 fn sc_item_fails_english_metadata(item: &Value) -> bool {
     if let Some(cc) = item.pointer("/user/country_code").and_then(|v| v.as_str()) {
         if isrc_is_non_english_country(cc) {
+            return true;
+        }
+    }
+    if let Some(isrc) = item.pointer("/publisher_metadata/isrc").and_then(|v| v.as_str()) {
+        if isrc_is_non_english_country(isrc) {
+            return true;
+        }
+    }
+    if let Some(uploader) = item.pointer("/user/username").and_then(|v| v.as_str()) {
+        if text_has_cyrillic(uploader)
+            || text_has_non_english_script(uploader)
+            || is_likely_russian_track("", uploader)
+        {
+            return true;
+        }
+    }
+    for field in [
+        item.get("tag_list").and_then(|v| v.as_str()),
+        item.get("description").and_then(|v| v.as_str()),
+        item.pointer("/user/city").and_then(|v| v.as_str()),
+        item.pointer("/user/description").and_then(|v| v.as_str()),
+        item.pointer("/publisher_metadata/artist").and_then(|v| v.as_str()),
+    ] {
+        if let Some(txt) = field {
+            if text_has_cyrillic(txt) || text_has_non_english_script(txt) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Проверка метаданных SoundCloud для фильтра «Иностранный»: отсекаем ТОЛЬКО русские/СНГ треки и кириллицу.
+fn sc_item_fails_foreign_metadata(item: &Value) -> bool {
+    if let Some(cc) = item.pointer("/user/country_code").and_then(|v| v.as_str()) {
+        if isrc_is_cis_country(cc) {
+            return true;
+        }
+    }
+    if let Some(isrc) = item.pointer("/publisher_metadata/isrc").and_then(|v| v.as_str()) {
+        if isrc_is_cis_country(isrc) {
+            return true;
+        }
+    }
+    if let Some(uploader) = item.pointer("/user/username").and_then(|v| v.as_str()) {
+        if text_has_cyrillic(uploader) || is_likely_russian_track("", uploader) {
             return true;
         }
     }
@@ -4062,21 +4231,63 @@ fn sc_item_is_remix_by_tags(item: &Value) -> bool {
     let tags = item
         .get("tag_list")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
+        .unwrap_or("");
     let genre = item
         .get("genre")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let combined = format!(" {} {} ", tags, genre);
-    combined.contains(" remix")
-        || combined.contains(" ремикс")
-        || combined.contains(" mashup")
-        || combined.contains(" bootleg")
-        || combined.contains(" slowed")
-        || combined.contains(" nightcore")
-        || combined.contains(" sped up")
+        .unwrap_or("");
+    let cleaned: String = format!("{} {}", tags, genre)
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            '"' | '#' | '(' | ')' | '[' | ']' | ',' | '/' | '|' => ' ',
+            _ => c,
+        })
+        .collect();
+    let normalized = format!(
+        " {} ",
+        cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    );
+    normalized.contains(" remix ")
+        || normalized.contains(" rmx ")
+        || normalized.contains(" ремикс ")
+        || normalized.contains(" mashup ")
+        || normalized.contains(" мэшап ")
+        || normalized.contains(" bootleg ")
+        || normalized.contains(" slowed ")
+        || normalized.contains(" nightcore ")
+        || normalized.contains(" sped up ")
+        || normalized.contains(" speed up ")
+}
+
+fn playlist_title_is_instrumental_valid(title: &str) -> bool {
+    let low = title.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    if low.contains("sing along") || low.contains("sing-along") {
+        return false;
+    }
+    let tokens: Vec<&str> = low
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .filter(|t| !t.is_empty())
+        .collect();
+    const FORBIDDEN_TOKENS: &[&str] = &[
+        "songs", "song", "vocal", "vocals", "lyrics", "lyric", "sing", "singing",
+        "singer", "singalong", "хиты", "хит", "песни", "песня", "песен",
+        "вокал", "вокальные", "караоке", "karaoke",
+    ];
+    if tokens.iter().any(|t| FORBIDDEN_TOKENS.contains(t)) {
+        return false;
+    }
+    const REQUIRED_MARKERS: &[&str] = &[
+        "instrumental", "инструмент", "без слов", "lofi", "lo-fi", "lo fi",
+        "ambient", "beats", "beat", "биты", "piano", "пианино", "фортепиано",
+        "guitar", "гитар", "classical", "классик", "ost", "soundtrack", "саундтрек",
+        "study", "synthwave", "chillhop", "jazz", "джаз", "chillout", "orchestra",
+        "focus", "retrowave", "post-rock", "post rock",
+    ];
+    REQUIRED_MARKERS.iter().any(|m| low.contains(m))
 }
 
 /// Известные русскоязычные / СНГ исполнители с латинскими никами, чтобы они никогда
@@ -4219,11 +4430,12 @@ pub(crate) fn matches_wave_language_filter(
             return true;
         }
         false
-    } else if lower.contains("англ")
-        || lower.contains("иностр")
-        || lower == "english"
-        || lower == "en"
-    {
+    } else if lower.contains("иностр") || lower == "foreign" {
+        if text_has_cyrillic(&combined) || is_likely_russian_track(title, artist) {
+            return false;
+        }
+        true
+    } else if lower.contains("англ") || lower == "english" || lower == "en" {
         if is_likely_russian_track(title, artist) {
             return false;
         }
@@ -4259,14 +4471,58 @@ pub(crate) fn matches_wave_language_filter(
 /// Возвращает Deezer `genre_id` для официальных жанровых чартов (`/chart/{id}/tracks`), как станции жанров в ЯМ.
 fn deezer_genre_id_for_wave(genre: Option<&str>) -> Option<u64> {
     let gl = genre?.trim().to_lowercase();
-    if gl.contains("хип") || gl.contains("рэп") {
-        Some(116) // Rap/Hip Hop
-    } else if gl.contains("рок") {
+    // Поджанры проверяем раньше широких жанров (например "битпоп"/"bitpop" до "поп"/"pop").
+    if gl.contains("биг-бит")
+        || gl.contains("биг бит")
+        || gl.contains("big-beat")
+        || gl.contains("big beat")
+        || gl.contains("битпоп")
+        || gl.contains("bitpop")
+        || gl.contains("синтвейв")
+        || gl.contains("ночной вайб")
+        || gl.contains("synthwave")
+        || gl.contains("электр")
+        || gl.contains("electro")
+    {
+        Some(106) // Electro / Synthwave / Big-beat / Bitpop
+    } else if gl.contains("хип")
+        || gl.contains("рэп")
+        || gl.contains("hip")
+        || gl.contains("rap")
+        || gl.contains("фонк")
+        || gl.contains("phonk")
+    {
+        Some(116) // Rap/Hip Hop / Phonk
+    } else if gl.contains("метал") || gl.contains("metal") {
+        Some(464) // Metal
+    } else if gl.contains("рок") || gl.contains("rock") {
         Some(152) // Rock
-    } else if gl.contains("инди") {
+    } else if gl.contains("инди") || gl.contains("indie") {
         Some(85) // Alternative / Indie
-    } else if gl.contains("электр") {
-        Some(106) // Electro
+    } else if gl.contains("r'n'b")
+        || gl.contains("r&b")
+        || gl.contains("rnb")
+        || gl.contains("рнб")
+        || gl.contains("соул")
+        || gl.contains("soul")
+    {
+        Some(165) // R&B / Soul
+    } else if gl.contains("джаз")
+        || gl.contains("jazz")
+        || gl.contains("бибоп")
+        || gl.contains("bebop")
+    {
+        Some(129) // Jazz / Bebop
+    } else if gl.contains("акуст")
+        || gl.contains("acoustic")
+        || gl.contains("фолк")
+        || gl.contains("folk")
+    {
+        Some(466) // Folk / Acoustic
+    } else if gl.contains("классик") || gl.contains("classical") {
+        Some(98) // Classical
+    } else if gl.contains("поп") || gl.contains("pop") {
+        Some(132) // Pop
     } else {
         None
     }
@@ -4292,10 +4548,9 @@ fn build_wave_playlist_queries(
 
     let lang_low = language.unwrap_or("").trim().to_lowercase();
     let is_rus = lang_low.contains("рус") || lang_low == "russian" || lang_low == "ru";
-    let is_eng = lang_low.contains("англ")
-        || lang_low.contains("иностр")
-        || lang_low == "english"
-        || lang_low == "en";
+    let is_eng = lang_low.contains("англ") || lang_low == "english" || lang_low == "en";
+    let is_foreign = lang_low.contains("иностр") || lang_low == "foreign";
+    let is_non_rus = is_eng || is_foreign;
     let is_instrumental = lang_low.contains("без слов")
         || lang_low.contains("инструм")
         || lang_low == "instrumental";
@@ -4313,32 +4568,56 @@ fn build_wave_playlist_queries(
 
     // 1. Инструментальный режим («Без слов»): комбинируем с жанром / настроением / занятием / новинками
     if is_instrumental {
-        if gl.contains("рок") {
-            push_unique(format!("instrumental post rock guitar{}", year_suffix), true);
-        } else if gl.contains("акуст") {
-            push_unique(format!("acoustic guitar instrumental relax{}", year_suffix), true);
-        } else if gl.contains("электр") {
+        if gl.contains("биг-бит") || gl.contains("биг бит") || gl.contains("big-beat") || gl.contains("big beat") {
+            push_unique(format!("big beat instrumental{}", year_suffix), true);
+        } else if gl.contains("битпоп") || gl.contains("bitpop") {
+            push_unique(format!("bitpop chiptune instrumental{}", year_suffix), true);
+        } else if gl.contains("синтвейв") || gl.contains("ночной вайб") || gl.contains("synthwave") {
+            push_unique(format!("synthwave retrowave instrumental{}", year_suffix), true);
+        } else if gl.contains("фонк") || gl.contains("phonk") {
+            push_unique(format!("drift phonk instrumental{}", year_suffix), true);
+        } else if gl.contains("бибоп") || gl.contains("bebop") {
+            push_unique(format!("bebop jazz instrumental{}", year_suffix), true);
+        } else if gl.contains("джаз") || gl.contains("jazz") {
+            push_unique(format!("jazz instrumental{}", year_suffix), true);
+        } else if gl.contains("r'n'b") || gl.contains("r&b") || gl.contains("rnb") || gl.contains("рнб") || gl.contains("соул") || gl.contains("soul") {
+            push_unique(format!("r&b soul instrumental{}", year_suffix), true);
+        } else if gl.contains("метал") || gl.contains("metal") {
+            push_unique(format!("instrumental metal guitar{}", year_suffix), true);
+        } else if gl.contains("классик") || gl.contains("classical") {
+            push_unique(format!("classical piano orchestra{}", year_suffix), true);
+        } else if gl.contains("шансон") || gl.contains("chanson") {
+            push_unique(format!("chanson guitar instrumental{}", year_suffix), true);
+        } else if gl.contains("поп") || gl.contains("pop") {
+            push_unique(format!("pop piano instrumental{}", year_suffix), true);
+        } else if gl.contains("рок") || gl.contains("rock") {
+            push_unique(format!("instrumental post rock{}", year_suffix), true);
+        } else if gl.contains("акуст") || gl.contains("acoustic") || gl.contains("фолк") {
+            push_unique(format!("acoustic guitar instrumental{}", year_suffix), true);
+        } else if gl.contains("электр") || gl.contains("electro") {
             push_unique(format!("electronic ambient instrumental{}", year_suffix), true);
             push_unique("synthwave instrumental".to_string(), true);
-        } else if gl.contains("хип") || gl.contains("рэп") {
+        } else if gl.contains("хип") || gl.contains("рэп") || gl.contains("hip") || gl.contains("rap") {
             push_unique(format!("hip hop instrumental beats{}", year_suffix), true);
-        } else if gl.contains("инди") {
+        } else if gl.contains("инди") || gl.contains("indie") {
             push_unique(format!("indie instrumental chill{}", year_suffix), true);
-        } else if gl.contains("лоу") {
-            push_unique(format!("lofi hip hop instrumental study beats{}", year_suffix), true);
+        } else if gl.contains("лоу") || gl.contains("lofi") || gl.contains("lo-fi") {
+            push_unique(format!("lofi instrumental beats{}", year_suffix), true);
+        } else if !gl.is_empty() {
+            push_unique(format!("{} instrumental{}", gl, year_suffix), true);
         }
 
         if ml.contains("мрач") {
-            push_unique("dark ambient phonk instrumental".to_string(), true);
+            push_unique("dark ambient instrumental".to_string(), true);
         } else if ml.contains("бодр") || al.contains("трен") {
             push_unique("phonk workout instrumental".to_string(), true);
         } else if ml.contains("груст") || ml.contains("романт") {
             push_unique("sad piano instrumental".to_string(), true);
         } else if ml.contains("спокой") || al.contains("фокус") || al.contains("код") {
-            push_unique("lofi study coding instrumental".to_string(), true);
-            push_unique("deep focus ambient instrumental".to_string(), true);
+            push_unique("lofi study instrumental".to_string(), true);
+            push_unique("deep focus ambient".to_string(), true);
         } else if al.contains("дорог") || al.contains("ноч") {
-            push_unique("night drive synthwave instrumental".to_string(), true);
+            push_unique("night drive synthwave".to_string(), true);
         } else if al.contains("чилл") {
             push_unique("chillout lounge instrumental".to_string(), true);
         }
@@ -4348,41 +4627,89 @@ fn build_wave_playlist_queries(
     }
 
     // 2. Комбинированный приоритетный запрос (Жанр + Настроение + Занятие + Новинки + Язык)
-    // Всегда идёт ПЕРВЫМ, чтобы при усечении до 2–3 запросов НИ ОДИН фильтр не потерялся!
-    let genre_ru = if gl.contains("хип") || gl.contains("рэп") {
+    // Лаконичный (2–3 ключевых слова), всегда идёт ПЕРВЫМ, чтобы ни один фильтр не потерялся!
+    let genre_ru: Option<&str> = if gl.contains("биг-бит") || gl.contains("биг бит") || gl.contains("big-beat") || gl.contains("big beat") {
+        Some("биг-бит")
+    } else if gl.contains("битпоп") || gl.contains("bitpop") {
+        Some("битпоп")
+    } else if gl.contains("синтвейв") || gl.contains("ночной вайб") || gl.contains("synthwave") {
+        Some("синтвейв")
+    } else if gl.contains("фонк") || gl.contains("phonk") {
+        Some("фонк")
+    } else if gl.contains("бибоп") || gl.contains("bebop") {
+        Some("бибоп")
+    } else if gl.contains("джаз") || gl.contains("jazz") {
+        Some("джаз")
+    } else if gl.contains("r'n'b") || gl.contains("r&b") || gl.contains("rnb") || gl.contains("рнб") || gl.contains("соул") || gl.contains("soul") {
+        Some("r&b")
+    } else if gl.contains("метал") || gl.contains("metal") {
+        Some("метал")
+    } else if gl.contains("классик") || gl.contains("classical") {
+        Some("классика")
+    } else if gl.contains("шансон") || gl.contains("chanson") {
+        Some("шансон")
+    } else if gl.contains("поп") || gl.contains("pop") {
+        Some("русский поп")
+    } else if gl.contains("хип") || gl.contains("рэп") || gl.contains("hip") || gl.contains("rap") {
         Some("русский рэп")
-    } else if gl.contains("рок") {
+    } else if gl.contains("рок") || gl.contains("rock") {
         Some("русский рок")
-    } else if gl.contains("инди") {
+    } else if gl.contains("инди") || gl.contains("indie") {
         Some("русский инди")
-    } else if gl.contains("электр") {
+    } else if gl.contains("электр") || gl.contains("electro") {
         Some("русская электроника")
-    } else if gl.contains("лоу") {
-        Some("русский лоу фай")
-    } else if gl.contains("акуст") {
-        Some("русская акустика")
+    } else if gl.contains("лоу") || gl.contains("lofi") || gl.contains("lo-fi") {
+        Some("лоу-фай")
+    } else if gl.contains("акуст") || gl.contains("acoustic") || gl.contains("фолк") {
+        Some("акустика")
+    } else if !gl.is_empty() {
+        Some(gl.as_str())
     } else {
         None
     };
-    let genre_en = if gl.contains("хип") || gl.contains("рэп") {
-        Some("hip hop rap")
-    } else if gl.contains("рок") {
+    let genre_en: Option<&str> = if gl.contains("биг-бит") || gl.contains("биг бит") || gl.contains("big-beat") || gl.contains("big beat") {
+        Some("big beat")
+    } else if gl.contains("битпоп") || gl.contains("bitpop") {
+        Some("bitpop")
+    } else if gl.contains("синтвейв") || gl.contains("ночной вайб") || gl.contains("synthwave") {
+        Some("synthwave")
+    } else if gl.contains("фонк") || gl.contains("phonk") {
+        Some("phonk")
+    } else if gl.contains("бибоп") || gl.contains("bebop") {
+        Some("bebop")
+    } else if gl.contains("джаз") || gl.contains("jazz") {
+        Some("jazz")
+    } else if gl.contains("r'n'b") || gl.contains("r&b") || gl.contains("rnb") || gl.contains("рнб") || gl.contains("соул") || gl.contains("soul") {
+        Some("r&b")
+    } else if gl.contains("метал") || gl.contains("metal") {
+        Some("metal")
+    } else if gl.contains("классик") || gl.contains("classical") {
+        Some("classical")
+    } else if gl.contains("шансон") || gl.contains("chanson") {
+        Some("chanson")
+    } else if gl.contains("поп") || gl.contains("pop") {
+        Some("pop")
+    } else if gl.contains("хип") || gl.contains("рэп") || gl.contains("hip") || gl.contains("rap") {
+        Some("hip hop")
+    } else if gl.contains("рок") || gl.contains("rock") {
         Some("rock")
-    } else if gl.contains("инди") {
+    } else if gl.contains("инди") || gl.contains("indie") {
         Some("indie")
-    } else if gl.contains("электр") {
-        Some("electronic house")
-    } else if gl.contains("лоу") {
-        Some("lofi hip hop")
-    } else if gl.contains("акуст") {
+    } else if gl.contains("электр") || gl.contains("electro") {
+        Some("electronic")
+    } else if gl.contains("лоу") || gl.contains("lofi") || gl.contains("lo-fi") {
+        Some("lofi")
+    } else if gl.contains("акуст") || gl.contains("acoustic") || gl.contains("фолк") {
         Some("acoustic")
+    } else if !gl.is_empty() {
+        Some(gl.as_str())
     } else {
         None
     };
 
     let mood_word_ru = if ml.contains("груст") {
         Some("грустный")
-    } else if ml.contains("бодр") {
+    } else if ml.contains("бодр") || ml.contains("энерг") {
         Some("бодрый")
     } else if ml.contains("спокой") {
         Some("спокойный")
@@ -4397,12 +4724,12 @@ fn build_wave_playlist_queries(
     };
     let mood_word_en = if ml.contains("груст") {
         Some("sad")
-    } else if ml.contains("бодр") {
+    } else if ml.contains("бодр") || ml.contains("энерг") {
         Some("energetic")
     } else if ml.contains("спокой") {
-        Some("chill relaxing")
+        Some("chill")
     } else if ml.contains("весел") || ml.contains("весё") {
-        Some("happy upbeat")
+        Some("happy")
     } else if ml.contains("мрач") {
         Some("dark")
     } else if ml.contains("романт") {
@@ -4412,166 +4739,265 @@ fn build_wave_playlist_queries(
     };
 
     let act_word_ru = if al.contains("трен") {
-        Some("для тренировки")
+        Some("тренировка")
     } else if al.contains("дорог") {
-        Some("в машину")
+        Some("в дорогу")
     } else if al.contains("фокус") || al.contains("код") {
-        Some("для работы")
+        Some("фокус")
     } else if al.contains("чилл") {
-        Some("вечерний чилл")
+        Some("чилл")
     } else if al.contains("ноч") {
         Some("ночная")
     } else {
         None
     };
     let act_word_en = if al.contains("трен") {
-        Some("workout gym")
+        Some("workout")
     } else if al.contains("дорог") {
-        Some("night drive road trip")
+        Some("drive")
     } else if al.contains("фокус") {
-        Some("focus study")
+        Some("focus")
     } else if al.contains("код") {
-        Some("coding focus")
+        Some("coding")
     } else if al.contains("чилл") {
-        Some("chill vibes")
+        Some("chill")
     } else if al.contains("ноч") {
-        Some("late night")
+        Some("night")
     } else {
         None
     };
 
-    if is_rus {
-        let mut parts: Vec<&str> = Vec::new();
-        if let Some(mr) = mood_word_ru {
-            parts.push(mr);
-        }
-        if let Some(gr) = genre_ru {
-            parts.push(gr);
-        }
-        if let Some(ar) = act_word_ru {
-            parts.push(ar);
-        }
-        if parts.len() >= 2 || (!parts.is_empty() && !year_suffix.is_empty()) {
-            push_unique(format!("{}{}", parts.join(" "), year_suffix), true);
-        }
+    let (comb_m, comb_g, comb_a, comb_trusted) = if is_rus {
+        (mood_word_ru, genre_ru, act_word_ru, true)
     } else {
-        let mut parts: Vec<&str> = Vec::new();
-        if let Some(me) = mood_word_en {
-            parts.push(me);
+        (mood_word_en, genre_en, act_word_en, is_non_rus)
+    };
+    match (comb_m, comb_g, comb_a) {
+        (Some(m), Some(g), Some(a)) => {
+            let joined = format!("{} {} {}", m, g, a);
+            if joined.split_whitespace().count() <= 3 {
+                push_unique(format!("{}{}", joined, year_suffix), comb_trusted);
+            } else {
+                push_unique(format!("{} {}{}", m, g, year_suffix), comb_trusted);
+                push_unique(format!("{} {}{}", g, a, year_suffix), comb_trusted);
+            }
         }
-        if let Some(ge) = genre_en {
-            parts.push(ge);
+        (Some(m), Some(g), None) => {
+            push_unique(format!("{} {}{}", m, g, year_suffix), comb_trusted);
         }
-        if let Some(ae) = act_word_en {
-            parts.push(ae);
+        (None, Some(g), Some(a)) => {
+            push_unique(format!("{} {}{}", g, a, year_suffix), comb_trusted);
         }
-        if parts.len() >= 2 || (!parts.is_empty() && !year_suffix.is_empty()) {
-            push_unique(format!("{}{}", parts.join(" "), year_suffix), is_eng);
+        (Some(m), None, Some(a)) => {
+            push_unique(format!("{} {}{}", m, a, year_suffix), comb_trusted);
         }
+        (Some(x), None, None) | (None, Some(x), None) | (None, None, Some(x))
+            if !year_suffix.is_empty() =>
+        {
+            push_unique(format!("{}{}", x, year_suffix), comb_trusted);
+        }
+        _ => {}
     }
 
-    // 3. Точные запросы по Жанру
+    // 3. Точные запросы по Жанру (поджанры раньше широких жанров + catch-all для любого неизвестного жанра!)
     if !gl.is_empty() {
-        if gl.contains("хип") || gl.contains("рэп") {
+        if gl.contains("биг-бит") || gl.contains("биг бит") || gl.contains("big-beat") || gl.contains("big beat") {
+            if is_rus {
+                push_unique("русский биг-бит".to_string(), true);
+                push_unique("биг-бит электроника".to_string(), true);
+            } else {
+                push_unique("big beat electronic".to_string(), is_non_rus);
+                push_unique("big beat breakbeat".to_string(), is_non_rus);
+            }
+        } else if gl.contains("битпоп") || gl.contains("bitpop") {
+            if is_rus {
+                push_unique("битпоп электроника".to_string(), true);
+                push_unique("русский чиптюн".to_string(), true);
+            } else {
+                push_unique("bitpop chiptune".to_string(), is_non_rus);
+                push_unique("bitpop synthpop".to_string(), is_non_rus);
+            }
+        } else if gl.contains("синтвейв") || gl.contains("ночной вайб") || gl.contains("synthwave") {
+            if is_rus {
+                push_unique("русский синтвейв".to_string(), true);
+                push_unique("ночной вайб синтвейв".to_string(), true);
+            } else {
+                push_unique("synthwave retrowave".to_string(), is_non_rus);
+                push_unique("synthwave night drive".to_string(), is_non_rus);
+            }
+        } else if gl.contains("фонк") || gl.contains("phonk") {
+            if is_rus {
+                push_unique("русский фонк".to_string(), true);
+                push_unique("дрифт фонк".to_string(), true);
+            } else {
+                push_unique("drift phonk".to_string(), is_non_rus);
+                push_unique("phonk house".to_string(), is_non_rus);
+            }
+        } else if gl.contains("бибоп") || gl.contains("bebop") {
+            if is_rus {
+                push_unique("бибоп джаз".to_string(), true);
+                push_unique("русский джаз".to_string(), true);
+            } else {
+                push_unique("bebop jazz".to_string(), is_non_rus);
+                push_unique("hard bop jazz".to_string(), is_non_rus);
+            }
+        } else if gl.contains("джаз") || gl.contains("jazz") {
+            if is_rus {
+                push_unique("русский джаз".to_string(), true);
+                push_unique("джаз музыка".to_string(), true);
+            } else {
+                push_unique("jazz classics".to_string(), is_non_rus);
+                push_unique("smooth jazz".to_string(), is_non_rus);
+            }
+        } else if gl.contains("r'n'b") || gl.contains("r&b") || gl.contains("rnb") || gl.contains("рнб") || gl.contains("соул") || gl.contains("soul") {
+            if is_rus {
+                push_unique("русский r&b".to_string(), true);
+                push_unique("русский рнб соул".to_string(), true);
+            } else {
+                push_unique("r&b soul hits".to_string(), is_non_rus);
+                push_unique("r&b chill vibes".to_string(), is_non_rus);
+            }
+        } else if gl.contains("метал") || gl.contains("metal") {
+            if is_rus {
+                push_unique("русский метал".to_string(), true);
+                push_unique("тяжелый русский рок".to_string(), true);
+            } else {
+                push_unique("heavy metal hits".to_string(), is_non_rus);
+                push_unique("metal rock".to_string(), is_non_rus);
+            }
+        } else if gl.contains("классик") || gl.contains("classical") {
+            if is_rus {
+                push_unique("классическая музыка".to_string(), true);
+                push_unique("русская классика".to_string(), true);
+            } else {
+                push_unique("classical music".to_string(), is_non_rus);
+                push_unique("classical piano".to_string(), is_non_rus);
+            }
+        } else if gl.contains("шансон") || gl.contains("chanson") {
+            if is_rus {
+                push_unique("русский шансон".to_string(), true);
+                push_unique("шансон хиты".to_string(), true);
+            } else {
+                push_unique("french chanson".to_string(), is_non_rus);
+                push_unique("chanson hits".to_string(), is_non_rus);
+            }
+        } else if gl.contains("поп") || gl.contains("pop") {
+            if is_rus {
+                push_unique("русский поп".to_string(), true);
+                push_unique("русская поп музыка".to_string(), true);
+            } else {
+                push_unique("pop hits".to_string(), is_non_rus);
+                push_unique("modern pop".to_string(), is_non_rus);
+            }
+        } else if gl.contains("хип") || gl.contains("рэп") || gl.contains("hip") || gl.contains("rap") {
             if is_rus {
                 push_unique("русский рэп".to_string(), true);
                 push_unique("русский хип хоп".to_string(), true);
             } else {
-                push_unique("hip hop rap hits".to_string(), is_eng);
-                push_unique("trap rap bangers".to_string(), is_eng);
+                push_unique("hip hop rap".to_string(), is_non_rus);
+                push_unique("trap rap hits".to_string(), is_non_rus);
             }
-        } else if gl.contains("рок") {
+        } else if gl.contains("рок") || gl.contains("rock") {
             if is_rus {
                 push_unique("русский рок".to_string(), true);
                 push_unique("русский пост панк".to_string(), true);
             } else {
-                push_unique("rock hits".to_string(), is_eng);
-                push_unique("alternative rock".to_string(), is_eng);
+                push_unique("rock hits".to_string(), is_non_rus);
+                push_unique("alternative rock".to_string(), is_non_rus);
             }
-        } else if gl.contains("инди") {
+        } else if gl.contains("инди") || gl.contains("indie") {
             if is_rus {
                 push_unique("русский инди".to_string(), true);
                 push_unique("инди музыка русская".to_string(), true);
             } else {
-                push_unique("indie pop rock".to_string(), is_eng);
-                push_unique("indie hits".to_string(), is_eng);
+                push_unique("indie pop rock".to_string(), is_non_rus);
+                push_unique("indie hits".to_string(), is_non_rus);
             }
-        } else if gl.contains("электр") {
+        } else if gl.contains("электр") || gl.contains("electro") {
             if is_rus {
                 push_unique("русская электроника".to_string(), true);
-                push_unique("russian phonk electronic".to_string(), true);
+                push_unique("русский хаус электроника".to_string(), true);
             } else {
-                push_unique("electronic house hits".to_string(), is_eng);
-                push_unique("edm dance electronic".to_string(), is_eng);
+                push_unique("electronic house".to_string(), is_non_rus);
+                push_unique("edm dance electronic".to_string(), is_non_rus);
             }
-        } else if gl.contains("лоу") {
+        } else if gl.contains("лоу") || gl.contains("lofi") || gl.contains("lo-fi") {
             if is_rus {
-                push_unique("русский лоу фай чилл".to_string(), true);
+                push_unique("русский лоу фай".to_string(), true);
                 push_unique("спокойная русская музыка".to_string(), true);
             } else {
-                push_unique("lofi hip hop chill beats".to_string(), true);
+                push_unique("lofi chill beats".to_string(), true);
                 push_unique("lo-fi study relax".to_string(), true);
             }
-        } else if gl.contains("акуст") {
+        } else if gl.contains("акуст") || gl.contains("acoustic") || gl.contains("фолк") {
             if is_rus {
                 push_unique("русская акустика".to_string(), true);
                 push_unique("под гитару русские".to_string(), true);
             } else {
-                push_unique("acoustic chill hits".to_string(), is_eng);
-                push_unique("acoustic guitar songs".to_string(), is_eng);
+                push_unique("acoustic chill hits".to_string(), is_non_rus);
+                push_unique("acoustic guitar songs".to_string(), is_non_rus);
+            }
+        } else {
+            // Catch-all: НИ ОДИН жанр не должен провалиться в "top hits"!
+            if is_rus {
+                push_unique(format!("русский {}", gl), true);
+                push_unique(gl.clone(), true);
+            } else {
+                push_unique(format!("{} hits", gl), is_non_rus);
+                push_unique(gl.clone(), is_non_rus);
             }
         }
     }
 
-    // 4. Точные запросы по Настроению
+    // 4. Точные запросы по Настроению (без перекоса в русский рэп!)
     if !ml.is_empty() {
         if ml.contains("бодр") || ml.contains("энерг") {
             if is_rus {
-                push_unique("русский рэп хиты".to_string(), true);
-                push_unique("русская музыка для тренировок".to_string(), true);
+                push_unique("бодрая русская музыка".to_string(), true);
+                push_unique("энергичные русские хиты".to_string(), true);
             } else {
-                push_unique("workout energy hits".to_string(), is_eng);
-                push_unique("upbeat pop dance hits".to_string(), is_eng);
+                push_unique("workout energy hits".to_string(), is_non_rus);
+                push_unique("upbeat pop dance".to_string(), is_non_rus);
             }
         } else if ml.contains("спокой") {
             if is_rus {
                 push_unique("спокойная русская музыка".to_string(), true);
                 push_unique("русский инди чилл".to_string(), true);
             } else {
-                push_unique("chill vibes relaxing".to_string(), is_eng);
-                push_unique("soft indie acoustic chill".to_string(), is_eng);
+                push_unique("chill vibes relaxing".to_string(), is_non_rus);
+                push_unique("soft indie chill".to_string(), is_non_rus);
             }
         } else if ml.contains("груст") {
             if is_rus {
                 push_unique("грустные русские песни".to_string(), true);
-                push_unique("грустный русский рэп".to_string(), true);
+                push_unique("русская меланхолия".to_string(), true);
             } else {
-                push_unique("sad songs hits".to_string(), is_eng);
-                push_unique("sad indie pop".to_string(), is_eng);
+                push_unique("sad songs hits".to_string(), is_non_rus);
+                push_unique("sad indie pop".to_string(), is_non_rus);
             }
         } else if ml.contains("весел") || ml.contains("весё") {
             if is_rus {
                 push_unique("русский поп хиты".to_string(), true);
                 push_unique("веселая русская музыка".to_string(), true);
             } else {
-                push_unique("happy feel good pop hits".to_string(), is_eng);
-                push_unique("summer dance pop".to_string(), is_eng);
+                push_unique("happy pop hits".to_string(), is_non_rus);
+                push_unique("summer dance pop".to_string(), is_non_rus);
             }
         } else if ml.contains("мрач") {
             if is_rus {
                 push_unique("русский пост панк".to_string(), true);
-                push_unique("русский андеграунд рэп".to_string(), true);
+                push_unique("мрачная русская музыка".to_string(), true);
             } else {
-                push_unique("dark trap phonk".to_string(), is_eng);
-                push_unique("dark alternative synthwave".to_string(), is_eng);
+                push_unique("dark trap phonk".to_string(), is_non_rus);
+                push_unique("dark alternative synthwave".to_string(), is_non_rus);
             }
         } else if ml.contains("романт") {
             if is_rus {
                 push_unique("русская лирика".to_string(), true);
                 push_unique("романтические русские песни".to_string(), true);
             } else {
-                push_unique("romantic r&b chill".to_string(), is_eng);
-                push_unique("love songs pop".to_string(), is_eng);
+                push_unique("romantic r&b chill".to_string(), is_non_rus);
+                push_unique("love songs pop".to_string(), is_non_rus);
             }
         }
     }
@@ -4580,52 +5006,54 @@ fn build_wave_playlist_queries(
     if !al.is_empty() {
         if al.contains("трен") {
             if is_rus {
-                push_unique("музыка для тренировки русский рэп".to_string(), true);
+                push_unique("русская музыка тренировка".to_string(), true);
                 push_unique("фонк тренировка".to_string(), true);
             } else {
-                push_unique("gym workout motivation hits".to_string(), is_eng);
-                push_unique("phonk workout bass".to_string(), is_eng);
+                push_unique("gym workout hits".to_string(), is_non_rus);
+                push_unique("phonk workout bass".to_string(), is_non_rus);
             }
         } else if al.contains("дорог") {
             if is_rus {
-                push_unique("русская музыка в машину".to_string(), true);
-                push_unique("в дорогу русский рэп".to_string(), true);
+                push_unique("русские треки в дорогу".to_string(), true);
+                push_unique("русский драйв".to_string(), true);
             } else {
-                push_unique("night drive road trip".to_string(), is_eng);
-                push_unique("driving hits".to_string(), is_eng);
+                push_unique("night drive road trip".to_string(), is_non_rus);
+                push_unique("driving hits".to_string(), is_non_rus);
             }
         } else if al.contains("фокус") {
             if is_rus {
                 push_unique("спокойная фоновая музыка".to_string(), true);
+                push_unique("русский инди фокус".to_string(), true);
+            } else {
+                push_unique("deep focus lofi".to_string(), true);
+                push_unique("focus ambient beats".to_string(), true);
             }
-            push_unique("deep focus study lofi".to_string(), true);
-            push_unique("focus ambient beats".to_string(), true);
         } else if al.contains("код") {
             if is_rus {
                 push_unique("русский чилл для работы".to_string(), true);
                 push_unique("русская электроника фокус".to_string(), true);
             } else {
-                push_unique("coding lofi synthwave beats".to_string(), true);
+                push_unique("coding lofi beats".to_string(), true);
                 push_unique("programming focus electronic".to_string(), true);
             }
         } else if al.contains("чилл") {
             if is_rus {
-                push_unique("вечерний чилл русская музыка".to_string(), true);
+                push_unique("вечерний чилл русская".to_string(), true);
             } else {
-                push_unique("evening chillout lounge".to_string(), is_eng);
-                push_unique("chill vibes lofi".to_string(), is_eng);
+                push_unique("evening chillout lounge".to_string(), is_non_rus);
+                push_unique("chill vibes lofi".to_string(), is_non_rus);
             }
         } else if al.contains("ноч") {
             if is_rus {
                 push_unique("ночная русская музыка".to_string(), true);
             } else {
-                push_unique("late night vibes chill".to_string(), is_eng);
-                push_unique("midnight drive synthwave".to_string(), is_eng);
+                push_unique("late night chill".to_string(), is_non_rus);
+                push_unique("midnight drive synthwave".to_string(), is_non_rus);
             }
         }
     }
 
-    // 6. Характер («Новинки» / «Популярное»)
+    // 6. Характер («Новинки» / «Популярное» / «Незнакомое»)
     if cl.contains("новин") {
         let cur_year = providers::current_utc_year();
         if is_rus {
@@ -4634,18 +5062,32 @@ fn build_wave_playlist_queries(
             push_unique(format!("новинки музыки {}", cur_year), true);
             push_unique("новинки".to_string(), true);
         } else {
-            push_unique(format!("new music friday {}", cur_year), is_eng);
-            push_unique(format!("new releases {}", cur_year), is_eng);
-            push_unique(format!("fresh hits {}", cur_year), is_eng);
-            push_unique(format!("new music {}", cur_year), is_eng);
+            push_unique(format!("new music friday {}", cur_year), is_non_rus);
+            push_unique(format!("new releases {}", cur_year), is_non_rus);
+            push_unique(format!("fresh hits {}", cur_year), is_non_rus);
+            push_unique(format!("new music {}", cur_year), is_non_rus);
         }
     } else if cl.contains("попул") {
         if is_rus {
             push_unique("топ россия хиты".to_string(), true);
             push_unique("русские хиты".to_string(), true);
         } else {
-            push_unique("top global hits".to_string(), is_eng);
-            push_unique("pop rap top hits".to_string(), is_eng);
+            push_unique("top global hits".to_string(), is_non_rus);
+            push_unique("pop rap top hits".to_string(), is_non_rus);
+        }
+    } else if cl.contains("незнак") {
+        if is_rus {
+            if let Some(gr) = genre_ru {
+                push_unique(format!("{} андеграунд", gr), true);
+            } else {
+                push_unique("русский инди андеграунд".to_string(), true);
+                push_unique("новые русские артисты".to_string(), true);
+            }
+        } else if let Some(ge) = genre_en {
+            push_unique(format!("underground {}", ge), is_non_rus);
+        } else {
+            push_unique("underground indie discovery".to_string(), is_non_rus);
+            push_unique("hidden gems indie".to_string(), is_non_rus);
         }
     }
 
@@ -4654,10 +5096,13 @@ fn build_wave_playlist_queries(
     if out.is_empty() {
         if is_rus {
             out.push(("русские хиты".to_string(), true));
-            out.push(("русский рэп".to_string(), true));
+            out.push(("русский поп".to_string(), true));
         } else if is_eng {
             out.push(("top english hits".to_string(), true));
             out.push(("pop rap hits".to_string(), true));
+        } else if is_foreign {
+            out.push(("top global hits".to_string(), true));
+            out.push(("international pop hits".to_string(), true));
         } else {
             out.push(("top hits".to_string(), false));
             out.push(("русские хиты".to_string(), false));
@@ -4941,11 +5386,54 @@ pub fn is_ai_track_item(t: &TrackItem) -> bool {
         || is_ai_generated_text(&t.album)
 }
 
-/// Проверяет сырой JSON трека SoundCloud (включая `tag_list`, `description`, `label_name` и `user.description`!).
+fn username_looks_like_ai_farm(name: &str) -> bool {
+    let low = name.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    if low.contains("aimusic")
+        || low.contains("aigenerated")
+        || low.contains("aicover")
+        || low.contains("aisong")
+        || low.contains("aislop")
+    {
+        return true;
+    }
+    if low.contains("suno") && !low.contains("tsuno") && !low.contains("kasuno") {
+        return true;
+    }
+    // Проверяем "udio" в составных никах (UdioBeats, MyUdio), но не ловим "studio", "audio", "claudio", "gaudio"
+    let mut search_from = 0usize;
+    while let Some(pos) = low[search_from..].find("udio") {
+        let abs = search_from + pos;
+        let prefix = &low[..abs];
+        let benign = prefix.ends_with("st")
+            || prefix.ends_with('a')
+            || prefix.ends_with("cl")
+            || prefix.ends_with("ep");
+        if !benign {
+            return true;
+        }
+        search_from = abs + 4;
+    }
+    false
+}
+
+/// Проверяет сырой JSON трека SoundCloud (включая `tag_list`, `description`, `label_name`, `user.description` и `publisher_metadata.artist`!).
 pub fn is_ai_sc_track_json(item: &Value) -> bool {
     let artist = item.pointer("/user/username").and_then(|v| v.as_str()).unwrap_or("");
-    if is_known_ai_artist(artist) {
+    if is_known_ai_artist(artist) || username_looks_like_ai_farm(artist) {
         return true;
+    }
+    if let Some(permalink) = item.pointer("/user/permalink").and_then(|v| v.as_str()) {
+        if username_looks_like_ai_farm(permalink) {
+            return true;
+        }
+    }
+    if let Some(pub_art) = item.pointer("/publisher_metadata/artist").and_then(|v| v.as_str()) {
+        if is_known_ai_artist(pub_art) || username_looks_like_ai_farm(pub_art) {
+            return true;
+        }
     }
     for ptr in [
         "/title",
@@ -5130,6 +5618,26 @@ fn extract_sc_track_year(item: &Value) -> Option<u64> {
     None
 }
 
+fn unix_secs_to_utc_year(secs: u64) -> Option<u64> {
+    if secs < 31_536_000 {
+        return None;
+    }
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    if (1970..=2100).contains(&year) {
+        Some(year as u64)
+    } else {
+        None
+    }
+}
+
 fn extract_dz_track_year(item: &Value) -> Option<u64> {
     for ptr in ["/release_date", "/album/release_date"] {
         if let Some(s) = item.pointer(ptr).and_then(|v| v.as_str()) {
@@ -5143,15 +5651,72 @@ fn extract_dz_track_year(item: &Value) -> Option<u64> {
             return Some(y);
         }
     }
+    if let Some(ts) = item.get("time_add").and_then(|v| v.as_u64()) {
+        if let Some(y) = unix_secs_to_utc_year(ts) {
+            return Some(y);
+        }
+    }
     None
 }
 
-/// Проверяет, действительно ли плейлист преимущественно русскоязычный (>=75% кириллицы),
+fn extract_all_artist_keys(raw: &str) -> Vec<String> {
+    let mut normalized = raw.to_lowercase().replace('ё', "е");
+    for ch in ['(', ')', '[', ']'] {
+        normalized = normalized.replace(ch, " ");
+    }
+    for sep in [
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " featuring ",
+        " x ",
+        " × ",
+        "&",
+        ";",
+        "/",
+    ] {
+        normalized = normalized.replace(sep, ",");
+    }
+    normalized
+        .split(',')
+        .map(|s| {
+            s.trim()
+                .trim_start_matches("feat.")
+                .trim_start_matches("ft.")
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn shuffle_ranked_tracks(ranked: &mut [(u64, TrackItem)], seed_salt: usize) {
+    if ranked.len() <= 1 {
+        return;
+    }
+    let mut state: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_nanos() as u64) ^ ((seed_salt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+        .unwrap_or(0xCAFE_BABE_1234_5678 ^ (seed_salt as u64));
+    if state == 0 {
+        state = 0xDEAD_BEEF_CAFE_BABE;
+    }
+    for i in (1..ranked.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state as usize) % (i + 1);
+        ranked.swap(i, j);
+    }
+}
+
+/// Проверяет, действительно ли плейлист преимущественно русскоязычный (>=75% кириллицы) по ВСЕМУ срезу,
 /// чтобы не пропускать зарубежные треки из смешанных подборок вроде «Новинки 2026».
 fn playlist_is_genuinely_russian(items: &[Value]) -> bool {
     let mut total = 0usize;
     let mut cyr = 0usize;
-    for it in items.iter().take(24) {
+    for it in items.iter() {
         let title = it.get("title").and_then(|v| v.as_str()).unwrap_or("");
         let artist = it
             .pointer("/artist/name")
@@ -5212,28 +5777,36 @@ pub fn wave_soundcloud(
     let mut seen_keys: HashSet<String> = HashSet::new();
 
     let char_low = character.unwrap_or("").trim().to_lowercase();
-    let prefer_familiar = char_low.contains("любим");
     let prefer_unfamiliar = char_low.contains("незнак");
     let prefer_popular = char_low.contains("попул");
     let is_new_only = char_low.contains("новин");
     let lang_low = language.unwrap_or("").trim().to_lowercase();
     let is_rus = lang_low.contains("рус") || lang_low == "russian" || lang_low == "ru";
-    let is_eng = lang_low.contains("англ")
-        || lang_low.contains("иностр")
-        || lang_low == "english"
-        || lang_low == "en";
+    let is_eng = lang_low.contains("англ") || lang_low == "english" || lang_low == "en";
+    let is_foreign = lang_low.contains("иностр") || lang_low == "foreign";
+    let is_non_rus = is_eng || is_foreign;
     let is_instrumental = lang_low.contains("без слов")
         || lang_low.contains("инструм")
         || lang_low == "instrumental";
     let is_acoustic = genre.unwrap_or("").trim().to_lowercase().contains("акуст");
     let has_targeted_style = genre.is_some() || mood.is_some() || activity.is_some() || is_instrumental;
+    let active_style_count = usize::from(genre.is_some())
+        + usize::from(mood.is_some())
+        + usize::from(activity.is_some())
+        + usize::from(is_instrumental);
 
     let cur_year = providers::current_utc_year();
     let hide_ai = get_hide_ai_tracks();
-    let seed_artist_lowers: HashSet<String> = seed_artists
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .collect();
+    let mut seed_artist_lowers: HashSet<String> = HashSet::new();
+    for s in seed_artists {
+        let low = s.trim().to_lowercase();
+        if !low.is_empty() {
+            seed_artist_lowers.insert(low);
+        }
+        for part in extract_all_artist_keys(s) {
+            seed_artist_lowers.insert(part);
+        }
+    }
 
     let push_sc_item = |item: &Value,
                         trusted_lang: bool,
@@ -5249,7 +5822,7 @@ pub fn wave_soundcloud(
                 return;
             }
         }
-        let Some((parsed, raw_title, _uploader)) = parse_sc_sound_value(item, "SoundCloud") else {
+        let Some((parsed, raw_title, uploader)) = parse_sc_sound_value(item, "SoundCloud") else {
             return;
         };
         if let Some(min_y) = min_year_opt {
@@ -5263,13 +5836,37 @@ pub fn wave_soundcloud(
         if !parsed.sc_playable || parsed.duration_seconds < 55 || parsed.duration_seconds > 540 {
             return;
         }
-        if has_unwanted_wave_variant(&raw_title, is_instrumental, is_acoustic)
+        if is_instrumental && parsed.is_explicit {
+            return;
+        }
+        if has_unwanted_wave_variant(&parsed.title, is_instrumental, is_acoustic)
             || sc_item_is_remix_by_tags(item)
         {
             return;
         }
-        if is_eng && sc_item_fails_english_metadata(item) {
+        if is_eng
+            && (sc_item_fails_english_metadata(item)
+                || is_likely_russian_track("", &uploader)
+                || text_has_cyrillic(&uploader))
+        {
             return;
+        }
+        if is_foreign
+            && (sc_item_fails_foreign_metadata(item)
+                || is_likely_russian_track("", &uploader)
+                || text_has_cyrillic(&uploader))
+        {
+            return;
+        }
+        if is_rus {
+            let has_cyr = text_has_cyrillic(&parsed.title) || text_has_cyrillic(&parsed.artist);
+            if !has_cyr && !is_likely_russian_track(&parsed.title, &parsed.artist) {
+                if let Some(isrc) = item.pointer("/publisher_metadata/isrc").and_then(|v| v.as_str()) {
+                    if isrc_is_clearly_non_cis_country(isrc) {
+                        return;
+                    }
+                }
+            }
         }
         let low_raw = raw_title.to_lowercase();
         let low_art = parsed.artist.to_lowercase();
@@ -5298,7 +5895,7 @@ pub fn wave_soundcloud(
             || low_raw.contains("official song")
             || low_raw.contains("maxi single")
             || low_raw.contains("premiere:")
-            || low_raw.contains("new single")
+            || (!is_new_only && low_raw.contains("new single"))
             || low_raw.contains("punjabi")
             || low_raw.contains("punajbi")
             || low_raw.contains("style instrumental")
@@ -5312,16 +5909,9 @@ pub fn wave_soundcloud(
             return;
         }
         if prefer_unfamiliar
-            && seed_artist_lowers.contains(
-                parsed
-                    .artist
-                    .split(',')
-                    .next()
-                    .unwrap_or(&parsed.artist)
-                    .trim()
-                    .to_lowercase()
-                    .as_str(),
-            )
+            && extract_all_artist_keys(&parsed.artist)
+                .iter()
+                .any(|k| seed_artist_lowers.contains(k))
         {
             return;
         }
@@ -5387,16 +5977,16 @@ pub fn wave_soundcloud(
         .unwrap_or(0);
     let tick = (WAVE_ROTATION_COUNTER.fetch_add(1, AtomicOrdering::Relaxed) * 7 + 13) ^ (time_salt / 5);
 
-    // 1. Персонализация по сидам: при выбранном жанре/настроении/занятии ограничиваем сиды до 4 треков,
-    // чтобы 80%+ волны соответствовало выбранному фильтру; сиды строго фильтруем по языку ДО запросов!
-    let use_personal_seeds = !is_instrumental && !is_new_only && !prefer_unfamiliar;
-    let seed_cap = if has_targeted_style && !prefer_familiar { 4 } else { 14 };
+    // 1. Персонализация по сидам — ТОЛЬКО для чистой волны (без жанра / настроения / занятия / «Без слов» / «Новинки» / «Незнакомое»)!
+    let use_personal_seeds =
+        genre.is_none() && !has_targeted_style && !is_instrumental && !is_new_only && !prefer_unfamiliar;
+    let seed_cap = 14usize;
 
     if use_personal_seeds {
         let mut sc_seeds: Vec<String> = Vec::new();
-        // Если задан строгий язык («Английский»/«Русский»), не берём queue_track_id вслепую —
+        // Если задан строгий язык («Английский»/«Иностранный»/«Русский»), не берём queue_track_id вслепую —
         // берём только проверенные по языку SC-сиды из медиатеки!
-        if !is_eng && !is_rus {
+        if !is_non_rus && !is_rus {
             if let Some(qid) = queue_track_id {
                 let clean = qid
                     .trim()
@@ -5437,12 +6027,12 @@ pub fn wave_soundcloud(
             }
         }
 
-        // Предварительно фильтруем seed_artists по языку ДО обрезки до 3, чтобы русские артисты не сжигали слоты для «Английский»
+        // Предварительно фильтруем seed_artists по языку ДО обрезки до 2
         let filtered_seed_artists: Vec<&String> = seed_artists
             .iter()
             .filter(|art| {
                 let art_is_rus = is_likely_russian_track("", art);
-                if is_eng && art_is_rus {
+                if is_non_rus && art_is_rus {
                     return false;
                 }
                 if is_rus && !art_is_rus {
@@ -5485,7 +6075,7 @@ pub fn wave_soundcloud(
                         if is_rus && !is_art_rus {
                             continue;
                         }
-                        if is_eng && is_art_rus {
+                        if is_non_rus && is_art_rus {
                             continue;
                         }
                         for item in arr {
@@ -5502,7 +6092,8 @@ pub fn wave_soundcloud(
 
     // 2. Целевые курируемые плейлисты SoundCloud (/search/playlists) — параллельно!
     let playlist_queries = build_wave_playlist_queries(mood, activity, character, genre, language);
-    let pl_slice: Vec<&(String, bool)> = playlist_queries.iter().take(if is_new_only { 3 } else { 2 }).collect();
+    let max_pl_queries = if is_new_only || active_style_count >= 2 { 3 } else { 2 };
+    let pl_slice: Vec<&(String, bool)> = playlist_queries.iter().take(max_pl_queries).collect();
     let pl_results: Vec<(&(String, bool), Option<Value>)> = std::thread::scope(|s| {
         let handles: Vec<_> = pl_slice
             .iter()
@@ -5530,7 +6121,17 @@ pub fn wave_soundcloud(
                 let mut good_pls: Vec<&Value> = arr
                     .iter()
                     .filter(|p| {
-                        p.get("track_count").and_then(|x| x.as_u64()).unwrap_or(0) >= 10
+                        let count_ok = p.get("track_count").and_then(|x| x.as_u64()).unwrap_or(0) >= 10;
+                        if !count_ok {
+                            return false;
+                        }
+                        if is_instrumental {
+                            let pl_title = p.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                            if !playlist_title_is_instrumental_valid(pl_title) {
+                                return false;
+                            }
+                        }
+                        true
                     })
                     .collect();
                 // Берём самые популярные плейлисты (по лайкам), а не случайные подборки школьников
@@ -5661,18 +6262,50 @@ pub fn wave_soundcloud(
 
     // 4. Гарантированный добор, если редкая комбинация фильтров (или Go+ сниппеты на SC) дала < 8 треков
     if ranked.len() < 8 {
-        let fallback_queries: Vec<&str> = if is_instrumental {
-            vec!["lofi instrumental ambient beats", "chillhop study beats"]
+        let mut fallback_queries: Vec<String> = Vec::new();
+        if has_targeted_style {
+            // При выбранном жанре / настроении / занятии / «Без слов» добираем строго по активным целевым запросам,
+            // НИКОГДА не сваливаясь в общие «top hits» / «русские хиты»!
+            if is_instrumental && is_new_only {
+                fallback_queries.push(format!("instrumental beats {}", cur_year));
+            }
+            for (q, _) in playlist_queries.iter().take(4) {
+                if !fallback_queries.iter().any(|x| x.eq_ignore_ascii_case(q)) {
+                    fallback_queries.push(q.clone());
+                }
+            }
+            if is_instrumental {
+                for extra in ["lofi instrumental ambient beats", "chillhop study beats"] {
+                    if !fallback_queries.iter().any(|x| x.eq_ignore_ascii_case(extra)) {
+                        fallback_queries.push(extra.to_string());
+                    }
+                }
+            }
         } else if is_rus {
-            vec!["русский рэп", "русские хиты"]
+            fallback_queries.extend(["русские хиты".to_string(), "русский поп".to_string()]);
         } else if is_eng {
-            vec!["hip hop rap", "indie pop rock", "r&b chill vibes", "alternative rock", "pop hits"]
+            fallback_queries.extend([
+                "hip hop rap".to_string(),
+                "indie pop rock".to_string(),
+                "r&b chill vibes".to_string(),
+                "alternative rock".to_string(),
+                "pop hits".to_string(),
+            ]);
+        } else if is_foreign {
+            fallback_queries.extend([
+                "top global hits".to_string(),
+                "indie pop rock".to_string(),
+                "electronic dance hits".to_string(),
+            ]);
         } else {
-            vec!["hip hop electronic indie hits", "top rap pop"]
-        };
+            fallback_queries.extend([
+                "hip hop electronic indie hits".to_string(),
+                "top rap pop".to_string(),
+            ]);
+        }
         let prev_year = cur_year.saturating_sub(1);
-        let allow_relax_seen = ranked.len() < 6;
-        for fb_q in fallback_queries {
+        let allow_relax_seen = has_targeted_style || ranked.len() < 6;
+        for fb_q in &fallback_queries {
             if ranked.len() >= 14 {
                 break;
             }
@@ -5680,7 +6313,7 @@ pub fn wave_soundcloud(
                 sc_api_get_json(
                     "https://api-v2.soundcloud.com/search/tracks",
                     &[
-                        ("q", fb_q),
+                        ("q", fb_q.as_str()),
                         ("filter.created_at", "last_year"),
                         ("limit", "35"),
                     ],
@@ -5689,7 +6322,7 @@ pub fn wave_soundcloud(
             } else {
                 sc_api_get_json(
                     "https://api-v2.soundcloud.com/search/tracks",
-                    &[("q", fb_q), ("limit", "30")],
+                    &[("q", fb_q.as_str()), ("limit", "30")],
                     5,
                 )
             };
@@ -5718,8 +6351,12 @@ pub fn wave_soundcloud(
     if ranked.is_empty() {
         return Err("SoundCloud не вернул подходящих треков для волны".to_string());
     }
-    // Всегда отбираем наиболее качественные/прослушиваемые треки; для «Популярное» сохраняем порядок!
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    // Для «Незнакомое» перемешиваем/стратифицируем, чтобы не отсекать андеграунд сортировкой по максимуму прослушиваний!
+    if prefer_unfamiliar {
+        shuffle_ranked_tracks(&mut ranked, tick);
+    } else {
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    }
     ranked.truncate(36);
     let collected: Vec<TrackItem> = ranked.into_iter().map(|(_, tr)| tr).collect();
     Ok(diversify_wave_list(collected, 22, prefer_popular))
@@ -5751,21 +6388,30 @@ pub fn wave_spotify(
     let cur_year = providers::current_utc_year();
     let lang_low = language.unwrap_or("").trim().to_lowercase();
     let is_rus = lang_low.contains("рус") || lang_low == "russian" || lang_low == "ru";
-    let is_eng = lang_low.contains("англ")
-        || lang_low.contains("иностр")
-        || lang_low == "english"
-        || lang_low == "en";
+    let is_eng = lang_low.contains("англ") || lang_low == "english" || lang_low == "en";
+    let is_foreign = lang_low.contains("иностр") || lang_low == "foreign";
+    let is_non_rus = is_eng || is_foreign;
     let is_instrumental = lang_low.contains("без слов")
         || lang_low.contains("инструм")
         || lang_low == "instrumental";
     let is_acoustic = genre.unwrap_or("").trim().to_lowercase().contains("акуст");
     let has_targeted_style = genre.is_some() || mood.is_some() || activity.is_some() || is_instrumental;
+    let active_style_count = usize::from(genre.is_some())
+        + usize::from(mood.is_some())
+        + usize::from(activity.is_some())
+        + usize::from(is_instrumental);
 
     let hide_ai = get_hide_ai_tracks();
-    let seed_artist_lowers: HashSet<String> = seed_artists
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .collect();
+    let mut seed_artist_lowers: HashSet<String> = HashSet::new();
+    for s in seed_artists {
+        let low = s.trim().to_lowercase();
+        if !low.is_empty() {
+            seed_artist_lowers.insert(low);
+        }
+        for part in extract_all_artist_keys(s) {
+            seed_artist_lowers.insert(part);
+        }
+    }
 
     let push_dz = |item: &Value,
                    trusted_lang: bool,
@@ -5780,6 +6426,12 @@ pub fn wave_spotify(
         if is_eng {
             if let Some(isrc) = item.get("isrc").and_then(|x| x.as_str()) {
                 if isrc_is_non_english_country(isrc) {
+                    return;
+                }
+            }
+        } else if is_foreign {
+            if let Some(isrc) = item.get("isrc").and_then(|x| x.as_str()) {
+                if isrc_is_cis_country(isrc) {
                     return;
                 }
             }
@@ -5803,6 +6455,16 @@ pub fn wave_spotify(
         // В режиме «Без слов» отсекаем explicit-треки (инструментальный лоу-фай не бывает Explicit — это вокальный рэп/R&B)
         if is_instrumental && tr.is_explicit {
             return;
+        }
+        if is_rus {
+            let has_cyr = text_has_cyrillic(&tr.title) || text_has_cyrillic(&tr.artist);
+            if !has_cyr && !is_likely_russian_track(&tr.title, &tr.artist) {
+                if let Some(isrc) = item.get("isrc").and_then(|x| x.as_str()) {
+                    if isrc_is_clearly_non_cis_country(isrc) {
+                        return;
+                    }
+                }
+            }
         }
         if has_unwanted_wave_variant(&tr.title, is_instrumental, is_acoustic) {
             return;
@@ -5831,20 +6493,15 @@ pub fn wave_spotify(
             return;
         }
         if prefer_unfamiliar
-            && seed_artist_lowers.contains(
-                tr.artist
-                    .split(',')
-                    .next()
-                    .unwrap_or(&tr.artist)
-                    .trim()
-                    .to_lowercase()
-                    .as_str(),
-            )
+            && extract_all_artist_keys(&tr.artist)
+                .iter()
+                .any(|k| seed_artist_lowers.contains(k))
         {
             return;
         }
         let rank = item.get("rank").and_then(|x| x.as_u64()).unwrap_or(0);
-        // Отсекаем ноунейм-шлак с низким рейтингом (кроме «Незнакомое» и «Новинки»)
+        // Отсекаем ноунейм-шлак с низким рейтингом (кроме «Незнакомое» и «Новинки»);
+        // при «Популярное» НЕ пропускаем треки с rank == 0!
         let min_rank: u64 = if ignore_exclude || is_new_only || prefer_unfamiliar {
             0
         } else if prefer_popular {
@@ -5856,7 +6513,11 @@ pub fn wave_spotify(
         } else {
             45_000
         };
-        if rank > 0 && rank < min_rank {
+        if prefer_popular {
+            if rank < min_rank {
+                return;
+            }
+        } else if rank > 0 && rank < min_rank {
             return;
         }
         let canon = providers::canonical_wave_meta_key(&tr.artist, &tr.title);
@@ -5881,14 +6542,12 @@ pub fn wave_spotify(
         .unwrap_or(0);
     let tick = (WAVE_ROTATION_COUNTER.fetch_add(1, AtomicOrdering::Relaxed) * 7 + 17) ^ (time_salt / 5);
 
-    // 1. Персональное радио по сидам и похожим артистам:
-    // При выбранном жанре/настроении/занятии ограничиваем сиды до 4 треков, чтобы не забивать волну;
-    // Предварительно фильтруем seed_artists по языку ДО запросов!
+    // 1. Персональное радио по сидам — ТОЛЬКО для чистой волны (без жанра/настроения/занятия/«Без слов»/«Новинки»/«Незнакомое»)!
     let filtered_seed_artists: Vec<&String> = seed_artists
         .iter()
         .filter(|art| {
             let art_is_rus = is_likely_russian_track("", art);
-            if is_eng && art_is_rus {
+            if is_non_rus && art_is_rus {
                 return false;
             }
             if is_rus && !art_is_rus {
@@ -5897,8 +6556,13 @@ pub fn wave_spotify(
             true
         })
         .collect();
-    let use_personal_seeds = !filtered_seed_artists.is_empty() && !is_instrumental && !is_new_only;
-    let seed_cap = if has_targeted_style && !prefer_familiar { 4 } else { 14 };
+    let use_personal_seeds = !filtered_seed_artists.is_empty()
+        && genre.is_none()
+        && !has_targeted_style
+        && !is_instrumental
+        && !is_new_only
+        && !prefer_unfamiliar;
+    let seed_cap = 14usize;
 
     if use_personal_seeds {
         let seeds_to_use = if prefer_familiar { 3 } else { 2 };
@@ -5958,7 +6622,7 @@ pub fn wave_spotify(
             if is_rus && !artist_is_rus {
                 continue;
             }
-            if is_eng && artist_is_rus {
+            if is_non_rus && artist_is_rus {
                 continue;
             }
 
@@ -5996,7 +6660,7 @@ pub fn wave_spotify(
                             }
                             let sa = &r_arr[(rel_start + r_off) % r_arr.len()];
                             let rel_name = sa.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                            if is_eng && is_likely_russian_track("", rel_name) {
+                            if is_non_rus && is_likely_russian_track("", rel_name) {
                                 continue;
                             }
                             let Some(sid) = sa.get("id").and_then(|x| x.as_u64()) else {
@@ -6014,7 +6678,7 @@ pub fn wave_spotify(
                                     if let Some(rt_arr) = rt_val.get("data").and_then(|x| x.as_array()) {
                                         let rel_is_rus = is_likely_russian_track("", rel_name)
                                             || items_indicate_russian_artist(rt_arr);
-                                        if is_eng && rel_is_rus {
+                                        if is_non_rus && rel_is_rus {
                                             continue;
                                         }
                                         if is_rus && !rel_is_rus {
@@ -6045,8 +6709,14 @@ pub fn wave_spotify(
         }
     }
 
-    // 2. Официальный жанровый чарт Deezer (`/chart/{genre_id}/tracks`), только когда выбран чистый жанр без mood/activity
-    if !is_rus && !is_instrumental && !is_new_only && mood.is_none() && activity.is_none() {
+    // 2. Официальный жанровый чарт Deezer (`/chart/{genre_id}/tracks`), только когда выбран чистый жанр без mood/activity и не «Незнакомое»
+    if !is_rus
+        && !is_instrumental
+        && !is_new_only
+        && !prefer_unfamiliar
+        && mood.is_none()
+        && activity.is_none()
+    {
         if let Some(gid) = deezer_genre_id_for_wave(genre) {
             let chart_g_url = format!("https://api.deezer.com/chart/{}/tracks", gid);
             if let Ok(resp) = client
@@ -6069,7 +6739,7 @@ pub fn wave_spotify(
 
     // 3. Курируемые плейлисты по комбинации фильтров — параллельно по запросам (ускорение в 3-4 раза!)
     let playlist_queries = build_wave_playlist_queries(mood, activity, character, genre, language);
-    let max_pl_queries = if is_new_only { 3 } else { 2 };
+    let max_pl_queries = if is_new_only || active_style_count >= 2 { 3 } else { 2 };
     let pl_track_limit = if is_new_only { "60" } else { "32" };
     let pl_search_batches: Vec<(bool, Vec<Value>)> = std::thread::scope(|s| {
         let handles: Vec<_> = playlist_queries
@@ -6099,7 +6769,16 @@ pub fn wave_spotify(
                         .filter_map(|p| {
                             let nb = p.get("nb_tracks").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
                             let id = p.get("id").and_then(|x| x.as_u64())?;
-                            if nb >= 12 { Some((id, nb)) } else { None }
+                            if nb < 12 {
+                                return None;
+                            }
+                            if is_instrumental {
+                                let pl_title = p.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                                if !playlist_title_is_instrumental_valid(pl_title) {
+                                    return None;
+                                }
+                            }
+                            Some((id, nb))
                         })
                         .collect();
                     if good_playlists.is_empty() {
@@ -6110,7 +6789,8 @@ pub fn wave_spotify(
                     for pl_off in 0..pls_to_scan {
                         let (chosen_pid, nb_tracks) = good_playlists[(tick + pl_off) % good_playlists.len()];
                         let max_start = nb_tracks.saturating_sub(32);
-                        let depth_idx = if max_start == 0 {
+                        // Для «Новинки» всегда начинаем с index = 0 (самые свежие релизы в начале плейлиста)
+                        let depth_idx = if is_new_only || max_start == 0 {
                             0
                         } else {
                             (tick.wrapping_mul(17) + pl_off * 11) % max_start
@@ -6162,78 +6842,119 @@ pub fn wave_spotify(
         } else {
             None
         };
-        let fallback_q = if is_new_only {
-            if is_rus {
-                format!("русские новинки {}", cur_year)
-            } else {
-                format!("new releases {}", cur_year)
+        if has_targeted_style {
+            // При выбранном жанре / настроении / занятии / «Без слов» строим добор ИЗ активных `playlist_queries`
+            // через прямой `/search?q=...` с `allow_relax_seen = true` (min_rank = 0) — НИКОГДА не сваливаемся в «top hits»!
+            let mut fb_queries: Vec<(String, bool)> = Vec::new();
+            if is_instrumental && is_new_only {
+                fb_queries.push((format!("instrumental beats {}", cur_year), false));
             }
-        } else if is_instrumental {
-            "lofi instrumental beats".to_string()
-        } else if is_rus {
-            "русские хиты".to_string()
-        } else if is_eng {
-            "top english hits".to_string()
+            for (q, tr) in playlist_queries.iter().take(3) {
+                if !fb_queries.iter().any(|(x, _)| x.eq_ignore_ascii_case(q)) {
+                    fb_queries.push((q.clone(), if is_instrumental { false } else { *tr }));
+                }
+            }
+            if is_instrumental {
+                let extra = if is_new_only {
+                    format!("lofi instrumental {}", cur_year)
+                } else {
+                    "lofi instrumental beats".to_string()
+                };
+                if !fb_queries.iter().any(|(x, _)| x.eq_ignore_ascii_case(&extra)) {
+                    fb_queries.push((extra, false));
+                }
+            }
+            for (q_idx, (fb_q, fb_trusted)) in fb_queries.iter().enumerate() {
+                if ranked.len() >= 18 {
+                    break;
+                }
+                let idx_str = if is_new_only {
+                    "0".to_string()
+                } else {
+                    (((tick + q_idx * 3) % 4) * 20).to_string()
+                };
+                if let Ok(resp) = client
+                    .get("https://api.deezer.com/search")
+                    .query(&[("q", fb_q.as_str()), ("limit", "35"), ("index", idx_str.as_str())])
+                    .header("User-Agent", BROWSER_UA)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                {
+                    if let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) {
+                        if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
+                            let pl_rus_ok = !is_rus || playlist_is_genuinely_russian(arr);
+                            for item in arr {
+                                push_dz(
+                                    item,
+                                    *fb_trusted && pl_rus_ok,
+                                    true, // allow_relax_seen = true -> min_rank = 0 и проверка cooldown вместо permanent seen
+                                    relaxed_year,
+                                    false,
+                                    &mut ranked,
+                                    &mut seen_keys,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         } else {
-            "top hits".to_string()
-        };
-        let allow_relax_seen = ranked.len() < 6;
-        if is_instrumental && !is_new_only {
-            let idx_str = ((tick % 5) * 25).to_string();
+            let fallback_q = if is_new_only {
+                if is_rus {
+                    format!("русские новинки {}", cur_year)
+                } else {
+                    format!("new releases {}", cur_year)
+                }
+            } else if is_rus {
+                "русские хиты".to_string()
+            } else if is_eng {
+                "top english hits".to_string()
+            } else if is_foreign {
+                "top global hits".to_string()
+            } else {
+                "top hits".to_string()
+            };
+            let allow_relax_seen = ranked.len() < 6;
             if let Ok(resp) = client
-                .get("https://api.deezer.com/search")
-                .query(&[("q", fallback_q.as_str()), ("limit", "30"), ("index", idx_str.as_str())])
+                .get("https://api.deezer.com/search/playlist")
+                .query(&[("q", fallback_q.as_str()), ("limit", "10")])
                 .header("User-Agent", BROWSER_UA)
                 .timeout(Duration::from_secs(5))
                 .send()
             {
                 if let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) {
-                    if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
-                        for item in arr {
-                            push_dz(item, false, allow_relax_seen, relaxed_year, false, &mut ranked, &mut seen_keys);
-                        }
-                    }
-                }
-            }
-        } else if let Ok(resp) = client
-            .get("https://api.deezer.com/search/playlist")
-            .query(&[("q", fallback_q.as_str()), ("limit", "10")])
-            .header("User-Agent", BROWSER_UA)
-            .timeout(Duration::from_secs(5))
-            .send()
-        {
-            if let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) {
-                if let Some(pl_arr) = val.get("data").and_then(|x| x.as_array()) {
-                    let pl_start = if pl_arr.is_empty() { 0 } else { tick % pl_arr.len() };
-                    for off in 0..pl_arr.len().min(3) {
-                        if ranked.len() >= 18 {
-                            break;
-                        }
-                        let pl = &pl_arr[(pl_start + off) % pl_arr.len()];
-                        let Some(pid) = pl.get("id").and_then(|x| x.as_u64()) else {
-                            continue;
-                        };
-                        let tr_url = format!("https://api.deezer.com/playlist/{}/tracks", pid);
-                        if let Ok(tr_resp) = client
-                            .get(&tr_url)
-                            .query(&[("limit", "50")])
-                            .header("User-Agent", BROWSER_UA)
-                            .timeout(Duration::from_secs(5))
-                            .send()
-                        {
-                            if let Some(tr_val) = tr_resp.json::<Value>().ok().and_then(deezer_json_ok) {
-                                if let Some(tr_arr) = tr_val.get("data").and_then(|x| x.as_array()) {
-                                    let pl_rus_ok = !is_rus || playlist_is_genuinely_russian(tr_arr);
-                                    for item in tr_arr {
-                                        push_dz(
-                                            item,
-                                            if is_instrumental { false } else { pl_rus_ok },
-                                            allow_relax_seen,
-                                            relaxed_year,
-                                            false,
-                                            &mut ranked,
-                                            &mut seen_keys,
-                                        );
+                    if let Some(pl_arr) = val.get("data").and_then(|x| x.as_array()) {
+                        let pl_start = if pl_arr.is_empty() { 0 } else { tick % pl_arr.len() };
+                        for off in 0..pl_arr.len().min(3) {
+                            if ranked.len() >= 18 {
+                                break;
+                            }
+                            let pl = &pl_arr[(pl_start + off) % pl_arr.len()];
+                            let Some(pid) = pl.get("id").and_then(|x| x.as_u64()) else {
+                                continue;
+                            };
+                            let tr_url = format!("https://api.deezer.com/playlist/{}/tracks", pid);
+                            if let Ok(tr_resp) = client
+                                .get(&tr_url)
+                                .query(&[("limit", "50")])
+                                .header("User-Agent", BROWSER_UA)
+                                .timeout(Duration::from_secs(5))
+                                .send()
+                            {
+                                if let Some(tr_val) = tr_resp.json::<Value>().ok().and_then(deezer_json_ok) {
+                                    if let Some(tr_arr) = tr_val.get("data").and_then(|x| x.as_array()) {
+                                        let pl_rus_ok = !is_rus || playlist_is_genuinely_russian(tr_arr);
+                                        for item in tr_arr {
+                                            push_dz(
+                                                item,
+                                                pl_rus_ok,
+                                                allow_relax_seen,
+                                                relaxed_year,
+                                                false,
+                                                &mut ranked,
+                                                &mut seen_keys,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -6247,11 +6968,591 @@ pub fn wave_spotify(
     if ranked.is_empty() {
         return Err("Spotify-каталог не вернул подходящих треков для волны".to_string());
     }
-    // Всегда отбираем самые качественные треки по rank; для «Популярное» сохраняем порядок!
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    // Для «Незнакомое» перемешиваем, чтобы не выкидывать андеграунд сортировкой по максимальному rank!
+    if prefer_unfamiliar {
+        shuffle_ranked_tracks(&mut ranked, tick);
+    } else {
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    }
     ranked.truncate(36);
     let collected: Vec<TrackItem> = ranked.into_iter().map(|(_, tr)| tr).collect();
     Ok(diversify_wave_list(collected, 22, prefer_popular))
+}
+
+fn phonetic_artist_norm(s: &str) -> String {
+    let base = normalize_match_str(s);
+    translit_cyrillic_to_latin(&base)
+        .replace("ks", "x")
+        .replace("ph", "f")
+        .replace('c', "k")
+        .replace('w', "v")
+}
+
+fn artist_wave_match_score(expected: &str, candidate: &str) -> f32 {
+    let mut best = artist_match_score(expected, candidate);
+    let exp_p = phonetic_artist_norm(expected);
+    let cand_p = phonetic_artist_norm(candidate);
+    if exp_p.is_empty() || cand_p.is_empty() {
+        return best;
+    }
+    if exp_p == cand_p {
+        return best.max(0.95);
+    }
+    let min_len = exp_p.chars().count().min(cand_p.chars().count());
+    let max_len = exp_p.chars().count().max(cand_p.chars().count()).max(1);
+    if min_len >= 4 && (cand_p.contains(&exp_p) || exp_p.contains(&cand_p)) {
+        let ratio = (min_len as f32) / (max_len as f32);
+        best = best.max(0.88 * ratio);
+    }
+    let tok = token_match_score(&exp_p, &cand_p) * 0.94;
+    best.max(tok)
+}
+
+fn weave_artist_wave(
+    mut own_tracks: Vec<TrackItem>,
+    other_tracks: Vec<TrackItem>,
+    max_len: usize,
+    tick: usize,
+) -> Vec<TrackItem> {
+    if own_tracks.len() > 1 {
+        let rot = tick % own_tracks.len();
+        own_tracks.rotate_left(rot);
+    }
+    let own_cap = own_tracks.len().min(6);
+    let mut own_iter = own_tracks.into_iter().take(own_cap);
+    let diversified_others = diversify_wave_list(other_tracks, max_len, false);
+    let mut other_iter = diversified_others.into_iter();
+
+    let mut out: Vec<TrackItem> = Vec::with_capacity(max_len);
+    // Открываем волну треком самого артиста, затем равномерно вплетаем его каждые 4–5 треков
+    if let Some(first_own) = own_iter.next() {
+        out.push(first_own);
+    }
+    let mut others_since_own = 0usize;
+    while out.len() < max_len {
+        if others_since_own >= 3 {
+            if let Some(own) = own_iter.next() {
+                out.push(own);
+                others_since_own = 0;
+                continue;
+            }
+        }
+        if let Some(other) = other_iter.next() {
+            out.push(other);
+            others_since_own += 1;
+        } else if let Some(own) = own_iter.next() {
+            out.push(own);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Выделенная волна по конкретному исполнителю (Spotify/Deezer):
+/// 1) Резолвим артиста через `/search/artist` (с поддержкой транслита «Скриптонит»/«Макс Корж»),
+/// 2) Берём официальное радио `/artist/{id}/radio?limit=40`, `/artist/{id}/top?limit=15` (4–6 треков самого артиста)
+///    и до 8 похожих артистов через `/artist/{id}/related?limit=12` -> `/artist/{rel_id}/top?limit=8`,
+/// 3) `min_rank = 0`, уважаем `relax_seen`, НИКОГДА не сваливаемся в «top hits» / «русские хиты»!
+pub fn wave_spotify_artist(
+    artist_name: &str,
+    exclude_ids: &HashSet<String>,
+    relax_seen: bool,
+) -> Result<Vec<TrackItem>, String> {
+    let artist_trimmed = artist_name.trim();
+    if artist_trimmed.is_empty() {
+        return Err("Не указан исполнитель для волны".to_string());
+    }
+    let client_arc = providers::shared_http_client();
+    let client = client_arc.as_ref();
+    let hide_ai = get_hide_ai_tracks();
+    let time_salt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as usize)
+        .unwrap_or(0);
+    let tick = (WAVE_ROTATION_COUNTER.fetch_add(1, AtomicOrdering::Relaxed) * 7 + 23) ^ (time_salt / 5);
+
+    // 1. Поиск артиста на Deezer (пробуем исходное имя и при необходимости транслит)
+    let mut search_queries: Vec<String> = vec![artist_trimmed.to_string()];
+    if text_has_cyrillic(artist_trimmed) {
+        let tr = translit_cyrillic_to_latin(&artist_trimmed.to_lowercase());
+        if !tr.is_empty() && !search_queries.iter().any(|x| x.eq_ignore_ascii_case(&tr)) {
+            search_queries.push(tr);
+        }
+    }
+
+    let mut resolved_artist: Option<(u64, String)> = None;
+    for q in &search_queries {
+        let Ok(resp) = client
+            .get("https://api.deezer.com/search/artist")
+            .query(&[("q", q.as_str()), ("limit", "10")])
+            .header("User-Agent", BROWSER_UA)
+            .timeout(Duration::from_secs(6))
+            .send()
+        else {
+            continue;
+        };
+        let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) else {
+            continue;
+        };
+        let Some(arr) = val.get("data").and_then(|x| x.as_array()) else {
+            continue;
+        };
+        let best = arr
+            .iter()
+            .filter_map(|a| {
+                let id = a.get("id").and_then(|x| x.as_u64())?;
+                let name = a.get("name").and_then(|x| x.as_str())?;
+                let score = artist_wave_match_score(artist_trimmed, name);
+                if score >= 0.72 {
+                    let fans = a.get("nb_fan").and_then(|x| x.as_u64()).unwrap_or(0);
+                    Some((id, name.to_string(), score, fans))
+                } else {
+                    None
+                }
+            })
+            .max_by(|a, b| {
+                a.2.partial_cmp(&b.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+        if let Some((id, name, _, _)) = best {
+            resolved_artist = Some((id, name));
+            break;
+        }
+    }
+
+    let mut own_tracks: Vec<TrackItem> = Vec::new();
+    let mut other_tracks: Vec<TrackItem> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    let push_artist_dz = |item: &Value,
+                          is_target_artist_hint: bool,
+                          own_list: &mut Vec<TrackItem>,
+                          other_list: &mut Vec<TrackItem>,
+                          seen: &mut HashSet<String>| {
+        if item.get("readable").and_then(|x| x.as_bool()) == Some(false) {
+            return;
+        }
+        if hide_ai && is_ai_dz_track_json(item) {
+            return;
+        }
+        let Some(tr) = parse_deezer_track_value(item, None) else {
+            return;
+        };
+        if tr.duration_seconds < 45 || tr.duration_seconds > 540 {
+            return;
+        }
+        if has_unwanted_wave_variant(&tr.title, true, true) {
+            return;
+        }
+        if hide_ai && is_ai_track_item(&tr) {
+            return;
+        }
+        if providers::is_wave_track_disliked(&tr.id, &tr.artist, &tr.title) {
+            return;
+        }
+        if exclude_ids.contains(&tr.id) {
+            return;
+        }
+        if relax_seen {
+            if providers::is_wave_track_in_cooldown(&tr.id, &tr.artist, &tr.title) {
+                return;
+            }
+        } else if providers::is_wave_track_seen(&tr.id, &tr.artist, &tr.title) {
+            return;
+        }
+        let canon = providers::canonical_wave_meta_key(&tr.artist, &tr.title);
+        let dedup = if canon.is_empty() {
+            format!(
+                "{}::{}",
+                normalize_match_str(&tr.artist),
+                normalize_match_str(&strip_brackets(&tr.title))
+            )
+        } else {
+            canon
+        };
+        if !seen.insert(dedup) {
+            return;
+        }
+        let is_own = is_target_artist_hint || artist_wave_match_score(artist_trimmed, &tr.artist) >= 0.72;
+        if is_own {
+            own_list.push(tr);
+        } else {
+            other_list.push(tr);
+        }
+    };
+
+    if let Some((aid, _resolved_name)) = resolved_artist {
+        // Параллельно забираем официальное радио, топ артиста и список похожих артистов!
+        let (radio_items, top_items, related_ids) = std::thread::scope(|s| {
+            let h_radio = s.spawn(|| {
+                let url = format!("https://api.deezer.com/artist/{}/radio", aid);
+                client
+                    .get(&url)
+                    .query(&[("limit", "40")])
+                    .header("User-Agent", BROWSER_UA)
+                    .timeout(Duration::from_secs(6))
+                    .send()
+                    .ok()
+                    .and_then(|r| r.json::<Value>().ok())
+                    .and_then(deezer_json_ok)
+                    .and_then(|v| v.get("data").and_then(|x| x.as_array()).cloned())
+                    .unwrap_or_default()
+            });
+            let h_top = s.spawn(|| {
+                let url = format!("https://api.deezer.com/artist/{}/top", aid);
+                client
+                    .get(&url)
+                    .query(&[("limit", "15")])
+                    .header("User-Agent", BROWSER_UA)
+                    .timeout(Duration::from_secs(6))
+                    .send()
+                    .ok()
+                    .and_then(|r| r.json::<Value>().ok())
+                    .and_then(deezer_json_ok)
+                    .and_then(|v| v.get("data").and_then(|x| x.as_array()).cloned())
+                    .unwrap_or_default()
+            });
+            let h_rel = s.spawn(|| {
+                let url = format!("https://api.deezer.com/artist/{}/related", aid);
+                client
+                    .get(&url)
+                    .query(&[("limit", "12")])
+                    .header("User-Agent", BROWSER_UA)
+                    .timeout(Duration::from_secs(6))
+                    .send()
+                    .ok()
+                    .and_then(|r| r.json::<Value>().ok())
+                    .and_then(deezer_json_ok)
+                    .and_then(|v| v.get("data").and_then(|x| x.as_array()).cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|a| a.get("id").and_then(|x| x.as_u64()))
+                    .collect::<Vec<u64>>()
+            });
+            (
+                h_radio.join().unwrap_or_default(),
+                h_top.join().unwrap_or_default(),
+                h_rel.join().unwrap_or_default(),
+            )
+        });
+
+        // 1) Топ самого артиста (берём 4–6 треков с ротацией)
+        if !top_items.is_empty() {
+            let t_start = tick % top_items.len();
+            let mut added_own = 0usize;
+            for off in 0..top_items.len() {
+                if added_own >= 6 {
+                    break;
+                }
+                let before = own_tracks.len();
+                let item = &top_items[(t_start + off) % top_items.len()];
+                push_artist_dz(item, true, &mut own_tracks, &mut other_tracks, &mut seen_keys);
+                if own_tracks.len() > before {
+                    added_own += 1;
+                }
+            }
+        }
+
+        // 2) Официальное радио артиста (`/artist/{id}/radio?limit=40`)
+        for item in &radio_items {
+            push_artist_dz(item, false, &mut own_tracks, &mut other_tracks, &mut seen_keys);
+        }
+
+        // 3) До 8 похожих артистов (по 2–3 трека с каждого через `/artist/{rel_id}/top?limit=8`)
+        if !related_ids.is_empty() {
+            let rel_start = tick % related_ids.len();
+            let chosen_rels: Vec<u64> = (0..related_ids.len().min(8))
+                .map(|off| related_ids[(rel_start + off) % related_ids.len()])
+                .collect();
+            let rel_batches: Vec<Vec<Value>> = std::thread::scope(|s| {
+                let handles: Vec<_> = chosen_rels
+                    .iter()
+                    .map(|&rid| {
+                        s.spawn(move || {
+                            let url = format!("https://api.deezer.com/artist/{}/top", rid);
+                            client
+                                .get(&url)
+                                .query(&[("limit", "8")])
+                                .header("User-Agent", BROWSER_UA)
+                                .timeout(Duration::from_secs(5))
+                                .send()
+                                .ok()
+                                .and_then(|r| r.json::<Value>().ok())
+                                .and_then(deezer_json_ok)
+                                .and_then(|v| v.get("data").and_then(|x| x.as_array()).cloned())
+                                .unwrap_or_default()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            for (r_idx, batch) in rel_batches.into_iter().enumerate() {
+                if batch.is_empty() {
+                    continue;
+                }
+                let b_start = (tick + r_idx * 3) % batch.len();
+                let mut added_rel = 0usize;
+                for off in 0..batch.len() {
+                    if added_rel >= 3 {
+                        break;
+                    }
+                    let before = other_tracks.len() + own_tracks.len();
+                    let item = &batch[(b_start + off) % batch.len()];
+                    push_artist_dz(item, false, &mut own_tracks, &mut other_tracks, &mut seen_keys);
+                    if other_tracks.len() + own_tracks.len() > before {
+                        added_rel += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        // Редкий случай, когда `/search/artist` не нашёл точный профиль — ищем треки именно этого артиста (НИКОГДА не «top hits»!)
+        let q_exact = format!("artist:\"{}\"", artist_trimmed);
+        if let Ok(resp) = client
+            .get("https://api.deezer.com/search")
+            .query(&[("q", q_exact.as_str()), ("limit", "25")])
+            .header("User-Agent", BROWSER_UA)
+            .timeout(Duration::from_secs(6))
+            .send()
+        {
+            if let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) {
+                if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
+                    for item in arr {
+                        let cand_art = item.pointer("/artist/name").and_then(|v| v.as_str()).unwrap_or("");
+                        if artist_wave_match_score(artist_trimmed, cand_art) >= 0.72 {
+                            push_artist_dz(item, true, &mut own_tracks, &mut other_tracks, &mut seen_keys);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if own_tracks.is_empty() && other_tracks.is_empty() {
+        return Err(format!(
+            "Spotify-каталог не нашёл треков для волны по артисту «{}»",
+            artist_trimmed
+        ));
+    }
+
+    Ok(weave_artist_wave(own_tracks, other_tracks, 24, tick))
+}
+
+/// Выделенная волна по конкретному исполнителю (SoundCloud):
+/// 1) Ищем треки артиста (`min_plays = 300`), берём его лучшие треки и до 3 playable track IDs (+ `queue_track_id` если это SC),
+/// 2) Разворачиваем похожие треки через `/tracks/{id}/related?limit=20`,
+/// 3) Уважаем `relax_seen` (cooldown vs permanent seen), НИКОГДА не сваливаемся в «top hits» / «русские хиты»!
+pub fn wave_soundcloud_artist(
+    artist_name: &str,
+    queue_track_id: Option<&str>,
+    exclude_ids: &HashSet<String>,
+    relax_seen: bool,
+) -> Result<Vec<TrackItem>, String> {
+    let artist_trimmed = artist_name.trim();
+    if artist_trimmed.is_empty() {
+        return Err("Не указан исполнитель для волны SoundCloud".to_string());
+    }
+    let _ = get_soundcloud_client_id(None)?;
+    let hide_ai = get_hide_ai_tracks();
+    let time_salt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as usize)
+        .unwrap_or(0);
+    let tick = (WAVE_ROTATION_COUNTER.fetch_add(1, AtomicOrdering::Relaxed) * 7 + 29) ^ (time_salt / 5);
+
+    let mut own_tracks: Vec<(u64, TrackItem)> = Vec::new();
+    let mut other_tracks: Vec<(u64, TrackItem)> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut seed_track_ids: Vec<String> = Vec::new();
+
+    if let Some(qid) = queue_track_id {
+        let clean = qid
+            .trim()
+            .trim_start_matches("sc-")
+            .trim_start_matches("sc://track/")
+            .trim_start_matches("sc://");
+        let clean = clean.split('|').next().unwrap_or(clean);
+        if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_digit()) {
+            seed_track_ids.push(clean.to_string());
+        }
+    }
+
+    let push_sc_artist_item = |item: &Value,
+                               is_own_hint: bool,
+                               own_list: &mut Vec<(u64, TrackItem)>,
+                               other_list: &mut Vec<(u64, TrackItem)>,
+                               seen: &mut HashSet<String>| {
+        if hide_ai && is_ai_sc_track_json(item) {
+            return;
+        }
+        let Some((parsed, raw_title, _uploader)) = parse_sc_sound_value(item, "SoundCloud") else {
+            return;
+        };
+        if hide_ai && (is_known_ai_artist(&parsed.artist) || is_ai_generated_text(&parsed.title)) {
+            return;
+        }
+        if !parsed.sc_playable || parsed.duration_seconds < 55 || parsed.duration_seconds > 540 {
+            return;
+        }
+        if has_unwanted_wave_variant(&parsed.title, true, true) || sc_item_is_remix_by_tags(item) {
+            return;
+        }
+        let low_raw = raw_title.to_lowercase();
+        if raw_title.chars().count() > 88
+            || raw_title.matches('|').count() >= 2
+            || low_raw.contains("mp3cut")
+            || low_raw.contains("подборка ")
+            || low_raw.contains("сборник ")
+            || low_raw.contains("free download")
+            || low_raw.contains("mini-mix")
+            || low_raw.contains("mini mix")
+            || low_raw.contains("snippet")
+            || low_raw.contains(".mp3")
+            || low_raw.contains("type beat")
+            || low_raw.contains("free beat")
+        {
+            return;
+        }
+        let plays = item
+            .get("playback_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if plays < 300 {
+            return;
+        }
+        let Some(tr) = build_sc_track_item(
+            parsed.sc_id.as_deref(),
+            parsed.sc_permalink_url.as_deref(),
+            &parsed,
+            parsed.duration_seconds,
+            parsed.cover_url.clone(),
+            "soundcloud",
+        ) else {
+            return;
+        };
+        if providers::is_wave_track_disliked(&tr.id, &tr.artist, &tr.title) {
+            return;
+        }
+        if exclude_ids.contains(&tr.id) {
+            return;
+        }
+        if relax_seen {
+            if providers::is_wave_track_in_cooldown(&tr.id, &tr.artist, &tr.title) {
+                return;
+            }
+        } else if providers::is_wave_track_seen(&tr.id, &tr.artist, &tr.title) {
+            return;
+        }
+        let canon = providers::canonical_wave_meta_key(&tr.artist, &tr.title);
+        let dedup = if canon.is_empty() {
+            format!(
+                "{}::{}",
+                normalize_match_str(&tr.artist),
+                normalize_match_str(&strip_brackets(&tr.title))
+            )
+        } else {
+            canon
+        };
+        if !seen.insert(dedup) {
+            return;
+        }
+        let is_own = is_own_hint || artist_wave_match_score(artist_trimmed, &tr.artist) >= 0.72;
+        if is_own {
+            own_list.push((plays, tr));
+        } else {
+            other_list.push((plays, tr));
+        }
+    };
+
+    // 1. Поиск треков артиста на SoundCloud
+    let mut candidate_seeds: Vec<(u64, String)> = Vec::new();
+    if let Some(val) = sc_api_get_json(
+        "https://api-v2.soundcloud.com/search/tracks",
+        &[("q", artist_trimmed), ("limit", "25")],
+        6,
+    ) {
+        if let Some(arr) = val.get("collection").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some((parsed, raw_title, uploader)) = parse_sc_sound_value(item, "SoundCloud") else {
+                    continue;
+                };
+                let matches_artist = artist_wave_match_score(artist_trimmed, &parsed.artist) >= 0.72
+                    || artist_wave_match_score(artist_trimmed, &uploader) >= 0.72
+                    || text_contains_artist_whole_words(artist_trimmed, &raw_title) >= 0.85;
+                if !matches_artist {
+                    continue;
+                }
+                if parsed.sc_playable
+                    && parsed.duration_seconds >= 55
+                    && parsed.duration_seconds <= 540
+                    && !has_unwanted_wave_variant(&parsed.title, true, true)
+                    && !sc_item_is_remix_by_tags(item)
+                {
+                    let plays = item.get("playback_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if plays >= 300 {
+                        if let Some(sc_id) = parsed.sc_id.as_ref() {
+                            candidate_seeds.push((plays, sc_id.clone()));
+                        }
+                    }
+                }
+                push_sc_artist_item(item, true, &mut own_tracks, &mut other_tracks, &mut seen_keys);
+            }
+        }
+    }
+
+    // Берём до 3 самых прослушиваемых playable track IDs артиста (+ queue_track_id, если задан)
+    candidate_seeds.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut artist_seeds_added = 0usize;
+    for (_, sid) in candidate_seeds {
+        if artist_seeds_added >= 3 {
+            break;
+        }
+        if !seed_track_ids.contains(&sid) {
+            seed_track_ids.push(sid);
+            artist_seeds_added += 1;
+        }
+    }
+
+    // 2. Разворачиваем `/tracks/{id}/related?limit=20` параллельно по всем найденным seed IDs!
+    if !seed_track_ids.is_empty() {
+        let rel_batches: Vec<Option<Value>> = std::thread::scope(|s| {
+            let handles: Vec<_> = seed_track_ids
+                .iter()
+                .take(4)
+                .map(|sid| {
+                    let url = format!("https://api-v2.soundcloud.com/tracks/{}/related", sid);
+                    s.spawn(move || sc_api_get_json(&url, &[("limit", "20")], 5))
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for val_opt in rel_batches {
+            if let Some(val) = val_opt {
+                if let Some(arr) = val.get("collection").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        push_sc_artist_item(item, false, &mut own_tracks, &mut other_tracks, &mut seen_keys);
+                    }
+                }
+            }
+        }
+    }
+
+    if own_tracks.is_empty() && other_tracks.is_empty() {
+        return Err(format!(
+            "SoundCloud не нашёл треков для волны по артисту «{}»",
+            artist_trimmed
+        ));
+    }
+
+    own_tracks.sort_by(|a, b| b.0.cmp(&a.0));
+    other_tracks.sort_by(|a, b| b.0.cmp(&a.0));
+    other_tracks.truncate(32);
+
+    let own_vec: Vec<TrackItem> = own_tracks.into_iter().map(|(_, t)| t).collect();
+    let other_vec: Vec<TrackItem> = other_tracks.into_iter().map(|(_, t)| t).collect();
+    Ok(weave_artist_wave(own_vec, other_vec, 22, tick))
 }
 
 /// Вплетает избранные треки пользователя в поток «Моей волны» по алгоритму Яндекс Музыки:
@@ -6277,18 +7578,17 @@ pub fn blend_favorites_into_wave(
     let lang_low = language.unwrap_or("").trim().to_lowercase();
     let prefer_familiar = char_low.contains("любим");
     let has_targeted_style = genre.is_some() || mood.is_some() || activity.is_some();
-    let is_eng = lang_low.contains("англ")
-        || lang_low.contains("иностр")
-        || lang_low == "english"
-        || lang_low == "en";
-    // При «Английский» (если не выбрано «Любимое») не вплетаем непроверенные избранные из SQLite,
-    // т.к. там много русскоязычного рэпа с латинскими названиями (ICEGERGERT - Hoodtrapstar и т.п.) без жанра ЯМ!
+    let is_eng = lang_low.contains("англ") || lang_low == "english" || lang_low == "en";
+    let is_foreign = lang_low.contains("иностр") || lang_low == "foreign";
+    // При активном жанре/настроении/занятии (или «Незнакомое»/«Новинки»/«Без слов»/иностранный без «Любимое»)
+    // НЕ вплетаем неразмеченные избранные из SQLite, чтобы они не загрязняли целевую волну!
     let skip_favorites = char_low.contains("незнак")
         || char_low.contains("новин")
         || lang_low.contains("без слов")
         || lang_low.contains("инструм")
         || lang_low == "instrumental"
-        || (is_eng && !prefer_familiar);
+        || has_targeted_style
+        || ((is_eng || is_foreign) && !prefer_familiar);
     if skip_favorites {
         return wave;
     }
@@ -6336,11 +7636,10 @@ pub fn blend_favorites_into_wave(
 
     let (stride, max_favs) = if prefer_familiar {
         (2usize, 10usize)
-    } else if has_targeted_style {
-        (8usize, 2usize)
     } else {
         (4usize, 5usize)
     };
+    let target_len = wave.len().max(26);
     let mut fav_iter = usable_favs.into_iter().take(max_favs);
     let mut out: Vec<TrackItem> = Vec::with_capacity(wave.len() + max_favs);
 
@@ -6353,7 +7652,411 @@ pub fn blend_favorites_into_wave(
         }
     }
 
-    // НЕ вызываем повторно diversify_wave_list, чтобы сохранить ритм вплетения и сортировку «Популярное»
-    out.truncate(24);
+    // НЕ вызываем повторно diversify_wave_list и НЕ обрезаем ниже wave.len().max(26),
+    // чтобы не отсекать вплетённые треки из общего режима "all"!
+    out.truncate(target_len);
     out
+}
+
+#[cfg(test)]
+mod wave_importer_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_track(id: &str, artist: &str, title: &str) -> TrackItem {
+        TrackItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: "Test Album".to_string(),
+            duration_seconds: 180,
+            source_type: "deezer".to_string(),
+            audio_url: format!("dz://track/{}", id),
+            cover_url: None,
+            is_favorite: false,
+            favorited_at: None,
+            artist_id: None,
+            origin_source: Some("spotify".to_string()),
+            is_explicit: false,
+        }
+    }
+
+    #[test]
+    fn test_deezer_genre_id_for_wave_all_genres() {
+        assert_eq!(deezer_genre_id_for_wave(Some("R'n'B")), Some(165));
+        assert_eq!(deezer_genre_id_for_wave(Some("rnb")), Some(165));
+        assert_eq!(deezer_genre_id_for_wave(Some("РнБ")), Some(165));
+        assert_eq!(deezer_genre_id_for_wave(Some("Соул")), Some(165));
+        assert_eq!(deezer_genre_id_for_wave(Some("Джаз")), Some(129));
+        assert_eq!(deezer_genre_id_for_wave(Some("Jazz")), Some(129));
+        assert_eq!(deezer_genre_id_for_wave(Some("Бибоп")), Some(129));
+        assert_eq!(deezer_genre_id_for_wave(Some("Bebop")), Some(129));
+        assert_eq!(deezer_genre_id_for_wave(Some("Поп")), Some(132));
+        assert_eq!(deezer_genre_id_for_wave(Some("Pop")), Some(132));
+        assert_eq!(deezer_genre_id_for_wave(Some("Акустика")), Some(466));
+        assert_eq!(deezer_genre_id_for_wave(Some("Acoustic")), Some(466));
+        assert_eq!(deezer_genre_id_for_wave(Some("Фолк")), Some(466));
+        assert_eq!(deezer_genre_id_for_wave(Some("Фонк")), Some(116));
+        assert_eq!(deezer_genre_id_for_wave(Some("Phonk")), Some(116));
+        assert_eq!(deezer_genre_id_for_wave(Some("Биг-бит")), Some(106));
+        assert_eq!(deezer_genre_id_for_wave(Some("Big-beat")), Some(106));
+        assert_eq!(deezer_genre_id_for_wave(Some("Битпоп")), Some(106));
+        assert_eq!(deezer_genre_id_for_wave(Some("Bitpop")), Some(106));
+        assert_eq!(deezer_genre_id_for_wave(Some("Синтвейв")), Some(106));
+        assert_eq!(deezer_genre_id_for_wave(Some("Ночной вайб")), Some(106));
+        assert_eq!(deezer_genre_id_for_wave(Some("Synthwave")), Some(106));
+        assert_eq!(deezer_genre_id_for_wave(Some("Метал")), Some(464));
+        assert_eq!(deezer_genre_id_for_wave(Some("Metal")), Some(464));
+        assert_eq!(deezer_genre_id_for_wave(Some("Классика")), Some(98));
+        assert_eq!(deezer_genre_id_for_wave(Some("Classical")), Some(98));
+        assert_eq!(deezer_genre_id_for_wave(Some("Рок")), Some(152));
+        assert_eq!(deezer_genre_id_for_wave(Some("Хип-хоп")), Some(116));
+        assert_eq!(deezer_genre_id_for_wave(Some("Электроника")), Some(106));
+        assert_eq!(deezer_genre_id_for_wave(Some("Инди")), Some(85));
+        assert_eq!(deezer_genre_id_for_wave(Some("Лоу-фай")), None);
+        assert_eq!(deezer_genre_id_for_wave(None), None);
+    }
+
+    #[test]
+    fn test_build_wave_playlist_queries_all_genres_and_catchall() {
+        let genres = [
+            "R'n'B",
+            "Джаз",
+            "Поп",
+            "Фонк",
+            "Биг-бит",
+            "Бибоп",
+            "Битпоп",
+            "Синтвейв",
+            "Ночной вайб",
+            "Метал",
+            "Классика",
+            "Шансон",
+            "Рок",
+            "Хип-хоп",
+            "Электроника",
+            "Инди",
+            "Лоу-фай",
+            "Акустика",
+            "Босса-нова", // catch-all unknown genre
+        ];
+        for g in genres {
+            let q_default = build_wave_playlist_queries(None, None, None, Some(g), None);
+            assert!(!q_default.is_empty(), "empty queries for genre {}", g);
+            assert!(
+                !q_default.iter().any(|(q, _)| q.eq_ignore_ascii_case("top hits")),
+                "genre {} fell through to 'top hits': {:?}",
+                g,
+                q_default
+            );
+
+            let q_rus = build_wave_playlist_queries(None, None, None, Some(g), Some("Русский"));
+            assert!(!q_rus.is_empty(), "empty ru queries for genre {}", g);
+            assert!(
+                !q_rus.iter().any(|(q, _)| q.eq_ignore_ascii_case("русские хиты")),
+                "ru genre {} fell through to generic hits: {:?}",
+                g,
+                q_rus
+            );
+
+            let q_inst = build_wave_playlist_queries(None, None, None, Some(g), Some("Без слов"));
+            assert!(
+                q_inst.len() >= 2,
+                "instrumental genre {} missing dedicated query: {:?}",
+                g,
+                q_inst
+            );
+            assert!(
+                !q_inst[0].0.eq_ignore_ascii_case("lofi instrumental beats")
+                    || g == "Лоу-фай",
+                "instrumental genre {} fell through to generic lofi: {:?}",
+                g,
+                q_inst
+            );
+        }
+    }
+
+    #[test]
+    fn test_focus_russian_no_english_leak_and_road_no_contradiction() {
+        let q_focus_ru = build_wave_playlist_queries(None, Some("Для фокуса"), None, None, Some("Русский"));
+        assert!(!q_focus_ru.is_empty());
+        for (q, _) in &q_focus_ru {
+            assert!(
+                !q.to_lowercase().contains("deep focus") && !q.to_lowercase().contains("lofi"),
+                "Russian focus leaked English lofi query: {:?}",
+                q_focus_ru
+            );
+        }
+
+        let q_road_ru = build_wave_playlist_queries(None, Some("В дорогу"), None, None, Some("Русский"));
+        assert!(!q_road_ru.is_empty());
+        for (q, _) in &q_road_ru {
+            assert!(
+                !q.to_lowercase().contains("музыка в машину"),
+                "Russian road query contains SC-rejected 'музыка в машину': {:?}",
+                q_road_ru
+            );
+        }
+
+        let q_energetic_ru = build_wave_playlist_queries(Some("Бодрое"), None, None, None, Some("Русский"));
+        for (q, _) in &q_energetic_ru {
+            assert!(
+                !q.to_lowercase().contains("рэп"),
+                "Russian energetic has rap bias: {:?}",
+                q_energetic_ru
+            );
+        }
+
+        let q_sad_ru = build_wave_playlist_queries(Some("Грустное"), None, None, None, Some("Русский"));
+        for (q, _) in &q_sad_ru {
+            assert!(
+                !q.to_lowercase().contains("рэп"),
+                "Russian sad has rap bias: {:?}",
+                q_sad_ru
+            );
+        }
+
+        let q_unfam = build_wave_playlist_queries(None, None, Some("Незнакомое"), None, None);
+        assert!(
+            q_unfam.iter().any(|(q, _)| q.contains("underground") || q.contains("hidden gems")),
+            "Unfamiliar missing discovery queries: {:?}",
+            q_unfam
+        );
+    }
+
+    #[test]
+    fn test_combined_queries_concise() {
+        let q = build_wave_playlist_queries(
+            Some("Грустное"),
+            Some("В дорогу"),
+            None,
+            Some("Рок"),
+            Some("Английский"),
+        );
+        assert!(!q.is_empty());
+        assert!(
+            q[0].0.split_whitespace().count() <= 3,
+            "combined query too long: '{}'",
+            q[0].0
+        );
+    }
+
+    #[test]
+    fn test_language_filters_russian_english_foreign_instrumental() {
+        // Русский
+        assert!(matches_wave_language_filter("Привет", "Макс Корж", Some("Русский"), false));
+        assert!(matches_wave_language_filter("Hoodtrapstar", "ICEGERGERT", Some("Русский"), false));
+        assert!(!matches_wave_language_filter("Blinding Lights", "The Weeknd", Some("Русский"), false));
+
+        // Английский (строгий)
+        assert!(matches_wave_language_filter("Blinding Lights", "The Weeknd", Some("Английский"), false));
+        assert!(!matches_wave_language_filter("Привет", "Макс Корж", Some("Английский"), false));
+        assert!(!matches_wave_language_filter("Hoodtrapstar", "ICEGERGERT", Some("Английский"), false));
+        assert!(!matches_wave_language_filter("Dernière danse", "Indila", Some("Английский"), false));
+        assert!(!matches_wave_language_filter("夜に駆ける", "YOASOBI", Some("Английский"), false));
+
+        // Иностранный (отсекает ТОЛЬКО русские/СНГ и кириллицу, пропускает французский/испанский/японский/английский!)
+        assert!(matches_wave_language_filter("Blinding Lights", "The Weeknd", Some("Иностранный"), false));
+        assert!(matches_wave_language_filter("Dernière danse", "Indila", Some("Иностранный"), false));
+        assert!(matches_wave_language_filter("Despacito", "Luis Fonsi", Some("Иностранный"), false));
+        assert!(matches_wave_language_filter("夜に駆ける", "YOASOBI", Some("Иностранный"), false));
+        assert!(!matches_wave_language_filter("Привет", "Макс Корж", Some("Иностранный"), false));
+        assert!(!matches_wave_language_filter("Hoodtrapstar", "ICEGERGERT", Some("Иностранный"), false));
+
+        // Без слов
+        assert!(matches_wave_language_filter("Rainy Lofi Beats", "ChilledCow", Some("Без слов"), false));
+        assert!(!matches_wave_language_filter("Track (feat. Drake)", "Artist", Some("Без слов"), true));
+        assert!(playlist_title_is_instrumental_valid("Lofi Beats to Study to"));
+        assert!(playlist_title_is_instrumental_valid("Sad Piano Instrumental"));
+        assert!(!playlist_title_is_instrumental_valid("Top Acoustic Songs 2025"));
+        assert!(!playlist_title_is_instrumental_valid("Chill Lofi Vocal Hits"));
+        assert!(!playlist_title_is_instrumental_valid("Лучшие русские песни"));
+        assert!(!playlist_title_is_instrumental_valid("Sing Along Piano"));
+
+        // ISRC non-CIS vs CIS
+        assert!(isrc_is_clearly_non_cis_country("USUG12000123"));
+        assert!(isrc_is_clearly_non_cis_country("GBUM71505904"));
+        assert!(isrc_is_clearly_non_cis_country("FRUM72000011"));
+        assert!(!isrc_is_clearly_non_cis_country("RUA1D2200001"));
+        assert!(!isrc_is_clearly_non_cis_country("KZA112300005"));
+    }
+
+    #[test]
+    fn test_playlist_is_genuinely_russian_inspects_entire_slice() {
+        // 24 русских + 26 английских = 48% кириллицы (< 75%), старый .take(24) ошибочно давал true!
+        let mut items: Vec<Value> = Vec::new();
+        for i in 0..24 {
+            items.push(json!({"title": format!("Песня {}", i), "artist": {"name": "Артист"}}));
+        }
+        for i in 0..26 {
+            items.push(json!({"title": format!("English Song {}", i), "artist": {"name": "Artist"}}));
+        }
+        assert!(!playlist_is_genuinely_russian(&items));
+    }
+
+    #[test]
+    fn test_sc_item_metadata_and_remix_tags() {
+        // ISRC check
+        assert!(sc_item_fails_english_metadata(&json!({
+            "publisher_metadata": {"isrc": "RUA1D2200001"}
+        })));
+        assert!(sc_item_fails_english_metadata(&json!({
+            "publisher_metadata": {"isrc": "FRUM72000011"}
+        })));
+        // Foreign allows French ISRC, blocks Russian ISRC
+        assert!(!sc_item_fails_foreign_metadata(&json!({
+            "publisher_metadata": {"isrc": "FRUM72000011"}
+        })));
+        assert!(sc_item_fails_foreign_metadata(&json!({
+            "publisher_metadata": {"isrc": "RUA1D2200001"}
+        })));
+        // Uploader check (Cyrillic & Russian Latin artist)
+        assert!(sc_item_fails_english_metadata(&json!({
+            "user": {"username": "Макс Корж"}
+        })));
+        assert!(sc_item_fails_english_metadata(&json!({
+            "user": {"username": "ICEGERGERT"}
+        })));
+        // Non-English script in tags
+        assert!(sc_item_fails_english_metadata(&json!({
+            "tag_list": "日本の音楽 jpop"
+        })));
+
+        // Remix tags with punctuation
+        assert!(sc_item_is_remix_by_tags(&json!({"tag_list": "\"sped up\" pop"})));
+        assert!(sc_item_is_remix_by_tags(&json!({"tag_list": "#remix electronic"})));
+        assert!(sc_item_is_remix_by_tags(&json!({"tag_list": "(slowed) reverb"})));
+        assert!(sc_item_is_remix_by_tags(&json!({"tag_list": "[nightcore],edm"})));
+        assert!(sc_item_is_remix_by_tags(&json!({"tag_list": "house/bootleg"})));
+        assert!(sc_item_is_remix_by_tags(&json!({"genre": "Mashup"})));
+        assert!(!sc_item_is_remix_by_tags(&json!({"tag_list": "indie rock alternative", "genre": "Rock"})));
+    }
+
+    #[test]
+    fn test_has_unwanted_wave_variant() {
+        // Разрешённые названия
+        assert!(!has_unwanted_wave_variant("Live Forever", false, false));
+        assert!(!has_unwanted_wave_variant("Under Cover of Darkness", false, false));
+        assert!(!has_unwanted_wave_variant("Blinding Lights (Radio Edit)", false, false));
+        assert!(!has_unwanted_wave_variant("Blinding Lights - Radio Edit", false, false));
+        assert!(!has_unwanted_wave_variant("Edit Your Mind", false, false));
+
+        // Запрещённые варианты в скобках или после " - "
+        assert!(has_unwanted_wave_variant("Wonderwall (Live)", false, false));
+        assert!(has_unwanted_wave_variant("Wonderwall [Live at Wembley]", false, false));
+        assert!(has_unwanted_wave_variant("Wonderwall - Live", false, false));
+        assert!(has_unwanted_wave_variant("Creep (Piano Cover)", false, false));
+        assert!(has_unwanted_wave_variant("Creep - Acoustic Cover", false, true));
+        assert!(has_unwanted_wave_variant("Track (TikTok Edit)", false, false));
+        assert!(has_unwanted_wave_variant("Track - Club Edit", false, false));
+        assert!(has_unwanted_wave_variant("Track (Slowed + Reverb)", false, false));
+        assert!(has_unwanted_wave_variant("Track (Remix)", false, false));
+
+        // Instrumental / Acoustic flags
+        assert!(has_unwanted_wave_variant("Track (Instrumental)", false, false));
+        assert!(!has_unwanted_wave_variant("Track (Instrumental)", true, false));
+        assert!(has_unwanted_wave_variant("Track (Acoustic)", false, false));
+        assert!(!has_unwanted_wave_variant("Track (Acoustic)", false, true));
+    }
+
+    #[test]
+    fn test_ai_detection_and_dz_year_and_multi_artist_split() {
+        // Compound AI usernames & publisher_metadata/artist
+        assert!(is_ai_sc_track_json(&json!({"user": {"username": "SunoBeats99"}})));
+        assert!(is_ai_sc_track_json(&json!({"user": {"username": "MyUdioTracks"}})));
+        assert!(is_ai_sc_track_json(&json!({"user": {"username": "aimusic_official"}})));
+        assert!(is_ai_sc_track_json(&json!({"user": {"username": "aigenerated_lofi"}})));
+        assert!(is_ai_sc_track_json(&json!({
+            "user": {"username": "uploader123"},
+            "publisher_metadata": {"artist": "The Velvet Sundown"}
+        })));
+        // Benign usernames containing "udio" inside normal words
+        assert!(!is_ai_sc_track_json(&json!({"user": {"username": "AudioSlave"}})));
+        assert!(!is_ai_sc_track_json(&json!({"user": {"username": "StudioOne"}})));
+        assert!(!is_ai_sc_track_json(&json!({"user": {"username": "Claudio"}})));
+
+        // extract_dz_track_year with time_add fallback
+        assert_eq!(extract_dz_track_year(&json!({"time_add": 1767225600u64})), Some(2026));
+        assert_eq!(extract_dz_track_year(&json!({"release_date": "2024-05-10"})), Some(2024));
+        assert_eq!(extract_dz_track_year(&json!({"isrc": "USUG12500001"})), Some(2025));
+
+        // Multi-artist splitting for "Незнакомое"
+        let parts = extract_all_artist_keys("Miyagi & Andy Panda feat. TumaniYO x Скриптонит; Kasta");
+        assert!(parts.contains(&"miyagi".to_string()));
+        assert!(parts.contains(&"andy panda".to_string()));
+        assert!(parts.contains(&"tumaniyo".to_string()));
+        assert!(parts.contains(&"скриптонит".to_string()));
+        assert!(parts.contains(&"kasta".to_string()));
+
+        // Artist translit matching for dedicated artist wave
+        assert!(artist_wave_match_score("Скриптонит", "Scriptonite") >= 0.72);
+        assert!(artist_wave_match_score("Макс Корж", "Max Korzh") >= 0.72);
+    }
+
+    #[test]
+    fn test_blend_favorites_skips_targeted_waves_and_preserves_length() {
+        let wave: Vec<TrackItem> = (0..30)
+            .map(|i| make_track(&format!("w{}", i), &format!("WaveArt{}", i), &format!("WaveTrack{}", i)))
+            .collect();
+        let favs: Vec<TrackItem> = (0..6)
+            .map(|i| make_track(&format!("f{}", i), &format!("FavArt{}", i), &format!("FavTrack{}", i)))
+            .collect();
+        let excl = HashSet::new();
+
+        // Targeted genre / mood / activity -> MUST NOT inject favorites!
+        let res_genre = blend_favorites_into_wave(
+            wave.clone(),
+            favs.clone(),
+            None,
+            None,
+            None,
+            Some("Джаз"),
+            None,
+            &excl,
+        );
+        assert_eq!(res_genre.len(), 30);
+        assert!(!res_genre.iter().any(|t| t.id.starts_with('f')));
+
+        let res_mood = blend_favorites_into_wave(
+            wave.clone(),
+            favs.clone(),
+            Some("Грустное"),
+            None,
+            None,
+            None,
+            None,
+            &excl,
+        );
+        assert!(!res_mood.iter().any(|t| t.id.starts_with('f')));
+
+        let res_act = blend_favorites_into_wave(
+            wave.clone(),
+            favs.clone(),
+            None,
+            Some("Для фокуса"),
+            None,
+            None,
+            None,
+            &excl,
+        );
+        assert!(!res_act.iter().any(|t| t.id.starts_with('f')));
+
+        // Untargeted wave -> blends favorites AND does NOT truncate below wave.len().max(26) (30)!
+        let res_all = blend_favorites_into_wave(
+            wave,
+            favs,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &excl,
+        );
+        assert!(res_all.iter().any(|t| t.id.starts_with('f')));
+        assert!(
+            res_all.len() >= 30,
+            "blend_favorites_into_wave truncated wave below wave.len().max(26): len={}",
+            res_all.len()
+        );
+    }
 }

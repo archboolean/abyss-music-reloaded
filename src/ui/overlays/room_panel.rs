@@ -111,10 +111,15 @@ fn anim_bool_60fps(ui: &Ui, id: Id, value: bool) -> f32 {
 fn draw_room_switch(ui: &mut Ui, id: Id, on: bool, colors: &AbyssColors) -> bool {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::click());
     let t = anim_bool_60fps(ui, id, on);
+    let off_col = if colors.is_light {
+        Color32::from_rgba_unmultiplied(15, 17, 24, 46)
+    } else {
+        Color32::from_rgb(52, 52, 60)
+    };
     ui.painter().rect_filled(
         r,
         CornerRadius::same(11),
-        blend(Color32::from_rgb(52, 52, 60), colors.accent, t),
+        blend(off_col, colors.accent, t),
     );
     let knob_x = r.left() + 11.0 + t * (r.width() - 22.0);
     ui.painter()
@@ -288,24 +293,6 @@ pub fn show_room_panel(
     let screen = ctx.screen_rect();
     let top_y = screen.top() + 34.0;
     let backdrop_size = Vec2::new(screen.width(), (screen.height() - 34.0).max(100.0));
-    egui::Area::new(Id::new("room_backdrop"))
-        .order(egui::Order::Foreground)
-        .constrain(false)
-        .fade_in(false)
-        .default_size(backdrop_size)
-        .fixed_pos(Pos2::new(screen.left(), top_y))
-        .show(ctx, |ui| {
-            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
-            ui.painter().rect_filled(
-                bg_r,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, (120.0 * anim).round() as u8),
-            );
-            if bg_resp.clicked() {
-                state.close_all_overlays();
-            }
-        });
-
     let panel_w = 384.0_f32.min((screen.width() - 24.0).max(280.0));
     let bottom_clearance = if screen.width() <= 900.0 { 132.0 } else { 102.0 };
     let x = screen.right() + 18.0 - (panel_w + 32.0) * anim;
@@ -324,19 +311,32 @@ pub fn show_room_panel(
         .data_mut(|d| d.get_temp::<SetupUiState>(setup_id))
         .unwrap_or_default();
 
-    egui::Area::new(Id::new("abyss_room_panel"))
+    egui::Area::new(Id::new("abyss_room_overlay"))
         .order(egui::Order::Foreground)
         .constrain(false)
         .fade_in(false)
-        .default_size(panel_rect.size())
-        .fixed_pos(panel_rect.min)
+        .default_size(backdrop_size)
+        .fixed_pos(Pos2::new(screen.left(), top_y))
         .show(ctx, |ui| {
-            // Single unified opacity pass (with fade_in(false)) so glass & content never double-fade
-            ui.multiply_opacity(anim);
-            let (card_r, _) = ui.allocate_exact_size(panel_rect.size(), Sense::click());
+            let (bg_r, bg_resp) = ui.allocate_exact_size(backdrop_size, Sense::click());
+            let dim_a = if colors.is_light { 78.0 } else { 120.0 };
+            ui.painter().rect_filled(
+                bg_r,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(10, 12, 18, (dim_a * anim).round() as u8),
+            );
+
+            let card_r = panel_rect;
+            let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_r));
+            card_ui.multiply_opacity(anim);
+            card_ui.painter().rect_filled(
+                card_r.translate(Vec2::new(0.0, 8.0)).expand(2.0),
+                RadiusToken::Lg.corner(),
+                Color32::from_rgba_unmultiplied(0, 0, 0, if colors.is_light { 24 } else { 96 }),
+            );
             let base_border = BorderKind::Subtle.color(colors, 0.0);
             paint_glass_surface(
-                ui.painter(),
+                card_ui.painter(),
                 card_r,
                 shaders,
                 RadiusToken::Lg.px(),
@@ -347,7 +347,7 @@ pub fn show_room_panel(
                 0.0,
             );
 
-            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(20.0)));
+            let mut inner = card_ui.new_child(egui::UiBuilder::new().max_rect(card_r.shrink(20.0)));
 
             if let Some(snap) = state.room_snapshot.clone() {
                 // ── ACTIVE ROOM HEADER ───────────────────────────────────────
@@ -1278,6 +1278,14 @@ pub fn show_room_panel(
                             }
                         }
                     });
+            }
+
+            if bg_resp.clicked() {
+                if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                    if !card_r.contains(pos) {
+                        state.close_all_overlays();
+                    }
+                }
             }
         });
 

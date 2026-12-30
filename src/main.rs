@@ -171,8 +171,9 @@ fn main() {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Abyss Music Reloaded")
-        .with_inner_size([1160.0, 740.0])
-        .with_min_inner_size([420.0, 460.0])
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([460.0, 500.0])
+        .with_resizable(true)
         .with_decorations(false)
         .with_transparent(false);
 
@@ -184,6 +185,7 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport,
         vsync: true,
+        persist_window: false,
         ..Default::default()
     };
 

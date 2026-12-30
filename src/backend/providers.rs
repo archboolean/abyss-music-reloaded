@@ -529,8 +529,10 @@ fn resolve_wave_station(genre: Option<&str>, language: Option<&str>) -> &'static
         || lang_low.contains("иностр")
         || lang_low == "english"
         || lang_low == "en";
-    match genre.map(|g| g.trim()) {
-        Some("Хип-хоп") => {
+    let genre_low = genre.map(|g| g.trim().to_lowercase());
+    match genre_low.as_deref() {
+        Some("хип-хоп") | Some("хип хоп") | Some("рэп") | Some("hip-hop") | Some("hip hop")
+        | Some("rap") => {
             if is_rus {
                 "genre:rusrap"
             } else if is_eng {
@@ -539,19 +541,274 @@ fn resolve_wave_station(genre: Option<&str>, language: Option<&str>) -> &'static
                 "genre:rap"
             }
         }
-        Some("Рок") => {
+        Some("рок") | Some("rock") => {
             if is_rus {
                 "genre:rusrock"
-            } else {
+            } else if is_eng {
                 "genre:rock"
+            } else {
+                "genre:allrock"
             }
         }
-        Some("Электроника") => "genre:electronics",
-        Some("Инди") => "genre:indie",
-        Some("Лоу-фай") => "genre:lounge",
-        Some("Акустика") => "genre:folk",
+        Some("электроника") | Some("electronic") | Some("electronics") => "genre:electronics",
+        Some("инди") | Some("indie") => {
+            if is_rus {
+                "genre:local-indie"
+            } else {
+                "genre:indie"
+            }
+        }
+        Some("лоу-фай") | Some("лоу фай") | Some("lofi") | Some("lo-fi") => {
+            "micro-genre:lofi-hip-hop"
+        }
+        Some("акустика") | Some("acoustic") => "micro-genre:acoustic",
+        Some("поп") | Some("pop") => {
+            if is_rus {
+                "genre:ruspop"
+            } else {
+                "genre:pop"
+            }
+        }
+        Some("r'n'b") | Some("r&b") | Some("rnb") | Some("рнб") => "genre:rnb",
+        Some("джаз") | Some("jazz") => "genre:jazz",
+        Some("фонк") | Some("phonk") => "genre:phonkgenre",
+        Some("бибоп") | Some("bebop") => "genre:bebopgenre",
+        Some("биг-бит") | Some("биг бит") | Some("big-beat") | Some("big beat") => {
+            "micro-genre:big-beat"
+        }
+        Some("битпоп") | Some("bitpop") => "micro-genre:bitpop",
+        Some("синтвейв") | Some("ночной вайб") | Some("synthwave") => "micro-genre:synthwave",
+        Some("метал") | Some("металл") | Some("metal") => "genre:metal",
+        Some("классика") | Some("classical") => "genre:classicalmusic",
+        Some("шансон") | Some("shanson") | Some("chanson") => "genre:shanson",
         _ => "user:onyourwave",
     }
+}
+
+fn resolve_wave_primary_station(
+    genre: Option<&str>,
+    mood: Option<&str>,
+    activity: Option<&str>,
+    language: Option<&str>,
+) -> &'static str {
+    let genre_clean = genre.map(str::trim).filter(|s| !s.is_empty());
+    if genre_clean.is_some() {
+        return resolve_wave_station(genre_clean, language);
+    }
+
+    let activity_clean = activity.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(act) = activity_clean {
+        match act {
+            "Для фокуса" => return "activity:study-background",
+            "Для кода" => return "activity:work-background",
+            "В дорогу" => return "activity:road-trip",
+            "Тренировка" => return "activity:workout",
+            "Вечерний чилл" => return "mood:relaxed",
+            "Ночью" => return "activity:fall-asleep",
+            _ => {}
+        }
+    }
+
+    let mood_clean = mood.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(m) = mood_clean {
+        match m {
+            "Мрачное" => return "mood:dark",
+            "Романтичное" => return "activity:beloved",
+            "Бодрое" => return "mood:energetic",
+            "Весёлое" => return "mood:happy",
+            "Спокойное" => return "mood:calm",
+            "Грустное" => return "mood:sad",
+            _ => {}
+        }
+    }
+
+    "user:onyourwave"
+}
+
+fn fallback_wave_stations(
+    primary: &str,
+    genre: Option<&str>,
+    language: Option<&str>,
+) -> Vec<&'static str> {
+    let lang_low = language.unwrap_or("").trim().to_lowercase();
+    let is_eng = lang_low.contains("англ")
+        || lang_low.contains("иностр")
+        || lang_low == "english"
+        || lang_low == "en";
+    let is_instrumental = lang_low.contains("без слов")
+        || lang_low.contains("инструм")
+        || lang_low == "instrumental";
+
+    let mut out: Vec<&'static str> = Vec::new();
+    let mut push_unique = |st: &'static str| {
+        if st != primary && !out.contains(&st) {
+            out.push(st);
+        }
+    };
+
+    match primary {
+        "micro-genre:lofi-hip-hop" => {
+            push_unique("genre:lounge");
+            push_unique("user:onyourwave");
+        }
+        "micro-genre:acoustic" => {
+            push_unique("genre:folkgenre");
+            push_unique("user:onyourwave");
+        }
+        "genre:phonkgenre" => {
+            push_unique("genre:rap");
+            push_unique("user:onyourwave");
+        }
+        "genre:bebopgenre" => {
+            push_unique("genre:jazz");
+            push_unique("user:onyourwave");
+        }
+        "micro-genre:big-beat" | "micro-genre:bitpop" | "micro-genre:synthwave" => {
+            push_unique("genre:electronics");
+            push_unique("user:onyourwave");
+        }
+        "genre:local-indie" => {
+            push_unique("genre:indie");
+            push_unique("user:onyourwave");
+        }
+        "genre:ruspop" => {
+            push_unique("genre:pop");
+            push_unique("user:onyourwave");
+        }
+        "genre:rusrap" | "genre:foreignrap" => {
+            push_unique("genre:rap");
+            push_unique("user:onyourwave");
+        }
+        "genre:rusrock" | "genre:rock" => {
+            push_unique("genre:allrock");
+            push_unique("user:onyourwave");
+        }
+        "activity:road-trip" => {
+            push_unique("activity:driving");
+            push_unique("user:onyourwave");
+        }
+        "user:onyourwave" => {
+            if is_instrumental {
+                push_unique("genre:lounge");
+            } else if is_eng && genre.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+                push_unique("genre:pop");
+            }
+        }
+        _ => {
+            if let Some(g) = genre.map(str::trim).filter(|s| !s.is_empty()) {
+                let neutral_genre_station = resolve_wave_station(Some(g), None);
+                if neutral_genre_station != "user:onyourwave" {
+                    push_unique(neutral_genre_station);
+                }
+            }
+            push_unique("user:onyourwave");
+        }
+    }
+
+    if is_instrumental && primary != "genre:lounge" && !out.contains(&"genre:lounge") {
+        if let Some(pos) = out.iter().position(|&s| s == "user:onyourwave") {
+            out.insert(pos, "genre:lounge");
+        } else {
+            out.push("genre:lounge");
+        }
+    }
+
+    out
+}
+
+fn resolve_settings2_language(language: Option<&str>) -> &'static str {
+    let lang_low = language.unwrap_or("").trim().to_lowercase();
+    let is_rus = lang_low.contains("рус") || lang_low == "russian" || lang_low == "ru";
+    let is_eng = lang_low.contains("англ")
+        || lang_low.contains("иностр")
+        || lang_low == "english"
+        || lang_low == "en";
+    let is_instrumental = lang_low.contains("без слов")
+        || lang_low.contains("инструм")
+        || lang_low == "instrumental";
+
+    if is_rus {
+        "russian"
+    } else if is_eng {
+        "not-russian"
+    } else if is_instrumental {
+        "without-words"
+    } else {
+        "any"
+    }
+}
+
+fn levenshtein_chars(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.is_empty() {
+        return b_chars.len();
+    }
+    if b_chars.is_empty() {
+        return a_chars.len();
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+/// Проверяет нормализованное/транслитерированное сходство имён артистов,
+/// чтобы `nocorrect=false` от Яндекса не подменял неизвестного артиста случайным чужим.
+fn artist_names_similar(a: &str, b: &str) -> bool {
+    if names_match_ci(a, b) {
+        return true;
+    }
+    let ka = translit_cyr_to_lat_key(&normalize_lyrics_match_key(a));
+    let kb = translit_cyr_to_lat_key(&normalize_lyrics_match_key(b));
+    if ka.is_empty() || kb.is_empty() {
+        return false;
+    }
+    if ka == kb {
+        return true;
+    }
+    let ca: String = ka.chars().filter(|c| !c.is_whitespace()).collect();
+    let cb: String = kb.chars().filter(|c| !c.is_whitespace()).collect();
+    if ca.is_empty() || cb.is_empty() {
+        return false;
+    }
+    if ca == cb {
+        return true;
+    }
+    let a_len = ca.chars().count();
+    let b_len = cb.chars().count();
+    let min_len = a_len.min(b_len);
+    let max_len = a_len.max(b_len);
+    if min_len >= 4 && min_len * 10 >= max_len * 6 && (ca.contains(&cb) || cb.contains(&ca)) {
+        return true;
+    }
+    let a_toks: Vec<&str> = ka.split_whitespace().filter(|t| t.len() >= 2).collect();
+    let b_toks: Vec<&str> = kb.split_whitespace().filter(|t| t.len() >= 2).collect();
+    if !a_toks.is_empty() && !b_toks.is_empty() {
+        let shared = a_toks.iter().filter(|t| b_toks.contains(t)).count();
+        let min_toks = a_toks.len().min(b_toks.len());
+        if (shared >= 2 && shared * 2 >= min_toks)
+            || (min_toks == 1 && shared == 1 && a_toks[0].len().min(b_toks[0].len()) >= 4)
+        {
+            return true;
+        }
+    }
+    if min_len >= 4 {
+        let dist = levenshtein_chars(&ca, &cb);
+        if dist * 3 <= max_len {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Default)]
@@ -561,6 +818,7 @@ struct WaveSessionState {
     station_id: String,
     batch_id: Option<String>,
     last_ym_track_id: Option<String>,
+    last_artist_ym_track_id: Option<String>,
     artist_batch_id: Option<String>,
     artist_station_id: Option<String>,
     seen_ids: HashSet<String>,
@@ -582,6 +840,7 @@ impl WaveSessionState {
         self.station_id = "user:onyourwave".to_string();
         self.batch_id = None;
         self.last_ym_track_id = None;
+        self.last_artist_ym_track_id = None;
         self.artist_batch_id = None;
         self.artist_station_id = None;
         // ВАЖНО: НЕ очищаем `seen_ids` / `seen_meta` и `disliked_ids` / `disliked_meta`!
@@ -1828,11 +2087,66 @@ fn ym_raw_fails_english(raw: &Value) -> bool {
     false
 }
 
+fn has_word_bounded_instrumental_beat_marker(low_title: &str) -> bool {
+    if low_title.contains("(beat)") || low_title.contains("[beat]") {
+        return true;
+    }
+    let words: Vec<&str> = low_title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.iter().any(|&w| w == "beats") {
+        return true;
+    }
+    words
+        .windows(2)
+        .any(|pair| pair[0] == "type" && pair[1] == "beat")
+}
+
+fn genre_to_english_search_keyword(genre: &str) -> String {
+    let trimmed = genre.trim();
+    match trimmed.to_lowercase().as_str() {
+        "хип-хоп" | "хип хоп" | "рэп" | "hip-hop" | "hip hop" | "rap" => "hip hop".to_string(),
+        "рок" | "rock" => "rock".to_string(),
+        "поп" | "pop" => "pop".to_string(),
+        "электроника" | "electronic" | "electronics" => "electronic".to_string(),
+        "инди" | "indie" => "indie".to_string(),
+        "лоу-фай" | "лоу фай" | "lofi" | "lo-fi" => "lofi".to_string(),
+        "акустика" | "acoustic" => "acoustic".to_string(),
+        "r'n'b" | "r&b" | "rnb" | "рнб" => "rnb".to_string(),
+        "джаз" | "jazz" => "jazz".to_string(),
+        "фонк" | "phonk" => "phonk".to_string(),
+        "бибоп" | "bebop" => "bebop jazz".to_string(),
+        "биг-бит" | "биг бит" | "big-beat" | "big beat" => "big beat".to_string(),
+        "битпоп" | "bitpop" => "bitpop".to_string(),
+        "синтвейв" | "ночной вайб" | "synthwave" => "synthwave".to_string(),
+        "метал" | "металл" | "metal" => "metal".to_string(),
+        "классика" | "classical" => "classical".to_string(),
+        "шансон" | "shanson" | "chanson" => "chanson".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn build_fresh_releases_search_query(genre: Option<&str>, is_eng: bool, cur_year: u64) -> String {
+    let g_clean = genre.map(str::trim).filter(|s| !s.is_empty());
+    if is_eng {
+        match g_clean {
+            Some(g) => format!("{} new music {}", genre_to_english_search_keyword(g), cur_year),
+            None => format!("new music {}", cur_year),
+        }
+    } else {
+        match g_clean {
+            Some(g) => format!("{} {}", g, cur_year),
+            None => format!("новинки {}", cur_year),
+        }
+    }
+}
+
 fn matches_yandex_wave_language(
     raw: Option<&Value>,
     parsed: &TrackItem,
     language: Option<&str>,
-    prefer_russian_cyrillic: bool,
+    _prefer_russian_cyrillic: bool,
 ) -> bool {
     let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
@@ -1847,7 +2161,7 @@ fn matches_yandex_wave_language(
             || low_title.contains("инструментал")
             || low_title.contains("minus")
             || low_title.contains("минус")
-            || low_title.contains("beat");
+            || has_word_bounded_instrumental_beat_marker(&low_title);
         let vocal_marker = low_title.contains("feat.")
             || low_title.contains("ft.")
             || low_title.contains("при уч.")
@@ -1882,7 +2196,7 @@ fn matches_yandex_wave_language(
         if raw.map(ym_raw_is_russian_genre).unwrap_or(false)
             || crate::importer::is_likely_russian_track(&parsed.title, &parsed.artist)
         {
-            return !prefer_russian_cyrillic;
+            return true;
         }
         return false;
     }
@@ -1891,7 +2205,6 @@ fn matches_yandex_wave_language(
 
 fn fetch_fresh_current_year_releases(
     client: YmClient<'_>,
-    token: &str,
     genre: Option<&str>,
     language: Option<&str>,
 ) -> Vec<TrackItem> {
@@ -1962,27 +2275,35 @@ fn fetch_fresh_current_year_releases(
     }
 
     if fresh.len() < 6 {
-        let search_q = if is_eng {
-            match genre {
-                Some(g) if !g.trim().is_empty() => format!("{} new music {}", g.trim(), cur_year),
-                _ => format!("new music {}", cur_year),
-            }
-        } else {
-            match genre {
-                Some(g) if !g.trim().is_empty() => format!("{} {}", g.trim(), cur_year),
-                _ => format!("новинки {}", cur_year),
-            }
-        };
-        if let Ok(found) = search_yandex(token, &search_q) {
-            for t in found {
-                if hide_ai && crate::importer::is_ai_track_item(&t) {
-                    continue;
-                }
-                if !matches_yandex_wave_language(None, &t, language, false) {
-                    continue;
-                }
-                if !fresh.iter().any(|x| x.id == t.id) {
-                    fresh.push(t);
+        let search_q = build_fresh_releases_search_query(genre, is_eng, cur_year);
+        let search_url = format!("{}/search", YM_API);
+        if let Ok(resp) = send_json(client.get(&search_url).query(&[
+            ("text", search_q.as_str()),
+            ("type", "track"),
+            ("page", "0"),
+            ("page-size", "50"),
+            ("nocorrect", "false"),
+        ])) {
+            if let Some(arr) = resp
+                .pointer("/result/tracks/results")
+                .and_then(|v| v.as_array())
+            {
+                for raw in arr {
+                    if hide_ai && crate::importer::is_ai_ym_track_json(raw) {
+                        continue;
+                    }
+                    if extract_track_year(raw).unwrap_or(0) < cur_year {
+                        continue;
+                    }
+                    let Some(parsed) = parse_ym_track(raw) else {
+                        continue;
+                    };
+                    if !matches_yandex_wave_language(Some(raw), &parsed, language, false) {
+                        continue;
+                    }
+                    if !fresh.iter().any(|x| x.id == parsed.id) {
+                        fresh.push(parsed);
+                    }
                 }
             }
         }
@@ -2046,18 +2367,23 @@ fn filter_wave_items<'a>(
             let combined = format!("{} {}", parsed.title, parsed.artist);
             if has_cyrillic(&combined) {
                 strict.push(parsed);
-            } else if !prefer_russian_cyrillic
-                && (ym_raw_is_russian_genre(raw)
-                    || crate::importer::is_likely_russian_track(&parsed.title, &parsed.artist))
+            } else if ym_raw_is_russian_genre(raw)
+                || crate::importer::is_likely_russian_track(&parsed.title, &parsed.artist)
             {
-                soft_rus_latin.push(parsed);
+                // Не отбрасываем русских артистов с латинскими именами (PHARAOH, OBLADAET, OG Buda,
+                // IC3PEAK, FEDUK, LSP и т.п.), когда совпадает CIS ISRC / русский лейбл / эвристика!
+                if prefer_russian_cyrillic {
+                    soft_rus_latin.push(parsed);
+                } else {
+                    strict.push(parsed);
+                }
             }
         } else if matches_yandex_wave_language(Some(raw), &parsed, language, prefer_russian_cyrillic) {
             strict.push(parsed);
         }
     }
 
-    if is_rus && !prefer_russian_cyrillic {
+    if is_rus {
         strict.extend(soft_rus_latin);
     }
     strict
@@ -2126,7 +2452,10 @@ fn build_wave_seed_attempts(
         _ => {}
     }
 
-    match mood.map(|m| m.trim()) {
+    let mood_clean = mood.map(str::trim).filter(|s| !s.is_empty());
+    let activity_clean = activity.map(str::trim).filter(|s| !s.is_empty());
+
+    match mood_clean {
         Some("Бодрое") => setting_seeds.push("settingMoodEnergy:active".to_string()),
         Some("Весёлое") => setting_seeds.push("settingMoodEnergy:fun".to_string()),
         Some("Спокойное") | Some("Романтичное") => {
@@ -2135,42 +2464,77 @@ fn build_wave_seed_attempts(
         Some("Грустное") | Some("Мрачное") => {
             setting_seeds.push("settingMoodEnergy:sad".to_string())
         }
+        _ => match activity_clean {
+            Some("Тренировка") | Some("В дорогу") => {
+                setting_seeds.push("settingMoodEnergy:active".to_string())
+            }
+            Some("Для фокуса") | Some("Для кода") | Some("Вечерний чилл") | Some("Ночью") => {
+                setting_seeds.push("settingMoodEnergy:calm".to_string())
+            }
+            _ => {}
+        },
+    }
+
+    let mut mood_act_seeds: Vec<&'static str> = Vec::new();
+    match mood_clean {
+        Some("Бодрое") => mood_act_seeds.push("mood:energetic"),
+        Some("Весёлое") => mood_act_seeds.push("mood:happy"),
+        Some("Спокойное") => mood_act_seeds.push("mood:calm"),
+        Some("Романтичное") => mood_act_seeds.push("activity:beloved"),
+        Some("Грустное") => mood_act_seeds.push("mood:sad"),
+        Some("Мрачное") => mood_act_seeds.push("mood:dark"),
+        _ => {}
+    }
+
+    match activity_clean {
+        Some("Для фокуса") => mood_act_seeds.push("activity:study-background"),
+        Some("Для кода") => mood_act_seeds.push("activity:work-background"),
+        Some("В дорогу") => mood_act_seeds.push("activity:road-trip"),
+        Some("Тренировка") => mood_act_seeds.push("activity:workout"),
+        Some("Вечерний чилл") => mood_act_seeds.push("mood:relaxed"),
+        Some("Ночью") => mood_act_seeds.push("activity:fall-asleep"),
         _ => {}
     }
 
     let mut full = vec![station_id.to_string()];
     full.extend(setting_seeds.iter().cloned());
-
-    match mood.map(|m| m.trim()) {
-        Some("Бодрое") => full.push("mood:energetic".to_string()),
-        Some("Весёлое") => full.push("mood:happy".to_string()),
-        Some("Спокойное") => full.push("mood:calm".to_string()),
-        Some("Романтичное") => full.push("mood:romantic".to_string()),
-        Some("Грустное") => full.push("mood:sad".to_string()),
-        Some("Мрачное") => full.push("mood:dark".to_string()),
-        _ => {}
-    }
-
-    match activity.map(|a| a.trim()) {
-        Some("Для фокуса") | Some("Для кода") => full.push("activity:work".to_string()),
-        Some("В дорогу") => full.push("activity:driving".to_string()),
-        Some("Тренировка") => full.push("activity:workout".to_string()),
-        Some("Вечерний чилл") | Some("Ночью") => full.push("activity:fall-asleep".to_string()),
-        _ => {}
-    }
-
-    let mut attempts = vec![full];
-    if !setting_seeds.is_empty() {
-        let mut core = vec![station_id.to_string()];
-        core.extend(setting_seeds);
-        if core != attempts[0] {
-            attempts.push(core);
+    for extra_seed in mood_act_seeds {
+        if extra_seed != station_id && !full.iter().any(|s| s == extra_seed) {
+            full.push(extra_seed.to_string());
         }
     }
-    let base = vec![station_id.to_string()];
-    if !attempts.iter().any(|a| a == &base) {
-        attempts.push(base);
+
+    let mut attempts: Vec<Vec<String>> = Vec::new();
+    let mut push_attempt = |cand: Vec<String>| {
+        if !attempts.iter().any(|a| a == &cand) {
+            attempts.push(cand);
+        }
+    };
+
+    push_attempt(full);
+    if !setting_seeds.is_empty() {
+        let mut core = vec![station_id.to_string()];
+        core.extend(setting_seeds.iter().cloned());
+        push_attempt(core);
     }
+    push_attempt(vec![station_id.to_string()]);
+
+    for fb_station in fallback_wave_stations(station_id, None, language) {
+        if !setting_seeds.is_empty() {
+            let mut fb_with_settings = vec![fb_station.to_string()];
+            fb_with_settings.extend(setting_seeds.iter().cloned());
+            push_attempt(fb_with_settings);
+        }
+        push_attempt(vec![fb_station.to_string()]);
+    }
+
+    if !setting_seeds.is_empty() {
+        let mut wave_with_settings = vec!["user:onyourwave".to_string()];
+        wave_with_settings.extend(setting_seeds.iter().cloned());
+        push_attempt(wave_with_settings);
+    }
+    push_attempt(vec!["user:onyourwave".to_string()]);
+
     attempts
 }
 
@@ -2184,27 +2548,15 @@ pub fn wave_yandex(
     queue_track_id: Option<&str>,
 ) -> Result<Vec<TrackItem>, String> {
     let client = ym_client(token)?;
-    let station_id = resolve_wave_station(genre, language);
+    let station_id = resolve_wave_primary_station(genre, mood, activity, language);
+    let mut active_station_id = station_id.to_string();
     let is_new_only = character.map(|c| c.trim() == "Новинки").unwrap_or(false);
     let lang_trimmed = language.map(|l| l.trim()).unwrap_or("");
     let lang_low = lang_trimmed.to_lowercase();
     let is_rus = lang_low.contains("рус") || lang_low == "russian" || lang_low == "ru";
-    let is_eng = lang_low.contains("англ")
-        || lang_low.contains("иностр")
-        || lang_low == "english"
-        || lang_low == "en";
-    let is_instrumental = lang_low.contains("без слов")
-        || lang_low.contains("инструм")
-        || lang_low == "instrumental";
 
-    // Legacy /settings2 принимает только ["any", "russian", "not-russian"]
-    let lang_val = if is_rus {
-        "russian"
-    } else if is_eng {
-        "not-russian"
-    } else {
-        "any"
-    };
+    // settings2.language принимает ["any", "russian", "not-russian", "without-words"]
+    let lang_val = resolve_settings2_language(language);
 
     // Yandex settings2 moodEnergy принимает только ["active", "fun", "calm", "sad", "all"]
     let mood_val = match mood.map(|m| m.trim()) {
@@ -2214,7 +2566,7 @@ pub fn wave_yandex(
         Some("Грустное") | Some("Мрачное") => "sad",
         _ => match activity.map(|a| a.trim()) {
             Some("Для фокуса") | Some("Для кода") | Some("Вечерний чилл") | Some("Ночью") => "calm",
-            Some("Тренировка") => "active",
+            Some("Тренировка") | Some("В дорогу") => "active",
             _ => "all",
         },
     };
@@ -2245,6 +2597,8 @@ pub fn wave_yandex(
             g.reset_stream();
             g.last_signature = Some(settings_signature.clone());
             g.station_id = station_id.to_string();
+        } else if !g.station_id.is_empty() {
+            active_station_id = g.station_id.clone();
         }
         (
             changed,
@@ -2281,7 +2635,8 @@ pub fn wave_yandex(
         let seed_attempts = build_wave_seed_attempts(station_id, mood, activity, character, language);
         let mut session_started = false;
 
-        for attempt_seeds in seed_attempts {
+        for (attempt_idx, attempt_seeds) in seed_attempts.iter().enumerate() {
+            let has_more_attempts = attempt_idx + 1 < seed_attempts.len();
             if let Ok(resp) = send_json(client.post(&session_new_url).json(&json!({
                 "seeds": attempt_seeds,
                 "includeTracksInResponse": true
@@ -2291,8 +2646,7 @@ pub fn wave_yandex(
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
                 {
-                    active_session_id = Some(sid.clone());
-                    last_batch_id = resp
+                    let candidate_batch_id = resp
                         .pointer("/result/batchId")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
@@ -2305,6 +2659,15 @@ pub fn wave_yandex(
                                 .collect()
                         })
                         .unwrap_or_default();
+                    // НЕ прерываемся на пустой sequence, пока в списке есть запасные seed-попытки!
+                    if seq_tracks.is_empty() && has_more_attempts {
+                        continue;
+                    }
+                    active_session_id = Some(sid.clone());
+                    last_batch_id = candidate_batch_id;
+                    if let Some(used_station) = attempt_seeds.first() {
+                        active_station_id = used_station.clone();
+                    }
                     if !seq_tracks.is_empty() {
                         collected_raw_batches.push((seq_tracks, attempt_seeds.len() > 1));
                     }
@@ -2312,6 +2675,7 @@ pub fn wave_yandex(
                         if g.last_signature.as_deref() == Some(settings_signature.as_str()) {
                             g.radio_session_id = Some(sid);
                             g.batch_id = last_batch_id.clone();
+                            g.station_id = active_station_id.clone();
                         }
                     }
                     session_started = true;
@@ -2322,7 +2686,7 @@ pub fn wave_yandex(
 
         if !session_started {
             let token_owned = token.to_string();
-            let feedback_url = format!("{}/rotor/station/{}/feedback", YM_API, station_id);
+            let feedback_url = format!("{}/rotor/station/{}/feedback", YM_API, active_station_id);
             std::thread::spawn(move || {
                 if let Ok(bg_client) = ym_client(&token_owned) {
                     let _ = bg_client
@@ -2383,7 +2747,7 @@ pub fn wave_yandex(
             }
         }
 
-        let url = format!("{}/rotor/station/{}/tracks", YM_API, station_id);
+        let url = format!("{}/rotor/station/{}/tracks", YM_API, active_station_id);
         let mut req = client.get(&url).query(&[("settings2", "true")]);
         if let Some(q) = qid {
             req = req.query(&[("queue", q)]);
@@ -2469,7 +2833,8 @@ pub fn wave_yandex(
         }
     };
 
-    let foreign_station_with_rus = is_rus && !station_id.starts_with("genre:rus") && station_id != "user:onyourwave";
+    let foreign_station_with_rus =
+        is_rus && !active_station_id.starts_with("genre:rus") && active_station_id != "user:onyourwave";
     for (raw_batch, _) in &collected_raw_batches {
         consume_raw(raw_batch, &mut tracks, foreign_station_with_rus);
     }
@@ -2511,43 +2876,52 @@ pub fn wave_yandex(
 
     // Если строгая фильтрация ("Русский", "Английский", "Без слов", "Новинки") дала мало треков — добираем ещё батчи
     if is_new_only && tracks.len() < 6 {
-        let fresh = fetch_fresh_current_year_releases(client.clone(), token, genre, language);
+        let fresh = fetch_fresh_current_year_releases(client.clone(), genre, language);
         tracks.extend(filter_unique_unseen(fresh));
     }
 
-    // Добираем до 3 дополнительных батчей, ПРОДВИГАЯ rolling_qid на последний трек каждого батча (фикс зацикливания Rotor!)
+    // Добираем дополнительные батчи, ПРОДВИГАЯ rolling_qid и проходя по fallback_wave_stations
+    // независимо от того, задан ли language (никогда не повторяя пустую станцию и не перепрыгивая родительский жанр!)
+    let fallback_chain = fallback_wave_stations(&active_station_id, genre, language);
+    let mut fb_idx = 0usize;
+    let mut primary_exhausted = collected_raw_batches.is_empty();
+    let mut tried_stations: HashSet<String> = HashSet::new();
+    tried_stations.insert(active_station_id.clone());
     let mut prev_batch_sig = String::new();
-    for attempt in 0..3 {
+
+    for _attempt in 0..4 {
         if tracks.len() >= 5 {
             break;
         }
-        let mut extra_raw = fetch_one_batch(rolling_qid.as_deref());
+        let mut extra_raw: Vec<Value> = Vec::new();
+        if !primary_exhausted {
+            extra_raw = fetch_one_batch(rolling_qid.as_deref());
+            if extra_raw.is_empty() {
+                primary_exhausted = true;
+            }
+        }
         if let Some(last_id) = extract_last_raw_ym_id(&extra_raw) {
             rolling_qid = Some(last_id);
         }
         let sig: String = extra_raw
             .iter()
-            .filter_map(|v| v.get("id").and_then(|x| x.as_str()))
+            .filter_map(|v| v.get("id").and_then(extract_json_id_str))
             .collect::<Vec<_>>()
             .join(",");
+        if !sig.is_empty() && sig == prev_batch_sig {
+            primary_exhausted = true;
+            extra_raw.clear();
+        } else if !sig.is_empty() {
+            prev_batch_sig = sig;
+        }
 
-        if attempt == 0 && (extra_raw.is_empty() || tracks.len() < 3) {
-            let extra_station = if is_instrumental {
-                Some("genre:lounge")
-            } else if is_rus {
-                Some("user:onyourwave")
-            } else if is_eng {
-                Some(match genre.map(|g| g.trim()) {
-                    Some("Хип-хоп") => "genre:foreignrap",
-                    Some("Рок") => "genre:rock",
-                    Some("Инди") => "genre:indie",
-                    Some("Электроника") => "genre:electronics",
-                    _ => "genre:pop",
-                })
-            } else {
-                None
-            };
-            if let Some(fb_st) = extra_station {
+        if extra_raw.is_empty() || tracks.len() < 3 {
+            while fb_idx < fallback_chain.len() {
+                let fb_st = fallback_chain[fb_idx];
+                fb_idx += 1;
+                if !tried_stations.insert(fb_st.to_string()) {
+                    continue;
+                }
                 let fb_url = format!("{}/rotor/station/{}/tracks", YM_API, fb_st);
                 let mut fb_req = client.get(&fb_url).query(&[("settings2", "true")]);
                 if let Some(q) = rolling_qid.as_deref() {
@@ -2555,8 +2929,17 @@ pub fn wave_yandex(
                 }
                 if let Ok(fb_resp) = send_json(fb_req) {
                     if let Some(arr) = fb_resp.pointer("/result/sequence").and_then(|v| v.as_array()) {
-                        let fb_list: Vec<Value> = arr.iter().filter_map(|i| i.get("track").cloned()).collect();
-                        extra_raw.extend(fb_list);
+                        let fb_list: Vec<Value> = arr
+                            .iter()
+                            .filter_map(|i| i.get("track").cloned())
+                            .collect();
+                        if !fb_list.is_empty() {
+                            if let Some(last_id) = extract_last_raw_ym_id(&fb_list) {
+                                rolling_qid = Some(last_id);
+                            }
+                            extra_raw.extend(fb_list);
+                            break;
+                        }
                     }
                 }
             }
@@ -2573,10 +2956,6 @@ pub fn wave_yandex(
                 tracks.push(t);
             }
         }
-        if !sig.is_empty() && sig == prev_batch_sig {
-            break;
-        }
-        prev_batch_sig = sig;
     }
 
     // МЯГКИЙ ФОЛЛБЭК С 60-ТРЕКОВЫМ КУЛДАУНОМ:
@@ -2654,8 +3033,8 @@ pub fn wave_yandex(
 }
 
 /// Загружает радио-волну по стилю конкретного артиста (`rotor/station/artist:<id>/tracks`),
-/// а при нехватке или повторах добирает популярные треки похожих артистов (`similarArtists`),
-/// тщательно очищая дубликаты и уже проигранные/пропущенные треки.
+/// а при нехватке или повторах добирает популярные треки похожих артистов (`similarArtists`)
+/// и собственные популярные треки артиста, тщательно очищая дубликаты, AI-треки и дизлайки.
 pub fn get_yandex_artist_wave(
     token: &str,
     artist_id: Option<&str>,
@@ -2663,33 +3042,136 @@ pub fn get_yandex_artist_wave(
     queue_track_id: Option<&str>,
 ) -> Result<Vec<TrackItem>, String> {
     let client = ym_client(token)?;
+    let hide_ai = crate::importer::get_hide_ai_tracks();
 
-    let mut resolved_id = artist_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
+    // ALWAYS resolve Yandex artist ID by `artist_name` first when name is available!
+    // Otherwise a Deezer/Spotify numeric artist ID collides with a completely unrelated
+    // artist on Yandex Music Rotor. Guard matching with normalized/transliterated similarity
+    // so `nocorrect=false` NEVER hijacks an unknown artist into a random unrelated artist!
+    let mut resolved_id: Option<String> = None;
+    let first_segment = artist_name
+        .split(&[',', ';'][..])
+        .next()
+        .unwrap_or(artist_name)
+        .trim();
+    let primary_name = extract_primary_artist(first_segment).trim();
+    let mut search_names: Vec<&str> = Vec::new();
+    if !primary_name.is_empty() {
+        search_names.push(primary_name);
+    }
+    if !first_segment.is_empty() && !names_match_ci(first_segment, primary_name) {
+        search_names.push(first_segment);
+    }
 
-    if resolved_id.is_none() && !artist_name.trim().is_empty() {
-        let clean_name = artist_name.split(',').next().unwrap_or(artist_name).trim();
-        if let Ok(artists) = search_yandex_artists_only(token, clean_name) {
+    for candidate_name in search_names {
+        if let Ok(artists) = search_yandex_artists_only(token, candidate_name) {
             if let Some(found) = artists
                 .iter()
-                .find(|a| names_match_ci(&a.name, clean_name))
-                .or_else(|| artists.first())
+                .find(|a| names_match_ci(&a.name, candidate_name))
+                .or_else(|| {
+                    artist_id.and_then(|aid| {
+                        let a_trim = aid.trim();
+                        artists
+                            .iter()
+                            .find(|a| a.id == a_trim && artist_names_similar(&a.name, candidate_name))
+                    })
+                })
+                .or_else(|| {
+                    artists
+                        .iter()
+                        .find(|a| artist_names_similar(&a.name, candidate_name))
+                })
             {
                 resolved_id = Some(found.id.clone());
+                break;
             }
         }
     }
+    if resolved_id.is_none() {
+        resolved_id = artist_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
+    }
 
-    let mut tracks: Vec<TrackItem> = Vec::new();
+    let artist_station_key = resolved_id
+        .as_ref()
+        .map(|aid| format!("artist:{}", aid))
+        .unwrap_or_else(|| format!("artist-name:{}", artist_name.trim().to_lowercase()));
+
+    let saved_last_artist_ym_id = {
+        let mut g = wave_session_slot().lock().map_err(|e| e.to_string())?;
+        let station_changed = g.artist_station_id.as_deref() != Some(artist_station_key.as_str());
+        if queue_track_id.is_none() || station_changed {
+            // НЕ сбрасываем seen_ids/seen_meta, чтобы треки не повторялись между запусками
+            g.artist_station_id = Some(artist_station_key.clone());
+            g.artist_batch_id = None;
+            g.last_artist_ym_track_id = None;
+            None
+        } else {
+            g.last_artist_ym_track_id.clone()
+        }
+    };
+
+    // Валидируем queue_track_id через is_valid_yandex_track_id; при sp-*/sc-* используем last_artist_ym_track_id
+    let clean_qid_owned = if queue_track_id.is_some() {
+        queue_track_id
+            .and_then(is_valid_yandex_track_id)
+            .or(saved_last_artist_ym_id)
+    } else {
+        None
+    };
+    let clean_qid = clean_qid_owned.as_deref();
+
+    let mut unique: Vec<TrackItem> = Vec::new();
+    let mut soft_fallback_pool: Vec<TrackItem> = Vec::new();
+    let mut batch_meta: HashSet<String> = HashSet::new();
+    let mut last_rotor_ym_id: Option<String> = None;
+
+    let mut filter_unique_unseen = |candidates: Vec<TrackItem>, out: &mut Vec<TrackItem>| {
+        if let Ok(mut g) = wave_session_slot().lock() {
+            for t in candidates {
+                let norm_id = t
+                    .id
+                    .trim_start_matches("ym-")
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let meta_key = canonical_wave_meta_key(&t.artist, &t.title);
+                if g.disliked_ids.contains(&t.id)
+                    || g.disliked_ids.contains(&norm_id)
+                    || (!meta_key.is_empty() && g.disliked_meta.contains(&meta_key))
+                {
+                    continue;
+                }
+                if !soft_fallback_pool.iter().any(|x| x.id == t.id) {
+                    soft_fallback_pool.push(t.clone());
+                }
+                if g.seen_ids.contains(&t.id) || g.seen_ids.contains(&norm_id) {
+                    continue;
+                }
+                if !meta_key.is_empty()
+                    && (g.seen_meta.contains(&meta_key) || !batch_meta.insert(meta_key.clone()))
+                {
+                    continue;
+                }
+                if !out.iter().any(|x: &TrackItem| x.id == t.id) {
+                    g.record_seen(&t.id, &meta_key);
+                    out.push(t);
+                }
+            }
+        } else {
+            for t in candidates {
+                if !out.iter().any(|x| x.id == t.id) {
+                    out.push(t);
+                }
+            }
+        }
+    };
 
     if let Some(ref aid) = resolved_id {
         let station_id = format!("artist:{}", aid);
         if queue_track_id.is_none() {
-            if let Ok(mut g) = wave_session_slot().lock() {
-                g.artist_station_id = Some(station_id.clone());
-                g.artist_batch_id = None;
-            }
             let token_owned = token.to_string();
             let feedback_url = format!("{}/rotor/station/{}/feedback", YM_API, station_id);
             std::thread::spawn(move || {
@@ -2707,11 +3189,8 @@ pub fn get_yandex_artist_wave(
 
         let url = format!("{}/rotor/station/{}/tracks", YM_API, station_id);
         let mut req = client.get(&url).query(&[("settings2", "true")]);
-        if let Some(qid) = queue_track_id {
-            let clean_qid = qid.trim_start_matches("ym-").trim_start_matches("ym://");
-            if !clean_qid.is_empty() {
-                req = req.query(&[("queue", clean_qid)]);
-            }
+        if let Some(cq) = clean_qid {
+            req = req.query(&[("queue", cq)]);
         }
         if let Ok(resp) = send_json(req) {
             if let Some(bid) = resp
@@ -2724,22 +3203,31 @@ pub fn get_yandex_artist_wave(
                     g.artist_batch_id = Some(bid);
                 }
             }
-            let raw_tracks: Vec<TrackItem> = resp
-                .pointer("/result/sequence")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| item.get("track"))
-                        .filter_map(parse_ym_track)
-                        .collect()
-                })
-                .unwrap_or_default();
-            tracks.extend(raw_tracks);
+            if let Some(arr) = resp.pointer("/result/sequence").and_then(|v| v.as_array()) {
+                let mut rotor_tracks = Vec::new();
+                for item in arr {
+                    let Some(raw) = item.get("track") else {
+                        continue;
+                    };
+                    if let Some(id_str) = raw.get("id").and_then(extract_json_id_str) {
+                        if let Some(valid) = is_valid_yandex_track_id(&id_str) {
+                            last_rotor_ym_id = Some(valid);
+                        }
+                    }
+                    if hide_ai && crate::importer::is_ai_ym_track_json(raw) {
+                        continue;
+                    }
+                    if let Some(parsed) = parse_ym_track(raw) {
+                        rotor_tracks.push(parsed);
+                    }
+                }
+                filter_unique_unseen(rotor_tracks, &mut unique);
+            }
         }
 
-        // Если станция артиста дала мало треков или нужно разнообразие похожих исполнителей —
-        // подгружаем их популярные треки из brief-info и перемешиваем
-        if tracks.len() < 8 {
+        // Фильтруем seen/disliked ДО проверки `unique.len() < 8`, чтобы при повторных заходах
+        // действительно подгружались similarArtists и собственные popularTracks артиста!
+        if unique.len() < 8 {
             let brief_url = format!("{}/artists/{}/brief-info", YM_API, aid);
             if let Ok(brief_resp) = send_json(client.get(&brief_url)) {
                 let sim_ids: Vec<String> = brief_resp
@@ -2747,13 +3235,17 @@ pub fn get_yandex_artist_wave(
                     .and_then(|v| v.as_array())
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|a| a.get("id").map(|id| id.to_string().trim_matches('"').to_string()))
+                            .filter_map(|a| {
+                                a.get("id")
+                                    .and_then(extract_json_id_str)
+                            })
                             .take(7)
                             .collect()
                     })
                     .unwrap_or_default();
 
-                let offset = queue_track_id
+                let offset = clean_qid
+                    .or(queue_track_id)
                     .map(|q| q.bytes().fold(0usize, |acc, b| acc.wrapping_add(b as usize)))
                     .unwrap_or(0);
                 let sim_len = sim_ids.len();
@@ -2762,77 +3254,169 @@ pub fn get_yandex_artist_wave(
                         continue;
                     };
                     let sim_brief_url = format!("{}/artists/{}/brief-info", YM_API, sim_id);
-                    let mut got_popular = false;
+                    let mut sim_tracks = Vec::new();
                     if let Ok(sb_resp) = send_json(client.get(&sim_brief_url)) {
-                        if let Some(pop_arr) = sb_resp.pointer("/result/popularTracks").and_then(|v| v.as_array()) {
-                            for raw in pop_arr.iter().take(3) {
+                        if let Some(pop_arr) =
+                            sb_resp.pointer("/result/popularTracks").and_then(|v| v.as_array())
+                        {
+                            for raw in pop_arr.iter().take(4) {
+                                if hide_ai && crate::importer::is_ai_ym_track_json(raw) {
+                                    continue;
+                                }
                                 if let Some(parsed) = parse_ym_track(raw) {
-                                    tracks.push(parsed);
-                                    got_popular = true;
+                                    sim_tracks.push(parsed);
                                 }
                             }
                         }
                     }
-                    if !got_popular {
+                    if sim_tracks.is_empty() {
                         let sim_tracks_url = format!("{}/artists/{}/tracks", YM_API, sim_id);
-                        if let Ok(st_resp) = send_json(client.get(&sim_tracks_url).query(&[("page-size", "3")])) {
-                            if let Some(arr) = st_resp.pointer("/result/tracks").and_then(|v| v.as_array()) {
+                        if let Ok(st_resp) =
+                            send_json(client.get(&sim_tracks_url).query(&[("page-size", "4")]))
+                        {
+                            if let Some(arr) =
+                                st_resp.pointer("/result/tracks").and_then(|v| v.as_array())
+                            {
                                 for raw in arr {
+                                    if hide_ai && crate::importer::is_ai_ym_track_json(raw) {
+                                        continue;
+                                    }
                                     if let Some(parsed) = parse_ym_track(raw) {
-                                        tracks.push(parsed);
+                                        sim_tracks.push(parsed);
                                     }
                                 }
                             }
                         }
                     }
-                    if tracks.len() >= 14 {
+                    filter_unique_unseen(sim_tracks, &mut unique);
+                    if unique.len() >= 12 {
                         break;
+                    }
+                }
+
+                // Если Rotor + similarArtists всё ещё дали < 8 свежих треков — добираем собственные popularTracks артиста
+                if unique.len() < 8 {
+                    if let Some(own_pop) = brief_resp
+                        .pointer("/result/popularTracks")
+                        .and_then(|v| v.as_array())
+                    {
+                        let mut own_tracks = Vec::new();
+                        for raw in own_pop.iter().take(15) {
+                            if hide_ai && crate::importer::is_ai_ym_track_json(raw) {
+                                continue;
+                            }
+                            if let Some(parsed) = parse_ym_track(raw) {
+                                own_tracks.push(parsed);
+                            }
+                        }
+                        filter_unique_unseen(own_tracks, &mut unique);
                     }
                 }
             }
         }
     }
 
-    // Фильтруем дубликаты, уже проигранные и дизлайкнутые треки
-    let artist_station_key = resolved_id
-        .as_ref()
-        .map(|aid| format!("artist:{}", aid))
-        .unwrap_or_else(|| format!("artist-name:{}", artist_name.trim().to_lowercase()));
-    let mut unique = Vec::new();
-    let mut batch_meta = HashSet::new();
-    if let Ok(mut g) = wave_session_slot().lock() {
-        let station_changed = g.artist_station_id.as_deref() != Some(artist_station_key.as_str());
-        if queue_track_id.is_none() || station_changed {
-            // НЕ сбрасываем seen_ids/seen_meta, чтобы треки не повторялись между запусками
-            g.artist_station_id = Some(artist_station_key.clone());
+    // МЯГКИЙ ФОЛЛБЭК С 60-ТРЕКОВЫМ КУЛДАУНОМ (аналогично wave_yandex),
+    // чтобы Artist Wave НИКОГДА не возвращал 0 треков на повторных визитах/догрузках!
+    if unique.len() < 4 && !soft_fallback_pool.is_empty() {
+        let mut used_meta: HashSet<String> = unique
+            .iter()
+            .map(|t| canonical_wave_meta_key(&t.artist, &t.title))
+            .filter(|k| !k.is_empty())
+            .collect();
+        if let Ok(mut g) = wave_session_slot().lock() {
+            // Проход 1: строго соблюдаем 60-трековый кулдаун
+            for cand in &soft_fallback_pool {
+                if unique.len() >= 8 {
+                    break;
+                }
+                if unique.iter().any(|x| x.id == cand.id) {
+                    continue;
+                }
+                let cid = cand.id.trim_start_matches("ym-");
+                if let Some(cq) = clean_qid {
+                    if cid == cq || cid.split(':').next() == cq.split(':').next() {
+                        continue;
+                    }
+                }
+                let norm_id = cid.split(':').next().unwrap_or("");
+                let mk = canonical_wave_meta_key(&cand.artist, &cand.title);
+                if g.is_in_recent_cooldown(&cand.id, norm_id, &mk, WAVE_REPEAT_COOLDOWN) {
+                    continue;
+                }
+                if !mk.is_empty() && !used_meta.insert(mk.clone()) {
+                    continue;
+                }
+                g.record_seen(&cand.id, &mk);
+                unique.push(cand.clone());
+            }
+            // Проход 2 (аварийный): если вообще 0 треков — берём 1-2 не-дизлайкнутых
+            if unique.is_empty() {
+                for cand in &soft_fallback_pool {
+                    if unique.len() >= 2 {
+                        break;
+                    }
+                    let cid = cand.id.trim_start_matches("ym-");
+                    if let Some(cq) = clean_qid {
+                        if cid == cq || cid.split(':').next() == cq.split(':').next() {
+                            continue;
+                        }
+                    }
+                    let mk = canonical_wave_meta_key(&cand.artist, &cand.title);
+                    if !mk.is_empty() && !used_meta.insert(mk.clone()) {
+                        continue;
+                    }
+                    g.record_seen(&cand.id, &mk);
+                    unique.push(cand.clone());
+                }
+            }
         }
-        for t in tracks {
-            let norm_id = t.id.trim_start_matches("ym-").to_string();
-            let meta_key = canonical_wave_meta_key(&t.artist, &t.title);
-            if g.disliked_ids.contains(&t.id)
-                || g.disliked_ids.contains(&norm_id)
-                || (!meta_key.is_empty() && g.disliked_meta.contains(&meta_key))
-            {
-                continue;
-            }
-            if g.seen_ids.contains(&t.id) || g.seen_ids.contains(&norm_id) {
-                continue;
-            }
-            if !meta_key.is_empty()
-                && (g.seen_meta.contains(&meta_key) || !batch_meta.insert(meta_key.clone()))
-            {
-                continue;
-            }
-            if !unique.iter().any(|x: &TrackItem| x.id == t.id) {
-                g.record_seen(&t.id, &meta_key);
-                unique.push(t);
+    }
+
+    if let Some(last_t) = unique.last() {
+        if let Some(valid_id) = is_valid_yandex_track_id(&last_t.id) {
+            if let Ok(mut g) = wave_session_slot().lock() {
+                g.last_artist_ym_track_id = Some(valid_id);
             }
         }
-    } else {
-        unique = tracks;
+    } else if let Some(rq) = last_rotor_ym_id {
+        if let Ok(mut g) = wave_session_slot().lock() {
+            g.last_artist_ym_track_id = Some(rq);
+        }
     }
 
     Ok(diversify_wave_tracks(unique))
+}
+
+fn resolve_wave_feedback_target(
+    g: &WaveSessionState,
+    genre: Option<&str>,
+    artist_id: Option<&str>,
+) -> Option<(Option<String>, Option<String>, String)> {
+    match artist_id.map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            // Обычная Моя волна / Жанровая волна: ВСЕГДА маршрутизируем в radio_session_id / station_id
+            let st = if !g.station_id.is_empty() {
+                g.station_id.clone()
+            } else {
+                resolve_wave_station(genre, None).to_string()
+            };
+            Some((g.radio_session_id.clone(), g.batch_id.clone(), st))
+        }
+        Some(aid) => {
+            // Artist Wave ("__artist_wave__" или конкретный artist_id):
+            // предпочитаем сохранённую резолвнутую станцию ЯМ `g.artist_station_id` + `g.artist_batch_id`
+            if let Some(ref st) = g.artist_station_id {
+                if st.starts_with("artist:") {
+                    return Some((None, g.artist_batch_id.clone(), st.clone()));
+                }
+            }
+            if aid != "__artist_wave__" && aid.chars().all(|c| c.is_ascii_digit()) {
+                return Some((None, None, format!("artist:{}", aid)));
+            }
+            None
+        }
+    }
 }
 
 pub fn send_yandex_wave_feedback(
@@ -2855,24 +3439,12 @@ pub fn send_yandex_wave_feedback(
 
     let client = ym_client(token)?;
 
-    let (session_id_opt, station_batch_id, active_station) = {
+    let target = {
         let g = wave_session_slot().lock().map_err(|e| e.to_string())?;
-        if let Some(aid) = artist_id.map(str::trim).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())) {
-            let st = format!("artist:{}", aid);
-            let bid = if g.artist_station_id.as_deref() == Some(st.as_str()) {
-                g.artist_batch_id.clone()
-            } else {
-                None
-            };
-            (None, bid, st)
-        } else {
-            let st = if !g.station_id.is_empty() {
-                g.station_id.clone()
-            } else {
-                resolve_wave_station(genre, None).to_string()
-            };
-            (g.radio_session_id.clone(), g.batch_id.clone(), st)
-        }
+        resolve_wave_feedback_target(&g, genre, artist_id)
+    };
+    let Some((session_id_opt, station_batch_id, active_station)) = target else {
+        return Ok(());
     };
 
     if let Some(sid) = session_id_opt {
@@ -4561,4 +5133,617 @@ pub fn resolve_yandex_tracks_batched(token: &str, track_ids: &[String]) -> Resul
         }
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod wave_mapping_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_track(id: &str, artist: &str, title: &str) -> TrackItem {
+        TrackItem {
+            id: id.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: "Test Album".to_string(),
+            duration_seconds: 180,
+            source_type: "yandex".to_string(),
+            audio_url: format!("ym://{}", id.trim_start_matches("ym-")),
+            cover_url: None,
+            is_favorite: false,
+            favorited_at: None,
+            artist_id: None,
+            origin_source: None,
+            is_explicit: false,
+        }
+    }
+
+    #[test]
+    fn test_resolve_wave_station_all_genres_and_languages() {
+        // Хип-хоп / рэп
+        assert_eq!(resolve_wave_station(Some("Хип-хоп"), None), "genre:rap");
+        assert_eq!(resolve_wave_station(Some("Хип-хоп"), Some("Любой")), "genre:rap");
+        assert_eq!(resolve_wave_station(Some("рэп"), None), "genre:rap");
+        assert_eq!(resolve_wave_station(Some("Хип-хоп"), Some("Русский")), "genre:rusrap");
+        assert_eq!(resolve_wave_station(Some("рэп"), Some("ru")), "genre:rusrap");
+        assert_eq!(resolve_wave_station(Some("Хип-хоп"), Some("Английский")), "genre:foreignrap");
+        assert_eq!(resolve_wave_station(Some("рэп"), Some("en")), "genre:foreignrap");
+
+        // Рок (Any/None MUST be genre:allrock, NOT foreign-only genre:rock!)
+        assert_eq!(resolve_wave_station(Some("Рок"), None), "genre:allrock");
+        assert_eq!(resolve_wave_station(Some("Рок"), Some("Любой")), "genre:allrock");
+        assert_eq!(resolve_wave_station(Some("Рок"), Some("Русский")), "genre:rusrock");
+        assert_eq!(resolve_wave_station(Some("Рок"), Some("Английский")), "genre:rock");
+
+        // Электроника
+        assert_eq!(resolve_wave_station(Some("Электроника"), None), "genre:electronics");
+        assert_eq!(resolve_wave_station(Some("Электроника"), Some("Русский")), "genre:electronics");
+
+        // Инди
+        assert_eq!(resolve_wave_station(Some("Инди"), None), "genre:indie");
+        assert_eq!(resolve_wave_station(Some("Инди"), Some("Английский")), "genre:indie");
+        assert_eq!(resolve_wave_station(Some("Инди"), Some("Русский")), "genre:local-indie");
+
+        // Лоу-фай & Акустика (NEVER genre:folk!)
+        assert_eq!(resolve_wave_station(Some("Лоу-фай"), None), "micro-genre:lofi-hip-hop");
+        assert_eq!(resolve_wave_station(Some("Акустика"), None), "micro-genre:acoustic");
+        assert_ne!(resolve_wave_station(Some("Акустика"), None), "genre:folk");
+
+        // Поп
+        assert_eq!(resolve_wave_station(Some("Поп"), None), "genre:pop");
+        assert_eq!(resolve_wave_station(Some("Поп"), Some("Английский")), "genre:pop");
+        assert_eq!(resolve_wave_station(Some("Поп"), Some("Русский")), "genre:ruspop");
+
+        // Subgenres & remaining genres
+        assert_eq!(resolve_wave_station(Some("R'n'B"), None), "genre:rnb");
+        assert_eq!(resolve_wave_station(Some("rnb"), None), "genre:rnb");
+        assert_eq!(resolve_wave_station(Some("рнб"), None), "genre:rnb");
+        assert_eq!(resolve_wave_station(Some("Джаз"), None), "genre:jazz");
+        assert_eq!(resolve_wave_station(Some("jazz"), None), "genre:jazz");
+        assert_eq!(resolve_wave_station(Some("Фонк"), None), "genre:phonkgenre");
+        assert_eq!(resolve_wave_station(Some("phonk"), None), "genre:phonkgenre");
+        assert_eq!(resolve_wave_station(Some("Бибоп"), None), "genre:bebopgenre");
+        assert_eq!(resolve_wave_station(Some("bebop"), None), "genre:bebopgenre");
+        assert_eq!(resolve_wave_station(Some("Биг-бит"), None), "micro-genre:big-beat");
+        assert_eq!(resolve_wave_station(Some("big-beat"), None), "micro-genre:big-beat");
+        assert_eq!(resolve_wave_station(Some("Битпоп"), None), "micro-genre:bitpop");
+        assert_eq!(resolve_wave_station(Some("bitpop"), None), "micro-genre:bitpop");
+        assert_eq!(resolve_wave_station(Some("Синтвейв"), None), "micro-genre:synthwave");
+        assert_eq!(resolve_wave_station(Some("Ночной вайб"), None), "micro-genre:synthwave");
+        assert_eq!(resolve_wave_station(Some("synthwave"), None), "micro-genre:synthwave");
+        assert_eq!(resolve_wave_station(Some("Метал"), None), "genre:metal");
+        assert_eq!(resolve_wave_station(Some("metal"), None), "genre:metal");
+        assert_eq!(resolve_wave_station(Some("Классика"), None), "genre:classicalmusic");
+        assert_eq!(resolve_wave_station(Some("classical"), None), "genre:classicalmusic");
+        assert_eq!(resolve_wave_station(Some("Шансон"), None), "genre:shanson");
+        assert_eq!(resolve_wave_station(Some("shanson"), None), "genre:shanson");
+        assert_eq!(resolve_wave_station(None, None), "user:onyourwave");
+    }
+
+    #[test]
+    fn test_resolve_wave_primary_station_moods_and_activities() {
+        // Activities (when genre is None)
+        assert_eq!(
+            resolve_wave_primary_station(None, None, Some("Для фокуса"), None),
+            "activity:study-background"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, None, Some("Для кода"), None),
+            "activity:work-background"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, None, Some("В дорогу"), None),
+            "activity:road-trip"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, None, Some("Тренировка"), None),
+            "activity:workout"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, None, Some("Вечерний чилл"), None),
+            "mood:relaxed"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, None, Some("Ночью"), None),
+            "activity:fall-asleep"
+        );
+
+        // Moods (when genre and activity are None)
+        assert_eq!(
+            resolve_wave_primary_station(None, Some("Мрачное"), None, None),
+            "mood:dark"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, Some("Романтичное"), None, None),
+            "activity:beloved"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, Some("Бодрое"), None, None),
+            "mood:energetic"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, Some("Весёлое"), None, None),
+            "mood:happy"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, Some("Спокойное"), None, None),
+            "mood:calm"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, Some("Грустное"), None, None),
+            "mood:sad"
+        );
+
+        // Precedence: genre > activity > mood > user:onyourwave
+        assert_eq!(
+            resolve_wave_primary_station(Some("Фонк"), Some("Мрачное"), Some("Тренировка"), None),
+            "genre:phonkgenre"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, Some("Спокойное"), Some("Для кода"), None),
+            "activity:work-background"
+        );
+        assert_eq!(
+            resolve_wave_primary_station(None, None, None, None),
+            "user:onyourwave"
+        );
+    }
+
+    #[test]
+    fn test_fallback_wave_stations_chains() {
+        assert_eq!(
+            fallback_wave_stations("micro-genre:lofi-hip-hop", Some("Лоу-фай"), None),
+            vec!["genre:lounge", "user:onyourwave"]
+        );
+        assert_eq!(
+            fallback_wave_stations("micro-genre:acoustic", Some("Акустика"), None),
+            vec!["genre:folkgenre", "user:onyourwave"]
+        );
+        assert!(
+            !fallback_wave_stations("micro-genre:acoustic", Some("Акустика"), None)
+                .contains(&"genre:folk"),
+            "Acoustic fallback must NEVER use genre:folk (World Music)!"
+        );
+        assert_eq!(
+            fallback_wave_stations("genre:phonkgenre", Some("Фонк"), None),
+            vec!["genre:rap", "user:onyourwave"]
+        );
+        assert_eq!(
+            fallback_wave_stations("genre:bebopgenre", Some("Бибоп"), None),
+            vec!["genre:jazz", "user:onyourwave"]
+        );
+        assert_eq!(
+            fallback_wave_stations("micro-genre:big-beat", Some("Биг-бит"), None),
+            vec!["genre:electronics", "user:onyourwave"]
+        );
+        assert_eq!(
+            fallback_wave_stations("micro-genre:bitpop", Some("Битпоп"), None),
+            vec!["genre:electronics", "user:onyourwave"]
+        );
+        assert_eq!(
+            fallback_wave_stations("micro-genre:synthwave", Some("Синтвейв"), None),
+            vec!["genre:electronics", "user:onyourwave"]
+        );
+        assert_eq!(
+            fallback_wave_stations("genre:local-indie", Some("Инди"), Some("Русский")),
+            vec!["genre:indie", "user:onyourwave"]
+        );
+        assert_eq!(
+            fallback_wave_stations("genre:ruspop", Some("Поп"), Some("Русский")),
+            vec!["genre:pop", "user:onyourwave"]
+        );
+        assert_eq!(
+            fallback_wave_stations("activity:road-trip", None, None),
+            vec!["activity:driving", "user:onyourwave"]
+        );
+        assert_eq!(
+            fallback_wave_stations("genre:metal", Some("Метал"), None),
+            vec!["user:onyourwave"]
+        );
+        assert_eq!(
+            fallback_wave_stations("user:onyourwave", None, None),
+            Vec::<&str>::new()
+        );
+        // Never repeats primary in fallback chain
+        for st in [
+            "micro-genre:lofi-hip-hop",
+            "micro-genre:acoustic",
+            "genre:phonkgenre",
+            "genre:bebopgenre",
+            "micro-genre:big-beat",
+            "micro-genre:bitpop",
+            "micro-genre:synthwave",
+            "genre:local-indie",
+            "genre:ruspop",
+            "activity:road-trip",
+            "genre:allrock",
+            "user:onyourwave",
+        ] {
+            assert!(!fallback_wave_stations(st, None, None).contains(&st));
+        }
+    }
+
+    #[test]
+    fn test_all_16_search_orbs_and_modal_options_valid_and_no_http400_seeds() {
+        let modal_moods: &[Option<&str>] = &[
+            None,
+            Some("Спокойное"),
+            Some("Бодрое"),
+            Some("Грустное"),
+            Some("Весёлое"),
+            Some("Мрачное"),
+            Some("Романтичное"),
+        ];
+        let modal_activities: &[Option<&str>] = &[
+            None,
+            Some("Для фокуса"),
+            Some("В дорогу"),
+            Some("Тренировка"),
+            Some("Вечерний чилл"),
+            Some("Ночью"),
+            Some("Для кода"),
+        ];
+        let modal_characters: &[Option<&str>] = &[
+            None,
+            Some("Любимое"),
+            Some("Незнакомое"),
+            Some("Популярное"),
+            Some("Новинки"),
+        ];
+        let modal_genres: &[Option<&str>] = &[
+            None,
+            Some("Рок"),
+            Some("Инди"),
+            Some("Электроника"),
+            Some("Хип-хоп"),
+            Some("Лоу-фай"),
+            Some("Акустика"),
+        ];
+        let modal_languages: &[Option<&str>] = &[
+            None,
+            Some("Русский"),
+            Some("Английский"),
+            Some("Без слов"),
+            Some("Любой"),
+        ];
+
+        // All 16 search orbs (both by direct orb title and by orb wave_genre/wave_mood)
+        let search_orbs: &[(&str, Option<&str>, Option<&str>, &str)] = &[
+            ("Хип-хоп", Some("Хип-хоп"), None, "genre:rap"),
+            ("R'n'B", Some("R'n'B"), None, "genre:rnb"),
+            ("Биг-бит", Some("Биг-бит"), Some("Бодрое"), "micro-genre:big-beat"),
+            ("Бибоп", Some("Бибоп"), None, "genre:bebopgenre"),
+            ("Битпоп", Some("Битпоп"), None, "micro-genre:bitpop"),
+            ("Поп", Some("Поп"), None, "genre:pop"),
+            ("Рок", Some("Рок"), None, "genre:allrock"),
+            ("Электроника", Some("Электроника"), None, "genre:electronics"),
+            ("Фонк", Some("Фонк"), Some("Мрачное"), "genre:phonkgenre"),
+            ("Инди", Some("Инди"), None, "genre:indie"),
+            ("Лоу-фай", Some("Лоу-фай"), Some("Спокойное"), "micro-genre:lofi-hip-hop"),
+            ("Бодрое", None, Some("Бодрое"), "mood:energetic"),
+            ("Спокойное", None, Some("Спокойное"), "mood:calm"),
+            ("Мрачное", None, Some("Мрачное"), "mood:dark"),
+            ("Акустика", Some("Акустика"), None, "micro-genre:acoustic"),
+            ("Ночной вайб", Some("Ночной вайб"), Some("Спокойное"), "micro-genre:synthwave"),
+        ];
+        assert_eq!(search_orbs.len(), 16);
+        for &(title, g, m, expected_station) in search_orbs {
+            let st = resolve_wave_primary_station(g, m, None, None);
+            assert_eq!(st, expected_station, "orb `{}` mapped wrong station", title);
+            let attempts = build_wave_seed_attempts(st, m, None, None, None);
+            assert!(!attempts.is_empty());
+            for attempt in &attempts {
+                for seed in attempt {
+                    assert_ne!(seed, "mood:romantic");
+                    assert_ne!(seed, "activity:work");
+                    assert_ne!(seed, "genre:folk");
+                }
+            }
+        }
+
+        // Exhaustive check across all modal options: zero HTTP 400 stations/seeds & zero duplicates
+        for &g in modal_genres {
+            for &m in modal_moods {
+                for &a in modal_activities {
+                    for &l in modal_languages {
+                        let st = resolve_wave_primary_station(g, m, a, l);
+                        assert_ne!(st, "mood:romantic");
+                        assert_ne!(st, "activity:work");
+                        assert_ne!(st, "genre:folk");
+
+                        for &c in modal_characters {
+                            let attempts = build_wave_seed_attempts(st, m, a, c, l);
+                            assert!(!attempts.is_empty());
+                            for attempt in &attempts {
+                                // No duplicate seeds inside any single attempt
+                                let uniq: HashSet<&String> = attempt.iter().collect();
+                                assert_eq!(
+                                    uniq.len(),
+                                    attempt.len(),
+                                    "Duplicate seed in {:?} for g={:?} m={:?} a={:?} c={:?} l={:?}",
+                                    attempt,
+                                    g,
+                                    m,
+                                    a,
+                                    c,
+                                    l
+                                );
+                                for seed in attempt {
+                                    assert_ne!(seed, "mood:romantic");
+                                    assert_ne!(seed, "activity:work");
+                                    assert_ne!(seed, "genre:folk");
+                                }
+                            }
+                            // Final fallback always includes user:onyourwave
+                            assert!(
+                                attempts
+                                    .iter()
+                                    .any(|att| att.first().map(String::as_str) == Some("user:onyourwave")),
+                                "Missing user:onyourwave fallback for st={}",
+                                st
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_seed_attempts_activity_energy_and_parent_fallbacks() {
+        // Activity-derived settingMoodEnergy when mood is None
+        let focus = build_wave_seed_attempts("activity:study-background", None, Some("Для фокуса"), None, None);
+        assert_eq!(focus[0], vec!["activity:study-background", "settingMoodEnergy:calm"]);
+        assert!(focus.contains(&vec!["user:onyourwave".to_string(), "settingMoodEnergy:calm".to_string()]));
+
+        let workout = build_wave_seed_attempts("activity:workout", None, Some("Тренировка"), None, None);
+        assert_eq!(workout[0], vec!["activity:workout", "settingMoodEnergy:active"]);
+
+        let road = build_wave_seed_attempts("activity:road-trip", None, Some("В дорогу"), None, None);
+        assert_eq!(road[0], vec!["activity:road-trip", "settingMoodEnergy:active"]);
+        assert!(road.contains(&vec!["activity:driving".to_string(), "settingMoodEnergy:active".to_string()]));
+
+        // Micro-genre appends parent station + user:onyourwave with setting seeds
+        let lofi = build_wave_seed_attempts(
+            "micro-genre:lofi-hip-hop",
+            Some("Спокойное"),
+            None,
+            None,
+            Some("Без слов"),
+        );
+        assert!(lofi.contains(&vec![
+            "genre:lounge".to_string(),
+            "settingLanguage:without-words".to_string(),
+            "settingMoodEnergy:calm".to_string()
+        ]));
+        assert!(lofi.contains(&vec![
+            "user:onyourwave".to_string(),
+            "settingLanguage:without-words".to_string(),
+            "settingMoodEnergy:calm".to_string()
+        ]));
+    }
+
+    #[test]
+    fn test_settings2_language_without_words() {
+        assert_eq!(resolve_settings2_language(Some("Без слов")), "without-words");
+        assert_eq!(resolve_settings2_language(Some("Инструментальная")), "without-words");
+        assert_eq!(resolve_settings2_language(Some("instrumental")), "without-words");
+        assert_eq!(resolve_settings2_language(Some("Русский")), "russian");
+        assert_eq!(resolve_settings2_language(Some("Английский")), "not-russian");
+        assert_eq!(resolve_settings2_language(Some("Любой")), "any");
+        assert_eq!(resolve_settings2_language(None), "any");
+    }
+
+    #[test]
+    fn test_russian_filter_preserves_latin_russian_artists() {
+        // PHARAOH / OBLADAET / OG Buda / IC3PEAK / FEDUK / LSP must NOT be dropped even when prefer_russian_cyrillic = true!
+        let pharaoh_raw = json!({
+            "id": "1001",
+            "title": "Black Siemens",
+            "artists": [{"id": "1", "name": "PHARAOH"}],
+            "albums": [{"title": "Phosphor", "genre": "electronics", "labels": [{"name": "Dead Dynasty"}]}],
+            "isrc": "RUA1B1600001"
+        });
+        let obladaet_raw = json!({
+            "id": "1002",
+            "title": "PLAYERS CLUB",
+            "artists": [{"id": "2", "name": "OBLADAET"}],
+            "albums": [{"title": "PLAYERS CLUB", "genre": "rap", "labels": [{"name": "Rhymes Music"}]}]
+        });
+        let og_buda_raw = json!({
+            "id": "1003",
+            "title": "FREE RIO",
+            "artists": [{"id": "3", "name": "OG Buda"}],
+            "albums": [{"title": "FREE RIO", "genre": "rap", "labels": [{"name": "Melon Music"}]}]
+        });
+        let ic3peak_raw = json!({
+            "id": "1004",
+            "title": "TRRST",
+            "artists": [{"id": "4", "name": "IC3PEAK"}],
+            "albums": [{"title": "До свидания", "genre": "electronics"}]
+        });
+        let foreign_raw = json!({
+            "id": "1005",
+            "title": "Blinding Lights",
+            "artists": [{"id": "5", "name": "The Weeknd"}],
+            "albums": [{"title": "After Hours", "genre": "pop", "labels": [{"name": "Republic Records"}]}],
+            "isrc": "USUG11904206"
+        });
+
+        let filtered = filter_wave_items(
+            vec![&pharaoh_raw, &obladaet_raw, &og_buda_raw, &ic3peak_raw, &foreign_raw],
+            Some("Русский"),
+            true,
+        );
+        let kept_artists: Vec<&str> = filtered.iter().map(|t| t.artist.as_str()).collect();
+        assert!(kept_artists.contains(&"PHARAOH"));
+        assert!(kept_artists.contains(&"OBLADAET"));
+        assert!(kept_artists.contains(&"OG Buda"));
+        assert!(kept_artists.contains(&"IC3PEAK"));
+        assert!(!kept_artists.contains(&"The Weeknd"));
+
+        let feduk_t = make_track("ym-1006", "FEDUK", "Moryak");
+        assert!(matches_yandex_wave_language(None, &feduk_t, Some("Русский"), true));
+        let lsp_t = make_track("ym-1007", "LSP", "Monetka");
+        assert!(matches_yandex_wave_language(None, &lsp_t, Some("Русский"), true));
+    }
+
+    #[test]
+    fn test_instrumental_filter_beat_word_boundary() {
+        let with_lyrics = json!({
+            "lyricsInfo": {
+                "hasAvailableSyncLyrics": true,
+                "hasAvailableTextLyrics": true
+            }
+        });
+        let heartbeat = make_track("ym-2001", "Childish Gambino", "Heartbeat");
+        let beat_it = make_track("ym-2002", "Michael Jackson", "Beat It");
+        let heartbeats = make_track("ym-2003", "The Knife", "Heartbeats");
+        assert!(!matches_yandex_wave_language(
+            Some(&with_lyrics),
+            &heartbeat,
+            Some("Без слов"),
+            false
+        ));
+        assert!(!matches_yandex_wave_language(
+            Some(&with_lyrics),
+            &beat_it,
+            Some("Без слов"),
+            false
+        ));
+        assert!(!matches_yandex_wave_language(
+            Some(&with_lyrics),
+            &heartbeats,
+            Some("Без слов"),
+            false
+        ));
+
+        let type_beat = make_track("ym-2004", "Prod", "Chill Lo-Fi Type Beat");
+        let paren_beat = make_track("ym-2005", "Prod", "Midnight (Beat)");
+        let bracket_beat = make_track("ym-2006", "Prod", "Dark Trap [Beat]");
+        let lofi_beats = make_track("ym-2007", "Prod", "Study Beats");
+        assert!(matches_yandex_wave_language(
+            Some(&with_lyrics),
+            &type_beat,
+            Some("Без слов"),
+            false
+        ));
+        assert!(matches_yandex_wave_language(
+            Some(&with_lyrics),
+            &paren_beat,
+            Some("Без слов"),
+            false
+        ));
+        assert!(matches_yandex_wave_language(
+            Some(&with_lyrics),
+            &bracket_beat,
+            Some("Без слов"),
+            false
+        ));
+        assert!(matches_yandex_wave_language(
+            Some(&with_lyrics),
+            &lofi_beats,
+            Some("Без слов"),
+            false
+        ));
+    }
+
+    #[test]
+    fn test_fresh_releases_english_genre_query_translation() {
+        assert_eq!(
+            build_fresh_releases_search_query(Some("Хип-хоп"), true, 2026),
+            "hip hop new music 2026"
+        );
+        assert_eq!(
+            build_fresh_releases_search_query(Some("Рок"), true, 2026),
+            "rock new music 2026"
+        );
+        assert_eq!(
+            build_fresh_releases_search_query(Some("Поп"), true, 2026),
+            "pop new music 2026"
+        );
+        assert_eq!(
+            build_fresh_releases_search_query(Some("R'n'B"), true, 2026),
+            "rnb new music 2026"
+        );
+        assert_eq!(
+            build_fresh_releases_search_query(Some("Джаз"), true, 2026),
+            "jazz new music 2026"
+        );
+        assert_eq!(
+            build_fresh_releases_search_query(Some("Фонк"), true, 2026),
+            "phonk new music 2026"
+        );
+        assert_eq!(
+            build_fresh_releases_search_query(Some("Ночной вайб"), true, 2026),
+            "synthwave new music 2026"
+        );
+    }
+
+    #[test]
+    fn test_artist_names_similar_blocks_autocorrect_hijack() {
+        assert!(artist_names_similar("Каста", "Kasta"));
+        assert!(artist_names_similar("Big Baby Tape", "big baby tape"));
+        assert!(artist_names_similar("Скриптонит", "Scriptonite"));
+        assert!(artist_names_similar("The Weeknd", "Weeknd"));
+        assert!(!artist_names_similar("ZzzUnknownIndie999", "Zivert"));
+        assert!(!artist_names_similar("TotallyFakeBand", "Макс Корж"));
+        assert_eq!(
+            extract_primary_artist("Big Baby Tape feat. kizaru"),
+            "Big Baby Tape"
+        );
+    }
+
+    #[test]
+    fn test_wave_feedback_routing() {
+        let mut g = WaveSessionState::default();
+        g.radio_session_id = Some("sess-123".to_string());
+        g.station_id = "genre:allrock".to_string();
+        g.batch_id = Some("batch-wave".to_string());
+        g.artist_station_id = Some("artist:41052".to_string());
+        g.artist_batch_id = Some("batch-artist".to_string());
+
+        // Normal wave (artist_id = None) ALWAYS routes to radio_session_id / station_id
+        assert_eq!(
+            resolve_wave_feedback_target(&g, Some("Рок"), None),
+            Some((
+                Some("sess-123".to_string()),
+                Some("batch-wave".to_string()),
+                "genre:allrock".to_string()
+            ))
+        );
+
+        // Artist wave sentinel routes to artist_station_id + artist_batch_id
+        assert_eq!(
+            resolve_wave_feedback_target(&g, None, Some("__artist_wave__")),
+            Some((
+                None,
+                Some("batch-artist".to_string()),
+                "artist:41052".to_string()
+            ))
+        );
+
+        // Artist wave with external/numeric artist_id prefers active resolved artist_station_id
+        assert_eq!(
+            resolve_wave_feedback_target(&g, None, Some("999999")),
+            Some((
+                None,
+                Some("batch-artist".to_string()),
+                "artist:41052".to_string()
+            ))
+        );
+
+        // Falls back to artist:<aid> when artist_station_id is unset and aid is numeric
+        g.artist_station_id = None;
+        g.artist_batch_id = None;
+        assert_eq!(
+            resolve_wave_feedback_target(&g, None, Some("41052")),
+            Some((None, None, "artist:41052".to_string()))
+        );
+        // Does NOT pollute normal wave if sentinel has no active artist station
+        assert_eq!(
+            resolve_wave_feedback_target(&g, None, Some("__artist_wave__")),
+            None
+        );
+    }
 }
