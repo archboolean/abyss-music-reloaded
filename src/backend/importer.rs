@@ -11,7 +11,7 @@ use crate::scanner;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const SC_CLIENT_ID_TTL: Duration = Duration::from_secs(6 * 60 * 60);
-const SC_CLIENT_ID_NEG_TTL: Duration = Duration::from_secs(45);
+const SC_CLIENT_ID_NEG_TTL: Duration = Duration::from_secs(10);
 const MAX_IMPORT_TRACKS: usize = 100;
 
 enum CachedScClientId {
@@ -190,6 +190,215 @@ fn translit_cyrillic_to_latin(s: &str) -> String {
         }
     }
     out
+}
+
+const RU_ARTIST_ALIAS_PAIRS: &[(&str, &str)] = &[
+    ("face", "фейс"),
+    ("basta", "баста"),
+    ("dora", "дора"),
+    ("lsp", "лсп"),
+    ("platina", "платина"),
+    ("scriptonite", "скриптонит"),
+    ("skriptonit", "скриптонит"),
+    ("pharaoh", "фараон"),
+    ("morgenshtern", "моргенштерн"),
+    ("eldzhey", "элджей"),
+    ("oxxxymiron", "оксимирон"),
+    ("korzh", "корж"),
+    ("maks korzh", "макс корж"),
+    ("max korzh", "макс корж"),
+    ("miyagi", "мияги"),
+    ("kizaru", "кизару"),
+    ("lizer", "лизер"),
+    ("rocket", "рокет"),
+    ("flesh", "флеш"),
+    ("jeembo", "джимбо"),
+    ("mayot", "майот"),
+    ("feduk", "федук"),
+    ("markul", "маркул"),
+    ("obladaet", "обладает"),
+    ("yanix", "яникс"),
+    ("saluki", "салуки"),
+    ("pyrokinesis", "пирокинезис"),
+    ("zemfira", "земфира"),
+    ("kino", "кино"),
+    ("lube", "любэ"),
+    ("lyube", "любэ"),
+];
+
+fn artist_search_aliases(name: &str) -> Vec<String> {
+    let norm = normalize_match_str(name);
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(norm.clone());
+
+    let mut push_alias = |cand: &str| {
+        let nc = normalize_match_str(cand);
+        if !nc.is_empty() && seen.insert(nc) {
+            out.push(cand.to_string());
+        }
+    };
+
+    for &(lat, cyr) in RU_ARTIST_ALIAS_PAIRS {
+        if norm == lat {
+            push_alias(cyr);
+        } else if norm == cyr {
+            push_alias(lat);
+        }
+    }
+
+    if text_has_cyrillic(&norm) {
+        let tr = translit_cyrillic_to_latin(&norm);
+        if !tr.is_empty() && tr != norm {
+            push_alias(&tr);
+        }
+    }
+
+    out
+}
+
+fn canonical_artist_dedup_key(name: &str) -> String {
+    let norm = normalize_match_str(name);
+    if norm.is_empty() {
+        return String::new();
+    }
+    for &(lat, cyr) in RU_ARTIST_ALIAS_PAIRS {
+        if norm == lat || norm == cyr {
+            return cyr.to_string();
+        }
+    }
+    let tr = translit_cyrillic_to_latin(&norm);
+    if !tr.is_empty() {
+        tr
+    } else {
+        norm
+    }
+}
+
+/// Строгое сопоставление сольного имени артиста без разбиения `candidate` на `&`/`/`/`x`/`,`,
+/// чтобы «Dora» никогда не совпала с «Dora & Findan», а «Flesh» — с «Flesh & Bones».
+pub(crate) fn exact_solo_artist_match(query: &str, candidate: &str) -> bool {
+    let nq = normalize_match_str(query);
+    let nc = normalize_match_str(candidate);
+    if nq.is_empty() || nc.is_empty() {
+        return false;
+    }
+    if nq == nc {
+        return true;
+    }
+    let tq = translit_cyrillic_to_latin(&nq);
+    let tc = translit_cyrillic_to_latin(&nc);
+    if !tq.is_empty() && tq == tc {
+        return true;
+    }
+    for alias in artist_search_aliases(query) {
+        let na = normalize_match_str(&alias);
+        if na.is_empty() {
+            continue;
+        }
+        if na == nc {
+            return true;
+        }
+        let ta = translit_cyrillic_to_latin(&na);
+        if !ta.is_empty() && ta == tc {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_primary_artist_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_lowercase();
+    const PRESERVED_STAGE_NAMES: &[&str] = &[
+        "tyler, the creator",
+        "earth, wind & fire",
+        "crosby, stills & nash",
+        "crosby, stills, nash & young",
+        "emerson, lake & palmer",
+        "blood, sweat & tears",
+        "peter, paul and mary",
+        "kool & the gang",
+        "simon & garfunkel",
+        "hall & oates",
+        "miyagi & andy panda",
+        "miyagi & эндшпиль",
+    ];
+    for &p in PRESERVED_STAGE_NAMES {
+        if lower == p {
+            return trimmed.to_string();
+        }
+        if lower.starts_with(p) {
+            let rest = trimmed[p.len()..].trim_start();
+            if rest.is_empty()
+                || rest.starts_with(',')
+                || rest.starts_with(';')
+                || rest.to_lowercase().starts_with("feat")
+                || rest.to_lowercase().starts_with("(feat")
+                || rest.to_lowercase().starts_with("ft.")
+                || rest.to_lowercase().starts_with("(ft.")
+            {
+                return trimmed[..p.len()].trim().to_string();
+            }
+        }
+    }
+
+    const DELIMS: &[&str] = &[
+        " (feat.",
+        " (ft.",
+        " feat. ",
+        " feat ",
+        " ft. ",
+        " ft ",
+        " featuring ",
+        " & ",
+        " × ",
+        " x ",
+        ";",
+        "/",
+    ];
+    let mut cut_at = trimmed.len();
+    for (idx, ch) in trimmed.char_indices() {
+        if ch == ',' {
+            let after = trimmed[idx + 1..].trim_start().to_lowercase();
+            // Сохраняем сценические имена вида «Tyler, The Creator»
+            if after.starts_with("the ") {
+                continue;
+            }
+            cut_at = cut_at.min(idx);
+            break;
+        }
+        let rest = &trimmed[idx..];
+        for &d in DELIMS {
+            if let Some(prefix) = rest.get(..d.len()) {
+                if prefix.eq_ignore_ascii_case(d) {
+                    cut_at = cut_at.min(idx);
+                    break;
+                }
+            }
+        }
+        if cut_at < trimmed.len() {
+            break;
+        }
+    }
+    let primary = trimmed[..cut_at].trim();
+    if primary.is_empty() {
+        trimmed.to_string()
+    } else {
+        primary.to_string()
+    }
+}
+
+fn clean_deezer_cover_url(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("/images/artist//"))
+        .map(|s| s.to_string())
 }
 
 /// Сравнивает артистов строго по полным именам/токенам (с поддержкой транслита Kasta ↔ Каста),
@@ -403,14 +612,19 @@ fn is_unknown_artist(artist: &str) -> bool {
     n.is_empty() || n == "неизвестный исполнитель" || n == "unknown artist" || n == "spotify" || n == "soundcloud"
 }
 
-fn fetch_html_with_final_url(url: &str) -> Result<(String, String), String> {
+fn fetch_html_with_timeout(url: &str, timeout_secs: u64) -> Result<(String, String), String> {
     let resp = providers::shared_http_client()
         .get(url)
         .header("User-Agent", BROWSER_UA)
         .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_secs))
         .send()
-        .map_err(|e| format!("Не удалось открыть ссылку: {}", e))?;
+        .map_err(|e| {
+            if e.is_timeout() || e.is_connect() || e.is_request() {
+                providers::rebuild_shared_http_client();
+            }
+            format!("Не удалось открыть ссылку: {}", e)
+        })?;
 
     let final_url = resp.url().to_string();
     let status = resp.status();
@@ -421,6 +635,10 @@ fn fetch_html_with_final_url(url: &str) -> Result<(String, String), String> {
         .text()
         .map_err(|e| format!("Ошибка чтения ответа: {}", e))?;
     Ok((final_url, body))
+}
+
+fn fetch_html_with_final_url(url: &str) -> Result<(String, String), String> {
+    fetch_html_with_timeout(url, 20)
 }
 
 fn extract_json_script_by_id(html: &str, script_id: &str) -> Option<Value> {
@@ -713,19 +931,40 @@ fn invalidate_soundcloud_client_id() {
 }
 
 fn sc_api_get_json(url: &str, params: &[(&str, &str)], timeout_secs: u64) -> Option<Value> {
-    let client = providers::shared_http_client();
+    sc_api_get_json_cancellable(url, params, timeout_secs, None)
+}
+
+fn sc_api_get_json_cancellable(
+    url: &str,
+    params: &[(&str, &str)],
+    timeout_secs: u64,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Option<Value> {
     for attempt in 0..2 {
-        let cid = get_soundcloud_client_id(None).ok()?;
+        if is_gen_cancelled(cancel) {
+            return None;
+        }
+        let cid = get_soundcloud_client_id_cancellable(None, cancel).ok()?;
+        if is_gen_cancelled(cancel) {
+            return None;
+        }
         let mut query: Vec<(&str, &str)> = params.to_vec();
         query.push(("client_id", cid.as_str()));
-        let Ok(resp) = client
+        let client = providers::shared_http_client();
+        let resp = match client
             .get(url)
             .query(&query)
             .header("User-Agent", BROWSER_UA)
             .timeout(Duration::from_secs(timeout_secs))
             .send()
-        else {
-            return None;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if e.is_timeout() || e.is_connect() || e.is_request() {
+                    providers::rebuild_shared_http_client();
+                }
+                return None;
+            }
         };
         if (resp.status().as_u16() == 401 || resp.status().as_u16() == 403) && attempt == 0 {
             invalidate_soundcloud_client_id();
@@ -742,6 +981,16 @@ fn sc_api_get_json(url: &str, params: &[(&str, &str)], timeout_secs: u64) -> Opt
 static SC_CLIENT_ID_REFRESH_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
 
 fn get_soundcloud_client_id(page_html_hint: Option<&str>) -> Result<String, String> {
+    get_soundcloud_client_id_cancellable(page_html_hint, None)
+}
+
+fn get_soundcloud_client_id_cancellable(
+    page_html_hint: Option<&str>,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<String, String> {
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
     let cache = SC_CLIENT_ID_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         match *guard {
@@ -760,6 +1009,9 @@ fn get_soundcloud_client_id(page_html_hint: Option<&str>) -> Result<String, Stri
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
     if let Ok(guard) = cache.lock() {
         match *guard {
             Some(CachedScClientId::Ok(ref cid, cached_at)) if cached_at.elapsed() < SC_CLIENT_ID_TTL => {
@@ -783,38 +1035,61 @@ fn get_soundcloud_client_id(page_html_hint: Option<&str>) -> Result<String, Stri
     let html = if let Some(h) = page_html_hint {
         h
     } else {
-        match fetch_html_with_final_url("https://soundcloud.com") {
+        match fetch_html_with_timeout("https://soundcloud.com", 8) {
             Ok((_, body)) => {
                 html_owned = body;
                 &html_owned
             }
-            Err(e) => return cache_err(e),
+            Err(e) => {
+                if is_gen_cancelled(cancel) {
+                    return Err("cancelled".to_string());
+                }
+                return cache_err(e);
+            }
         }
     };
 
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
+
     let mut script_urls = extract_script_urls_from_html(html);
     if script_urls.is_empty() && page_html_hint.is_some() {
-        if let Ok((_, root_html)) = fetch_html_with_final_url("https://soundcloud.com") {
+        if let Ok((_, root_html)) = fetch_html_with_timeout("https://soundcloud.com", 8) {
             script_urls = extract_script_urls_from_html(&root_html);
         }
     }
 
     for url in script_urls.into_iter().rev().take(10) {
-        if let Ok(resp) = providers::shared_http_client()
+        if is_gen_cancelled(cancel) {
+            return Err("cancelled".to_string());
+        }
+        match providers::shared_http_client()
             .get(&url)
             .header("User-Agent", BROWSER_UA)
-            .timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(6))
             .send()
         {
-            if let Ok(js) = resp.text() {
-                if let Some(cid) = find_client_id_in_js(&js) {
-                    if let Ok(mut guard) = cache.lock() {
-                        *guard = Some(CachedScClientId::Ok(cid.clone(), Instant::now()));
+            Ok(resp) => {
+                if let Ok(js) = resp.text() {
+                    if let Some(cid) = find_client_id_in_js(&js) {
+                        if let Ok(mut guard) = cache.lock() {
+                            *guard = Some(CachedScClientId::Ok(cid.clone(), Instant::now()));
+                        }
+                        return Ok(cid);
                     }
-                    return Ok(cid);
+                }
+            }
+            Err(e) => {
+                if e.is_timeout() || e.is_connect() || e.is_request() {
+                    providers::rebuild_shared_http_client();
                 }
             }
         }
+    }
+
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
     }
 
     cache_err("Не удалось получить клиентский ключ SoundCloud".to_string())
@@ -1163,6 +1438,17 @@ fn search_soundcloud_fallback(
     entry: &ParsedExternalTrack,
     origin_source: &str,
 ) -> Option<TrackItem> {
+    search_soundcloud_fallback_cancellable(entry, origin_source, None)
+}
+
+fn search_soundcloud_fallback_cancellable(
+    entry: &ParsedExternalTrack,
+    origin_source: &str,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Option<TrackItem> {
+    if is_gen_cancelled(cancel) {
+        return None;
+    }
     let clean_title = strip_brackets(&entry.title);
     let has_artist = !is_unknown_artist(&entry.artist);
     let query = if !has_artist {
@@ -1171,10 +1457,11 @@ fn search_soundcloud_fallback(
         format!("{} {}", entry.artist, clean_title)
     };
 
-    let json = sc_api_get_json(
+    let json = sc_api_get_json_cancellable(
         "https://api-v2.soundcloud.com/search/tracks",
         &[("q", query.as_str()), ("limit", "15")],
-        12,
+        10,
+        cancel,
     )?;
     let collection = json.get("collection").and_then(|v| v.as_array())?;
 
@@ -1339,19 +1626,26 @@ fn fetch_sc_track_json_fresh(id_part: &str, perm_part: &str, cid: &str) -> Resul
             "https://api-v2.soundcloud.com/tracks/{}?client_id={}",
             id_part, cid
         );
-        if let Ok(resp) = providers::shared_http_client()
+        match providers::shared_http_client()
             .get(&url)
             .header("User-Agent", BROWSER_UA)
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(12))
             .send()
         {
-            let status = resp.status();
-            if status.is_success() {
-                if let Ok(val) = resp.json::<Value>() {
-                    return Ok(val);
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    if let Ok(val) = resp.json::<Value>() {
+                        return Ok(val);
+                    }
+                } else if status.as_u16() == 401 || status.as_u16() == 403 {
+                    auth_err = Some(format!("SoundCloud API HTTP {}", status.as_u16()));
                 }
-            } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                auth_err = Some(format!("SoundCloud API HTTP {}", status.as_u16()));
+            }
+            Err(e) => {
+                if e.is_timeout() || e.is_connect() || e.is_request() {
+                    providers::rebuild_shared_http_client();
+                }
             }
         }
     }
@@ -1361,9 +1655,14 @@ fn fetch_sc_track_json_fresh(id_part: &str, perm_part: &str, cid: &str) -> Resul
             .get("https://api-v2.soundcloud.com/resolve")
             .query(&[("url", perm_part), ("client_id", cid)])
             .header("User-Agent", BROWSER_UA)
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(12))
             .send()
-            .map_err(|e| format!("Ошибка резолва SoundCloud: {}", e))?
+            .map_err(|e| {
+                if e.is_timeout() || e.is_connect() || e.is_request() {
+                    providers::rebuild_shared_http_client();
+                }
+                format!("Ошибка резолва SoundCloud: {}", e)
+            })?
             .error_for_status()
             .map_err(|e| format!("SoundCloud resolve error: {}", e))?;
         return resp.json::<Value>().map_err(|e| e.to_string());
@@ -1650,7 +1949,12 @@ fn download_hls_segments(
         .header("User-Agent", BROWSER_UA)
         .timeout(Duration::from_secs(20))
         .send()
-        .map_err(|e| format!("Ошибка загрузки HLS манифеста: {}", e))?
+        .map_err(|e| {
+            if e.is_timeout() || e.is_connect() || e.is_request() {
+                providers::rebuild_shared_http_client();
+            }
+            format!("Ошибка загрузки HLS манифеста: {}", e)
+        })?
         .error_for_status()
         .map_err(|e| format!("SoundCloud HLS ошибка: {}", e))?;
     let m3u8_text = resp.text().map_err(|e| e.to_string())?;
@@ -1730,26 +2034,33 @@ fn download_hls_segments(
                     if is_gen_cancelled(cancel) {
                         break;
                     }
-                    if let Ok(r) = providers::shared_http_client()
+                    match providers::shared_http_client()
                         .get(seg_url)
                         .header("User-Agent", BROWSER_UA)
-                        .timeout(Duration::from_secs(20))
+                        .timeout(Duration::from_secs(15))
                         .send()
                     {
-                        if let Ok(ok_r) = r.error_for_status() {
-                            if let Ok(b) = ok_r.bytes() {
-                                if !b.is_empty() {
-                                    let prev = bytes_ref
-                                        .fetch_add(b.len(), std::sync::atomic::Ordering::Relaxed);
-                                    if prev.saturating_add(b.len()) > MAX_HLS_TOTAL_BYTES {
-                                        ovf_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Ok(r) => {
+                            if let Ok(ok_r) = r.error_for_status() {
+                                if let Ok(b) = ok_r.bytes() {
+                                    if !b.is_empty() {
+                                        let prev = bytes_ref
+                                            .fetch_add(b.len(), std::sync::atomic::Ordering::Relaxed);
+                                        if prev.saturating_add(b.len()) > MAX_HLS_TOTAL_BYTES {
+                                            ovf_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            break;
+                                        }
+                                        if let Ok(mut guard) = res_ref.lock() {
+                                            guard[i] = Some(b.to_vec());
+                                        }
                                         break;
                                     }
-                                    if let Ok(mut guard) = res_ref.lock() {
-                                        guard[i] = Some(b.to_vec());
-                                    }
-                                    break;
                                 }
+                            }
+                        }
+                        Err(e) => {
+                            if e.is_timeout() || e.is_connect() || e.is_request() {
+                                providers::rebuild_shared_http_client();
                             }
                         }
                     }
@@ -1815,7 +2126,7 @@ pub fn resolve_soundcloud_audio_source_cancellable(
         if is_gen_cancelled(cancel) {
             return Err("cancelled".to_string());
         }
-        let cid = get_soundcloud_client_id(None)?;
+        let cid = get_soundcloud_client_id_cancellable(None, cancel)?;
         if is_gen_cancelled(cancel) {
             return Err("cancelled".to_string());
         }
@@ -1852,7 +2163,12 @@ pub fn resolve_soundcloud_audio_source_cancellable(
             .header("User-Agent", BROWSER_UA)
             .timeout(Duration::from_secs(12))
             .send()
-            .map_err(|e| format!("Ошибка запроса потока SoundCloud: {}", e))?;
+            .map_err(|e| {
+                if e.is_timeout() || e.is_connect() || e.is_request() {
+                    providers::rebuild_shared_http_client();
+                }
+                format!("Ошибка запроса потока SoundCloud: {}", e)
+            })?;
         if (resp.status().as_u16() == 401 || resp.status().as_u16() == 403) && attempt == 0 {
             invalidate_soundcloud_client_id();
             continue;
@@ -2407,6 +2723,18 @@ pub fn find_sc_fallback_for_track(
     title: &str,
     duration_seconds: u64,
 ) -> Option<String> {
+    find_sc_fallback_for_track_cancellable(artist, title, duration_seconds, None)
+}
+
+pub fn find_sc_fallback_for_track_cancellable(
+    artist: &str,
+    title: &str,
+    duration_seconds: u64,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Option<String> {
+    if is_gen_cancelled(cancel) {
+        return None;
+    }
     let entry = ParsedExternalTrack {
         title: title.to_string(),
         artist: artist.to_string(),
@@ -2416,9 +2744,31 @@ pub fn find_sc_fallback_for_track(
         sc_id: None,
         sc_permalink_url: None,
         sc_playable: false,
-                    is_explicit: false,
+        is_explicit: false,
     };
-    search_soundcloud_fallback(&entry, "soundcloud").map(|tr| tr.audio_url)
+    search_soundcloud_fallback_cancellable(&entry, "soundcloud", cancel).map(|tr| tr.audio_url)
+}
+
+pub fn resolve_soundcloud_fallback_for_meta_cancellable(
+    artist: &str,
+    title: &str,
+    duration_seconds: u64,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<ResolvedAudioSource, String> {
+    if is_gen_cancelled(cancel) {
+        return Err("cancelled".to_string());
+    }
+    let clean_title = strip_brackets(title);
+    let sc_url = find_sc_fallback_for_track_cancellable(artist, title, duration_seconds, cancel)
+        .or_else(|| {
+            if !is_gen_cancelled(cancel) && !clean_title.is_empty() && clean_title != title {
+                find_sc_fallback_for_track_cancellable(artist, &clean_title, duration_seconds, cancel)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| format!("Не удалось найти аудиопоток для «{} — {}»", artist, title))?;
+    resolve_soundcloud_audio_source_cancellable(&sc_url, cancel)
 }
 
 /// Поиск артистов и треков в каталоге SoundCloud (для артистов/треков, которых нет на Яндекс Музыке).
@@ -2871,15 +3221,19 @@ pub fn parse_sp_audio_url(url: &str) -> Option<(String, String, u64)> {
     Some((artist, title, dur))
 }
 
-/// Разрешает аудиопоток для трека из глобального Spotify-каталога (`sp://track/...`):
-/// при совпадении на Яндекс Музыке возвращает прямой URL (`ProgressiveUrl`) для мгновенного стриминга без буферизации всего файла,
-/// иначе подбирает оригинальный поток с SoundCloud (с поддержкой отмены по `play_gen`).
-pub fn resolve_spotify_catalog_audio_source_cancellable(
+pub struct DetailedSpotifyAudioSource {
+    pub source: ResolvedAudioSource,
+    pub yandex_audio_url: Option<String>,
+}
+
+/// Разрешает аудиопоток для трека из глобального Spotify-каталога (`sp://track/...`),
+/// дополнительно возвращая ключ `ym://...`, если поток взят с Яндекс Музыки (для инвалидации кэша и фоллбэка в `audio.rs`).
+pub fn resolve_spotify_catalog_audio_source_detailed_cancellable(
     sp_url: &str,
     ym_token: Option<&str>,
     fallback_meta: Option<(&str, &str, u64)>,
     cancel: Option<(&Arc<AtomicU64>, u64)>,
-) -> Result<ResolvedAudioSource, String> {
+) -> Result<DetailedSpotifyAudioSource, String> {
     if is_gen_cancelled(cancel) {
         return Err("cancelled".to_string());
     }
@@ -2909,7 +3263,10 @@ pub fn resolve_spotify_catalog_audio_source_cancellable(
             }
             if let Ok(stream_url) = providers::resolve_yandex_stream_url(tok, &ym_track.audio_url) {
                 if !stream_url.trim().is_empty() {
-                    return Ok(ResolvedAudioSource::ProgressiveUrl(stream_url));
+                    return Ok(DetailedSpotifyAudioSource {
+                        source: ResolvedAudioSource::ProgressiveUrl(stream_url),
+                        yandex_audio_url: Some(ym_track.audio_url),
+                    });
                 }
             }
         }
@@ -2920,17 +3277,29 @@ pub fn resolve_spotify_catalog_audio_source_cancellable(
     }
 
     // 2. Иначе (треки удалены из ЯМ или ЯМ не подключён) — подбираем оригинал на SoundCloud
-    let clean_title = strip_brackets(&title);
-    let sc_url = find_sc_fallback_for_track(&artist, &title, duration_seconds)
-        .or_else(|| {
-            if !is_gen_cancelled(cancel) && !clean_title.is_empty() && clean_title != title {
-                find_sc_fallback_for_track(&artist, &clean_title, duration_seconds)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| format!("Не удалось найти аудиопоток для «{} — {}»", artist, title))?;
-    resolve_soundcloud_audio_source_cancellable(&sc_url, cancel)
+    let source = resolve_soundcloud_fallback_for_meta_cancellable(
+        &artist,
+        &title,
+        duration_seconds,
+        cancel,
+    )?;
+    Ok(DetailedSpotifyAudioSource {
+        source,
+        yandex_audio_url: None,
+    })
+}
+
+/// Разрешает аудиопоток для трека из глобального Spotify-каталога (`sp://track/...`):
+/// при совпадении на Яндекс Музыке возвращает прямой URL (`ProgressiveUrl`) для мгновенного стриминга без буферизации всего файла,
+/// иначе подбирает оригинальный поток с SoundCloud (с поддержкой отмены по `play_gen`).
+pub fn resolve_spotify_catalog_audio_source_cancellable(
+    sp_url: &str,
+    ym_token: Option<&str>,
+    fallback_meta: Option<(&str, &str, u64)>,
+    cancel: Option<(&Arc<AtomicU64>, u64)>,
+) -> Result<ResolvedAudioSource, String> {
+    resolve_spotify_catalog_audio_source_detailed_cancellable(sp_url, ym_token, fallback_meta, cancel)
+        .map(|d| d.source)
 }
 
 /// Скачивает аудиопоток для трека из глобального Spotify-каталога (`sp://track/...`):
@@ -3074,6 +3443,76 @@ fn parse_deezer_track_value(v: &Value, album_override: Option<(&str, Option<&str
     })
 }
 
+fn search_deezer_artists_raw(
+    client: &reqwest::blocking::Client,
+    query: &str,
+    limit: usize,
+    timeout_secs: u64,
+) -> Option<Value> {
+    let lim_str = limit.to_string();
+    client
+        .get("https://api.deezer.com/search/artist")
+        .query(&[("q", query), ("limit", lim_str.as_str())])
+        .header("User-Agent", BROWSER_UA)
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+        .ok()
+        .and_then(|r| r.json::<Value>().ok())
+        .and_then(deezer_json_ok)
+}
+
+fn opposite_script_aliases_for_query(q: &str) -> Vec<String> {
+    let q_cyr = text_has_cyrillic(q);
+    let aliases = artist_search_aliases(q);
+    let mut opp: Vec<String> = aliases
+        .iter()
+        .filter(|a| text_has_cyrillic(a) != q_cyr)
+        .take(2)
+        .cloned()
+        .collect();
+    if opp.is_empty() {
+        opp = aliases.into_iter().take(1).collect();
+    }
+    opp
+}
+
+fn artist_candidate_match_tier(q: &str, all_queries: &[String], candidate_name: &str) -> u8 {
+    if exact_solo_artist_match(q, candidate_name) {
+        return 3;
+    }
+    let nc = normalize_match_str(candidate_name);
+    if nc.is_empty() {
+        return 0;
+    }
+    let tc = translit_cyrillic_to_latin(&nc);
+    let padded_nc = format!(" {} ", nc);
+    let padded_tc = format!(" {} ", tc);
+
+    let mut best_tier = 0u8;
+    for mq in all_queries {
+        let nm = normalize_match_str(mq);
+        let len = nm.chars().count();
+        if len < 2 {
+            continue;
+        }
+        let tm = translit_cyrillic_to_latin(&nm);
+        let starts_word = nc.starts_with(&format!("{} ", nm))
+            || (!tm.is_empty() && tc.starts_with(&format!("{} ", tm)));
+        let starts_prefix = len >= 3
+            && (nc.starts_with(&nm) || (!tm.is_empty() && tc.starts_with(&tm)));
+        if starts_word || starts_prefix {
+            best_tier = best_tier.max(2);
+            continue;
+        }
+        let whole_word = padded_nc.contains(&format!(" {} ", nm))
+            || (!tm.is_empty() && padded_tc.contains(&format!(" {} ", tm)));
+        if whole_word {
+            best_tier = best_tier.max(1);
+        }
+    }
+    best_tier
+}
+
 /// Поиск по глобальному каталогу (режим «Spotify»): артисты, их хиты и треки.
 pub fn search_spotify_catalog(
     query: &str,
@@ -3086,20 +3525,22 @@ pub fn search_spotify_catalog(
     let client_arc = providers::shared_http_client();
     let client = client_arc.as_ref();
     let lim_str = limit.clamp(8, 30).to_string();
+    let opp_aliases = opposite_script_aliases_for_query(q);
+    let mut all_match_queries: Vec<String> = vec![q.to_string()];
+    for a in artist_search_aliases(q) {
+        if !all_match_queries.iter().any(|x| x.eq_ignore_ascii_case(&a)) {
+            all_match_queries.push(a);
+        }
+    }
 
-    // Запускаем поиск артистов и общий поиск треков ПАРАЛЛЕЛЬНО
-    let (artists_val, tracks_val) = std::thread::scope(|s| {
-        let h_art = s.spawn(|| {
-            client
-                .get("https://api.deezer.com/search/artist")
-                .query(&[("q", q), ("limit", "8")])
-                .header("User-Agent", BROWSER_UA)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .ok()
-                .and_then(|r| r.json::<Value>().ok())
-                .and_then(deezer_json_ok)
-        });
+    // Запускаем поиск артистов (основной запрос + противоположный скрипт) и общий поиск треков ПАРАЛЛЕЛЬНО
+    let (artists_vals, tracks_val) = std::thread::scope(|s| {
+        let mut art_handles = Vec::with_capacity(1 + opp_aliases.len());
+        art_handles.push(s.spawn(|| search_deezer_artists_raw(client, q, 20, 5)));
+        for alias in &opp_aliases {
+            let alias_ref = alias.as_str();
+            art_handles.push(s.spawn(move || search_deezer_artists_raw(client, alias_ref, 20, 5)));
+        }
         let h_tr = s.spawn(|| {
             client
                 .get("https://api.deezer.com/search")
@@ -3111,46 +3552,99 @@ pub fn search_spotify_catalog(
                 .and_then(|r| r.json::<Value>().ok())
                 .and_then(deezer_json_ok)
         });
-        (h_art.join().ok().flatten(), h_tr.join().ok().flatten())
+        let vals: Vec<Value> = art_handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect();
+        (vals, h_tr.join().ok().flatten())
     });
 
-    let mut artists: Vec<providers::SearchArtistItem> = Vec::new();
-    let mut tracks: Vec<TrackItem> = Vec::new();
-    let mut seen_track_keys: HashSet<String> = HashSet::new();
-    let mut exact_artist_id: Option<u64> = None;
+    struct ScoredArtistCand {
+        aid: u64,
+        name: String,
+        cover_url: Option<String>,
+        nb_fan: u64,
+        nb_album: u64,
+        tier: u8,
+    }
 
-    if let Some(val) = artists_val {
-        if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
-            let mut seen_art = HashSet::new();
-            for a in arr {
-                let Some(aid) = a.get("id").and_then(|x| x.as_u64()) else {
-                    continue;
-                };
-                let Some(name) = a.get("name").and_then(|x| x.as_str()).map(clean_text) else {
-                    continue;
-                };
-                if name.is_empty() || !seen_art.insert(aid) {
-                    continue;
-                }
-                let nb_fan = a.get("nb_fan").and_then(|x| x.as_u64()).unwrap_or(0);
-                if exact_artist_id.is_none() && artist_match_score(q, &name) >= 0.9 && nb_fan >= 500 {
-                    exact_artist_id = Some(aid);
-                }
-                let cover = a
-                    .get("picture_big")
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    let mut dedup_by_canon: HashMap<String, ScoredArtistCand> = HashMap::new();
+
+    for val in artists_vals {
+        let Some(arr) = val.get("data").and_then(|x| x.as_array()) else {
+            continue;
+        };
+        for a in arr {
+            let Some(aid) = a.get("id").and_then(|x| x.as_u64()) else {
+                continue;
+            };
+            if !seen_ids.insert(aid) {
+                continue;
+            }
+            let Some(name) = a.get("name").and_then(|x| x.as_str()).map(clean_text) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let tier = artist_candidate_match_tier(q, &all_match_queries, &name);
+            if tier == 0 {
+                continue;
+            }
+            let nb_fan = a.get("nb_fan").and_then(|x| x.as_u64()).unwrap_or(0);
+            let nb_album = a.get("nb_album").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cover_url = clean_deezer_cover_url(
+                a.get("picture_big")
                     .or_else(|| a.get("picture_medium"))
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string());
-                let nb_album = a.get("nb_album").and_then(|x| x.as_u64()).unwrap_or(0);
-                artists.push(providers::SearchArtistItem {
-                    id: format!("sp-artist:{}", aid),
-                    name,
-                    cover_url: cover,
-                    tracks_count: nb_album,
-                });
+                    .and_then(|x| x.as_str()),
+            );
+            let canon_key = canonical_artist_dedup_key(&name);
+            if canon_key.is_empty() {
+                continue;
+            }
+            let cand = ScoredArtistCand {
+                aid,
+                name,
+                cover_url,
+                nb_fan,
+                nb_album,
+                tier,
+            };
+            let rank = |c: &ScoredArtistCand| (c.tier, c.nb_album > 0, c.nb_fan, c.nb_album);
+            match dedup_by_canon.get(&canon_key) {
+                Some(existing) if rank(existing) >= rank(&cand) => {}
+                _ => {
+                    dedup_by_canon.insert(canon_key, cand);
+                }
             }
         }
     }
+
+    let mut ranked: Vec<ScoredArtistCand> = dedup_by_canon.into_values().collect();
+    ranked.sort_by(|a, b| {
+        (b.tier, b.nb_album > 0, b.nb_fan, b.nb_album)
+            .cmp(&(a.tier, a.nb_album > 0, a.nb_fan, a.nb_album))
+    });
+
+    let exact_artist_id: Option<u64> = ranked
+        .first()
+        .filter(|top| top.tier == 3 && (top.nb_album > 0 || top.nb_fan >= 100))
+        .map(|top| top.aid);
+
+    let artists: Vec<providers::SearchArtistItem> = ranked
+        .into_iter()
+        .take(12)
+        .map(|c| providers::SearchArtistItem {
+            id: format!("sp-artist:{}", c.aid),
+            name: c.name,
+            cover_url: c.cover_url,
+            tracks_count: c.nb_album,
+        })
+        .collect();
+
+    let mut tracks: Vec<TrackItem> = Vec::new();
+    let mut seen_track_keys: HashSet<String> = HashSet::new();
 
     // 2. Если нашёлся точный популярный артист (например FACE) — подтягиваем его топ-треки
     if let Some(aid) = exact_artist_id {
@@ -3202,54 +3696,67 @@ pub fn search_spotify_catalog(
     (artists, tracks)
 }
 
-/// Загружает карточку артиста из глобального каталога Deezer/Spotify (без фоллбэка на SoundCloud).
-pub fn fetch_spotify_artist_profile_only(
-    artist_name: &str,
-    artist_id: Option<&str>,
-) -> Result<providers::ArtistProfile, String> {
-    let client_arc = providers::shared_http_client();
-    let client = client_arc.as_ref();
-    let mut resolved_num_id: Option<u64> = artist_id
-        .and_then(|s| s.strip_prefix("sp-artist:"))
-        .and_then(|s| s.trim().parse::<u64>().ok());
+fn find_best_deezer_artist_candidate(
+    client: &reqwest::blocking::Client,
+    primary_name: &str,
+) -> Option<(u64, u64, u64, String)> {
+    let clean = primary_name.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let opp_aliases = opposite_script_aliases_for_query(clean);
+    let results: Vec<Value> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(1 + opp_aliases.len());
+        handles.push(s.spawn(|| search_deezer_artists_raw(client, clean, 20, 7)));
+        for alias in &opp_aliases {
+            let alias_ref = alias.as_str();
+            handles.push(s.spawn(move || search_deezer_artists_raw(client, alias_ref, 20, 7)));
+        }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
 
-    let clean_name = artist_name.trim();
-    if resolved_num_id.is_none() && !clean_name.is_empty() {
-        if let Ok(resp) = client
-            .get("https://api.deezer.com/search/artist")
-            .query(&[("q", clean_name), ("limit", "8")])
-            .header("User-Agent", BROWSER_UA)
-            .timeout(Duration::from_secs(7))
-            .send()
-        {
-            if let Some(val) = resp.json::<Value>().ok().and_then(deezer_json_ok) {
-                if let Some(arr) = val.get("data").and_then(|x| x.as_array()) {
-                    let mut matches: Vec<&Value> = arr
-                        .iter()
-                        .filter(|a| {
-                            a.get("name")
-                                .and_then(|x| x.as_str())
-                                .map(|n| artist_match_score(clean_name, n) >= 0.9)
-                                .unwrap_or(false)
-                        })
-                        .collect();
-                    matches.sort_by(|a, b| {
-                        let fa = a.get("nb_fan").and_then(|x| x.as_u64()).unwrap_or(0);
-                        let fb = b.get("nb_fan").and_then(|x| x.as_u64()).unwrap_or(0);
-                        fb.cmp(&fa)
-                    });
-                    resolved_num_id = matches
-                        .first()
-                        .and_then(|a| a.get("id").and_then(|x| x.as_u64()));
-                }
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    let mut best: Option<(u64, u64, u64, String)> = None;
+    for val in results {
+        let Some(arr) = val.get("data").and_then(|x| x.as_array()) else {
+            continue;
+        };
+        for a in arr {
+            let Some(aid) = a.get("id").and_then(|x| x.as_u64()) else {
+                continue;
+            };
+            if !seen_ids.insert(aid) {
+                continue;
+            }
+            let Some(name) = a.get("name").and_then(|x| x.as_str()).map(clean_text) else {
+                continue;
+            };
+            if !exact_solo_artist_match(clean, &name) {
+                continue;
+            }
+            let nb_fan = a.get("nb_fan").and_then(|x| x.as_u64()).unwrap_or(0);
+            let nb_album = a.get("nb_album").and_then(|x| x.as_u64()).unwrap_or(0);
+            let cand_rank = (nb_album > 0, nb_fan, nb_album);
+            let better = match &best {
+                None => true,
+                Some((_, bf, ba, _)) => cand_rank > (*ba > 0, *bf, *ba),
+            };
+            if better {
+                best = Some((aid, nb_fan, nb_album, name));
             }
         }
     }
+    best
+}
 
-    let Some(aid) = resolved_num_id else {
-        return Err("Артист не найден в глобальном каталоге Spotify".to_string());
-    };
-
+fn fetch_deezer_artist_profile_by_id(
+    client: &reqwest::blocking::Client,
+    aid: u64,
+    fallback_name: &str,
+) -> Result<providers::ArtistProfile, String> {
     let info_url = format!("https://api.deezer.com/artist/{}", aid);
     let top_url = format!("https://api.deezer.com/artist/{}/top", aid);
     let albums_url = format!("https://api.deezer.com/artist/{}/albums", aid);
@@ -3281,7 +3788,7 @@ pub fn fetch_spotify_artist_profile_only(
         let h_alb = s.spawn(|| {
             client
                 .get(&albums_url)
-                .query(&[("limit", "40")])
+                .query(&[("limit", "100")])
                 .header("User-Agent", BROWSER_UA)
                 .timeout(Duration::from_secs(8))
                 .send()
@@ -3318,13 +3825,13 @@ pub fn fetch_spotify_artist_profile_only(
         .and_then(|x| x.as_str())
         .map(clean_text)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| clean_name.to_string());
-    let cover_url = info
-        .get("picture_xl")
-        .or_else(|| info.get("picture_big"))
-        .or_else(|| info.get("picture_medium"))
-        .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
+        .unwrap_or_else(|| fallback_name.to_string());
+    let cover_url = clean_deezer_cover_url(
+        info.get("picture_xl")
+            .or_else(|| info.get("picture_big"))
+            .or_else(|| info.get("picture_medium"))
+            .and_then(|x| x.as_str()),
+    );
     let nb_fan = info.get("nb_fan").and_then(|x| x.as_u64()).unwrap_or(0);
     let nb_album = info.get("nb_album").and_then(|x| x.as_u64()).unwrap_or(0);
 
@@ -3354,11 +3861,11 @@ pub fn fetch_spotify_artist_profile_only(
                 .as_deref()
                 .and_then(|d| d.split('-').next())
                 .and_then(|y| y.parse::<u64>().ok());
-            let al_cover = al
-                .get("cover_big")
-                .or_else(|| al.get("cover_medium"))
-                .and_then(|x| x.as_str())
-                .map(|s| s.to_string());
+            let al_cover = clean_deezer_cover_url(
+                al.get("cover_big")
+                    .or_else(|| al.get("cover_medium"))
+                    .and_then(|x| x.as_str()),
+            );
             let rec_type = al
                 .get("record_type")
                 .and_then(|x| x.as_str())
@@ -3384,11 +3891,11 @@ pub fn fetch_spotify_artist_profile_only(
             let Some(sname) = sa.get("name").and_then(|x| x.as_str()).map(clean_text) else {
                 continue;
             };
-            let scov = sa
-                .get("picture_big")
-                .or_else(|| sa.get("picture_medium"))
-                .and_then(|x| x.as_str())
-                .map(|s| s.to_string());
+            let scov = clean_deezer_cover_url(
+                sa.get("picture_big")
+                    .or_else(|| sa.get("picture_medium"))
+                    .and_then(|x| x.as_str()),
+            );
             similar_artists.push(providers::SimilarArtist {
                 id: format!("sp-artist:{}", sid),
                 name: sname,
@@ -3415,6 +3922,57 @@ pub fn fetch_spotify_artist_profile_only(
     })
 }
 
+/// Загружает карточку артиста из глобального каталога Deezer/Spotify (без фоллбэка на SoundCloud).
+pub fn fetch_spotify_artist_profile_only(
+    artist_name: &str,
+    artist_id: Option<&str>,
+) -> Result<providers::ArtistProfile, String> {
+    let client_arc = providers::shared_http_client();
+    let client = client_arc.as_ref();
+    let explicit_num_id: Option<u64> = artist_id
+        .and_then(|s| s.strip_prefix("sp-artist:"))
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    let primary_name = extract_primary_artist_name(artist_name);
+
+    if let Some(aid) = explicit_num_id {
+        let profile = fetch_deezer_artist_profile_by_id(client, aid, &primary_name)?;
+        if !primary_name.is_empty() {
+            let is_empty = profile.all_tracks.is_empty();
+            let name_mismatch = !exact_solo_artist_match(&primary_name, &profile.name);
+            let is_weak = profile.likes_count < 5_000;
+            if is_empty || name_mismatch || is_weak {
+                if let Some((better_id, better_fans, better_albums, _)) =
+                    find_best_deezer_artist_candidate(client, &primary_name)
+                {
+                    if better_id != aid {
+                        let should_upgrade = (is_empty && better_albums > 0)
+                            || name_mismatch
+                            || (is_weak
+                                && better_fans >= 10_000
+                                && better_fans >= profile.likes_count.saturating_mul(10));
+                        if should_upgrade {
+                            if let Ok(better_prof) =
+                                fetch_deezer_artist_profile_by_id(client, better_id, &primary_name)
+                            {
+                                if !better_prof.all_tracks.is_empty() || is_empty {
+                                    return Ok(better_prof);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(profile);
+    }
+
+    let Some((aid, _, _, _)) = find_best_deezer_artist_candidate(client, &primary_name) else {
+        return Err("Артист не найден в глобальном каталоге Spotify".to_string());
+    };
+    fetch_deezer_artist_profile_by_id(client, aid, &primary_name)
+}
+
 /// Нормализует имя артиста для строгой дедупликации карточек между ЯМ, Spotify и SoundCloud.
 pub fn normalize_artist_search_key(name: &str) -> String {
     normalize_match_str(name)
@@ -3437,6 +3995,51 @@ fn profile_has_cyrillic(p: &providers::ArtistProfile) -> bool {
     cyr * 4 >= total
 }
 
+fn profile_significant_tokens(p: &providers::ArtistProfile) -> HashSet<String> {
+    const STOP: &[&str] = &[
+        "feat", "remix", "prod", "intro", "outro", "interlude", "official", "audio", "version",
+        "single", "album", "live", "edit", "radio", "original", "part", "with", "from", "that",
+        "this", "your", "love", "night", "time", "back", "down", "song", "music", "track",
+    ];
+    let mut set = HashSet::new();
+    for title in p
+        .all_tracks
+        .iter()
+        .chain(p.popular_tracks.iter())
+        .map(|t| t.title.as_str())
+        .chain(p.albums.iter().map(|a| a.title.as_str()))
+    {
+        for tok in word_tokens(&strip_brackets(title)) {
+            if tok.chars().count() >= 4 && !STOP.contains(&tok.as_str()) {
+                set.insert(tok);
+            }
+        }
+    }
+    set
+}
+
+fn has_shared_significant_tokens(
+    primary: &providers::ArtistProfile,
+    candidate: &providers::ArtistProfile,
+) -> bool {
+    let a = profile_significant_tokens(primary);
+    if a.is_empty() {
+        return false;
+    }
+    let b = profile_significant_tokens(candidate);
+    let mut shared = 0usize;
+    for tok in a.intersection(&b) {
+        if tok.chars().count() >= 6 {
+            return true;
+        }
+        shared += 1;
+        if shared >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Проверяет, что два профиля с разных платформ относятся к одному и тому же артисту,
 /// а не к случайному тёзке (например, Eurodance «Face» vs рэпер «FACE»).
 pub fn profiles_likely_same_artist(
@@ -3444,7 +4047,7 @@ pub fn profiles_likely_same_artist(
     candidate: &providers::ArtistProfile,
 ) -> bool {
     let names_ok = providers::names_match_ci(&primary.name, &candidate.name)
-        || artist_match_score(&primary.name, &candidate.name) >= 0.90;
+        || exact_solo_artist_match(&primary.name, &candidate.name);
     if !names_ok {
         return false;
     }
@@ -3484,18 +4087,22 @@ pub fn profiles_likely_same_artist(
     let prim_cyr = profile_has_cyrillic(primary);
     let cand_cyr = profile_has_cyrillic(candidate);
 
-    // Если один из каталогов почти пустой (например, часть дискографии удалена) — допускаем слияние при совместимости языка
-    if primary.all_tracks.len() < 4 || candidate.all_tracks.len() < 4 {
-        if prim_cyr && !cand_cyr && candidate.all_tracks.len() >= 3 {
-            return false;
-        }
-        return true;
+    // При 0 общих треков/альбомов НИКОГДА не склеиваем разноязычных тёзок (даже если треков < 4,
+    // например 2-трековый Eurodance «Face» на ЯМ vs русскоязычный рэпер «FACE»).
+    if prim_cyr != cand_cyr {
+        return false;
     }
 
-    // SoundCloud часто хранит эксклюзивы/неизданные треки, которых нет в официальных каталогах —
-    // допускаем слияние SC при совпадении скрипта/языка
-    if candidate.id.starts_with("sc-artist") && prim_cyr == cand_cyr {
-        return true;
+    let either_sc = primary.id.starts_with("sc-artist") || candidate.id.starts_with("sc-artist");
+    let either_small = primary.all_tracks.len() < 4 || candidate.all_tracks.len() < 4;
+
+    if either_sc || either_small {
+        // Для SC или неполной дискографии с 0 пересечений: требуем совпадения скрипта (уже проверено)
+        // И либо кириллический репертуар/имя, либо общие значимые токены в названиях треков/альбомов.
+        if prim_cyr {
+            return true;
+        }
+        return has_shared_significant_tokens(primary, candidate);
     }
 
     // Оба профиля имеют >= 4 треков и 0 общих треков/альбомов — это почти наверняка разные тёзки
@@ -3606,6 +4213,202 @@ pub fn merge_artist_profiles(primary: &mut providers::ArtistProfile, extra: prov
 }
 
 /// Объединяет профили одного артиста с 3 платформ (Spotify + Яндекс Музыка + SoundCloud)
+/// в единую карточку с учётом предпочтительного источника (`preferred_source`),
+/// отбрасыванием выбивающегося тёзки при согласии двух других площадок и дедупликацией.
+pub fn unify_three_platform_profiles_with_pref(
+    ym_res: Result<providers::ArtistProfile, String>,
+    sp_res: Result<providers::ArtistProfile, String>,
+    sc_res: Result<providers::ArtistProfile, String>,
+    requested_name: &str,
+    preferred_source: Option<&str>,
+) -> Result<providers::ArtistProfile, String> {
+    let raw_ym = ym_res.ok();
+    let raw_sp = sp_res.ok();
+    let raw_sc = sc_res.ok();
+
+    let is_usable = |p: &providers::ArtistProfile| {
+        !p.all_tracks.is_empty() || !p.popular_tracks.is_empty()
+    };
+
+    let mut ym_opt = raw_ym.as_ref().filter(|p| is_usable(p)).cloned();
+    let mut sp_opt = raw_sp.as_ref().filter(|p| is_usable(p)).cloned();
+    let mut sc_opt = raw_sc.as_ref().filter(|p| is_usable(p)).cloned();
+
+    let pref = preferred_source
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    // 1. Попарная проверка согласия между площадками: если 2 площадки совпадают,
+    // а 3-я не совпадает ни с одной из них — отбрасываем 3-ю как иностранного тёзку/выброс.
+    if ym_opt.is_some() && sp_opt.is_some() && sc_opt.is_some() {
+        let ym_ref = ym_opt.as_ref().unwrap();
+        let sp_ref = sp_opt.as_ref().unwrap();
+        let sc_ref = sc_opt.as_ref().unwrap();
+        let ym_sc = profiles_likely_same_artist(ym_ref, sc_ref);
+        let ym_sp = profiles_likely_same_artist(ym_ref, sp_ref);
+        let sp_sc = profiles_likely_same_artist(sp_ref, sc_ref);
+
+        if ym_sc && !ym_sp && !sp_sc && pref.as_deref() != Some("spotify") {
+            sp_opt = None;
+        } else if ym_sp && !ym_sc && !sp_sc && pref.as_deref() != Some("soundcloud") {
+            sc_opt = None;
+        } else if sp_sc && !ym_sp && !ym_sc && pref.as_deref() != Some("yandex") {
+            ym_opt = None;
+        }
+    }
+
+    let merge_matching = |mut primary: providers::ArtistProfile,
+                          a: Option<providers::ArtistProfile>,
+                          b: Option<providers::ArtistProfile>| {
+        if let Some(other) = a {
+            if profiles_likely_same_artist(&primary, &other) {
+                merge_artist_profiles(&mut primary, other);
+            }
+        }
+        if let Some(other) = b {
+            if profiles_likely_same_artist(&primary, &other) {
+                merge_artist_profiles(&mut primary, other);
+            }
+        }
+        primary
+    };
+
+    // 2. Авторитет треков всегда за Spotify, если профиль Spotify верифицирован как тот же артист!
+    // Исключение — если пользователь открыл карточку с ЯМ/SC, а Spotify оказался иностранным тёзкой или отсутствует.
+    match pref.as_deref() {
+        Some("yandex") => {
+            if let Some(ym) = ym_opt {
+                if let Some(sp) = sp_opt {
+                    if profiles_likely_same_artist(&sp, &ym) {
+                        return Ok(merge_matching(sp, Some(ym), sc_opt));
+                    }
+                }
+                return Ok(merge_matching(ym, None, sc_opt));
+            }
+        }
+        Some("soundcloud") => {
+            if let Some(sc) = sc_opt {
+                if let Some(sp) = sp_opt {
+                    if profiles_likely_same_artist(&sp, &sc) {
+                        return Ok(merge_matching(sp, ym_opt, Some(sc)));
+                    }
+                }
+                return Ok(merge_matching(sc, ym_opt, None));
+            }
+        }
+        Some("spotify") => {
+            if let Some(sp) = sp_opt {
+                return Ok(merge_matching(sp, ym_opt, sc_opt));
+            }
+        }
+        _ => {}
+    }
+
+    let audience = |p: &providers::ArtistProfile| p.monthly_listeners.max(p.likes_count);
+    let name_matches_req = |p: &providers::ArtistProfile| {
+        let req = extract_primary_artist_name(requested_name);
+        req.is_empty()
+            || providers::names_match_ci(&p.name, &req)
+            || exact_solo_artist_match(&req, &p.name)
+    };
+    let req_cyr = text_has_cyrillic(requested_name);
+
+    // 3. Общая защита от тёзок на Spotify/Deezer (сравнение и с ЯМ, и со SoundCloud)
+    if let Some(sp) = sp_opt {
+        let sp_aud = audience(&sp);
+        let sp_cyr = profile_has_cyrillic(&sp);
+
+        let sp_loses_to_ym = ym_opt
+            .as_ref()
+            .map(|ym| {
+                if !name_matches_req(ym) || profiles_likely_same_artist(&sp, ym) {
+                    return false;
+                }
+                let ym_aud = audience(ym);
+                let ym_cyr = profile_has_cyrillic(ym);
+                (req_cyr && ym_cyr && !sp_cyr)
+                    || (ym_cyr && !sp_cyr && ym_aud >= sp_aud.saturating_mul(3) && ym_aud >= 5_000)
+                    || (ym_aud >= sp_aud.saturating_mul(5) && ym_aud >= 20_000)
+                    || (ym.all_tracks.len() >= 10 && sp.all_tracks.len() <= 3 && ym_aud >= sp_aud)
+            })
+            .unwrap_or(false);
+
+        let sp_loses_to_sc = sc_opt
+            .as_ref()
+            .map(|sc| {
+                if !name_matches_req(sc) || profiles_likely_same_artist(&sp, sc) {
+                    return false;
+                }
+                let sc_aud = audience(sc);
+                let sc_cyr = profile_has_cyrillic(sc);
+                (req_cyr && sc_cyr && !sp_cyr)
+                    || (sc_cyr && !sp_cyr && sc_aud >= sp_aud.saturating_mul(5))
+                    || (sc_aud >= sp_aud.saturating_mul(10)
+                        && sc_aud >= 20_000
+                        && sc.all_tracks.len() >= 5)
+                    || (sc.all_tracks.len() >= 10
+                        && sp.all_tracks.len() <= 3
+                        && sc_aud >= sp_aud.saturating_mul(2))
+            })
+            .unwrap_or(false);
+
+        if !sp_loses_to_ym && !sp_loses_to_sc {
+            return Ok(merge_matching(sp, ym_opt, sc_opt));
+        }
+
+        // Spotify оказался слабым/иностранным тёзкой: выбираем между ЯМ и SC
+        return match (ym_opt, sc_opt) {
+            (Some(ym), Some(sc)) => {
+                if profiles_likely_same_artist(&ym, &sc) {
+                    Ok(merge_matching(ym, Some(sc), None))
+                } else if sp_loses_to_ym && !sp_loses_to_sc {
+                    Ok(ym)
+                } else if sp_loses_to_sc && !sp_loses_to_ym {
+                    Ok(sc)
+                } else if audience(&sc) >= audience(&ym).saturating_mul(5)
+                    && profile_has_cyrillic(&sc)
+                    && !profile_has_cyrillic(&ym)
+                {
+                    Ok(sc)
+                } else {
+                    Ok(ym)
+                }
+            }
+            (Some(ym), None) => Ok(ym),
+            (None, Some(sc)) => Ok(sc),
+            (None, None) => Ok(sp),
+        };
+    }
+
+    // 4. Фоллбэк: если Spotify недоступен, пуст или был отброшен как выброс — используем ЯМ + SoundCloud
+    match (ym_opt, sc_opt) {
+        (Some(ym), Some(sc)) => {
+            if profiles_likely_same_artist(&ym, &sc) {
+                return Ok(merge_matching(ym, Some(sc), None));
+            }
+            if !name_matches_req(&ym) && name_matches_req(&sc) {
+                return Ok(sc);
+            }
+            let ym_cyr = profile_has_cyrillic(&ym);
+            let sc_cyr = profile_has_cyrillic(&sc);
+            if req_cyr && sc_cyr && !ym_cyr {
+                return Ok(sc);
+            }
+            if sc_cyr && !ym_cyr && audience(&sc) >= audience(&ym).saturating_mul(5) {
+                return Ok(sc);
+            }
+            Ok(ym)
+        }
+        (Some(ym), None) => Ok(ym),
+        (None, Some(sc)) => Ok(sc),
+        (None, None) => raw_sp
+            .or(raw_ym)
+            .or(raw_sc)
+            .ok_or_else(|| "Артист не найден ни на одной площадке".to_string()),
+    }
+}
+
+/// Объединяет профили одного артиста с 3 платформ (Spotify + Яндекс Музыка + SoundCloud)
 /// в единую карточку с приоритетом Spotify, защитой от однофамильцев и дедупликацией.
 pub fn unify_three_platform_profiles(
     ym_res: Result<providers::ArtistProfile, String>,
@@ -3613,81 +4416,7 @@ pub fn unify_three_platform_profiles(
     sc_res: Result<providers::ArtistProfile, String>,
     requested_name: &str,
 ) -> Result<providers::ArtistProfile, String> {
-    let ym_opt = ym_res.ok();
-    let sp_opt = sp_res.ok();
-    let sc_opt = sc_res.ok();
-
-    let sp_usable = sp_opt
-        .as_ref()
-        .map(|p| !p.all_tracks.is_empty() || !p.popular_tracks.is_empty())
-        .unwrap_or(false);
-
-    // 1. Приоритет №1 — Spotify (если у артиста есть треки в Spotify и это не случайный слабый тёзка)
-    if sp_usable {
-        if let Some(mut sp) = sp_opt {
-            // Защита от обратного тёзки: если в ЯМ огромный артист (> 100k слушателей),
-            // а в Spotify крошечный однофамилец (< 10k) без общих треков/альбомов — оставляем ЯМ главным.
-            let sp_is_weak_namesake_of_ym = ym_opt
-                .as_ref()
-                .map(|ym| {
-                    let ym_name_ok = providers::names_match_ci(&ym.name, requested_name)
-                        || artist_match_score(&ym.name, requested_name) >= 0.88;
-                    let same = profiles_likely_same_artist(&sp, ym);
-                    ym_name_ok
-                        && !same
-                        && ym.monthly_listeners >= 100_000
-                        && sp.likes_count < 10_000
-                        && ym.monthly_listeners > sp.likes_count.saturating_mul(10)
-                })
-                .unwrap_or(false);
-
-            if !sp_is_weak_namesake_of_ym {
-                // Spotify — основной профиль: все общие треки остаются в Spotify-версии.
-                // Добираем уникальные треки, альбомы, жанры и статистику из ЯМ и SoundCloud.
-                if let Some(ym) = ym_opt {
-                    if profiles_likely_same_artist(&sp, &ym) {
-                        merge_artist_profiles(&mut sp, ym);
-                    }
-                }
-                if let Some(sc) = sc_opt {
-                    if profiles_likely_same_artist(&sp, &sc) {
-                        merge_artist_profiles(&mut sp, sc);
-                    }
-                }
-                return Ok(sp);
-            }
-
-            // Иначе (редкий случай: Spotify — слабый западный тёзка крупного артиста ЯМ)
-            if let Some(mut ym) = ym_opt {
-                if let Some(sc) = sc_opt {
-                    if profiles_likely_same_artist(&ym, &sc) {
-                        merge_artist_profiles(&mut ym, sc);
-                    }
-                }
-                return Ok(ym);
-            }
-            return Ok(sp);
-        }
-    }
-
-    // 2. Фоллбэк: если Spotify недоступен или пуст — используем ЯМ + SoundCloud
-    match (ym_opt, sc_opt) {
-        (Some(mut ym), Some(sc)) => {
-            let ym_name_mismatch = !providers::names_match_ci(&ym.name, requested_name)
-                && artist_match_score(&ym.name, requested_name) < 0.88;
-            let ym_no_tracks = ym.popular_tracks.is_empty() && ym.all_tracks.is_empty();
-            if (ym_name_mismatch || ym_no_tracks) && !sc.all_tracks.is_empty() {
-                return Ok(sc);
-            }
-            if profiles_likely_same_artist(&ym, &sc) {
-                merge_artist_profiles(&mut ym, sc);
-            }
-            Ok(ym)
-        }
-        (Some(ym), None) => Ok(ym),
-        (None, Some(sc)) => Ok(sc),
-        (None, None) => Err("Артист не найден ни на одной площадке".to_string()),
-    }
+    unify_three_platform_profiles_with_pref(ym_res, sp_res, sc_res, requested_name, None)
 }
 
 #[allow(dead_code)]
@@ -8058,5 +8787,128 @@ mod wave_importer_tests {
             "blend_favorites_into_wave truncated wave below wave.len().max(26): len={}",
             res_all.len()
         );
+    }
+
+    fn make_artist_profile(
+        id: &str,
+        name: &str,
+        likes: u64,
+        listeners: u64,
+        track_titles: &[&str],
+    ) -> providers::ArtistProfile {
+        let tracks: Vec<TrackItem> = track_titles
+            .iter()
+            .enumerate()
+            .map(|(i, title)| make_track(&format!("{}-t{}", id, i), name, title))
+            .collect();
+        providers::ArtistProfile {
+            id: id.to_string(),
+            name: name.to_string(),
+            cover_url: None,
+            genres: Vec::new(),
+            tracks_count: tracks.len() as u64,
+            albums_count: 1,
+            likes_count: likes,
+            monthly_listeners: listeners,
+            popular_tracks: tracks.iter().take(5).cloned().collect(),
+            all_tracks: tracks,
+            albums: Vec::new(),
+            similar_artists: Vec::new(),
+            listening_sec: 0,
+        }
+    }
+
+    #[test]
+    fn test_exact_solo_artist_match_rejects_duos_and_matches_aliases() {
+        assert!(!exact_solo_artist_match("Dora", "Dora & Findan"));
+        assert!(!exact_solo_artist_match("Flesh", "Flesh & Bones"));
+        assert!(exact_solo_artist_match("Face", "FACE"));
+        assert!(exact_solo_artist_match("Basta", "Баста"));
+        assert!(exact_solo_artist_match("Scriptonite", "Скриптонит"));
+        assert!(exact_solo_artist_match("LSP", "ЛСП"));
+        assert!(exact_solo_artist_match("Dora", "дора"));
+    }
+
+    #[test]
+    fn test_profiles_likely_same_artist_rejects_eurodance_face_stub() {
+        let ru_face = make_artist_profile(
+            "sp-artist:65517932",
+            "FACE",
+            97_600,
+            97_600,
+            &["Юморист", "Бургер", "Салам", "Мой Калашников", "Гоша Рубчинский"],
+        );
+        let eurodance_face = make_artist_profile(
+            "99999",
+            "Face",
+            120,
+            500,
+            &["Let's Dance Tonight", "Summer Rhythm"],
+        );
+        assert!(!profiles_likely_same_artist(&ru_face, &eurodance_face));
+        assert!(!profiles_likely_same_artist(&eurodance_face, &ru_face));
+    }
+
+    #[test]
+    fn test_unify_three_platform_profiles_with_pref_discards_outlier_and_picks_sc_face() {
+        // 1. YM + SC agree on Russian ROCKET, while Deezer returned an unrelated English rock band
+        let ym_rocket = make_artist_profile(
+            "41114",
+            "ROCKET",
+            80_000,
+            250_000,
+            &["Инкассатор", "Свег", "Город", "Километры", "Ночь"],
+        );
+        let sc_rocket = make_artist_profile(
+            "sc-artist:777",
+            "ROCKET",
+            45_000,
+            45_000,
+            &["Инкассатор", "Эксклюзив", "Демо", "Трап"],
+        );
+        let foreign_sp_rocket = make_artist_profile(
+            "sp-artist:12345",
+            "Rocket",
+            60_000,
+            60_000,
+            &["Highway Star", "Electric Sky", "Neon Road", "Midnight Run"],
+        );
+        let unified_rocket = unify_three_platform_profiles_with_pref(
+            Ok(ym_rocket),
+            Ok(foreign_sp_rocket),
+            Ok(sc_rocket),
+            "ROCKET",
+            None,
+        )
+        .expect("should unify YM+SC and drop foreign Deezer outlier");
+        assert_eq!(unified_rocket.id, "41114");
+        assert!(!unified_rocket.all_tracks.iter().any(|t| t.title == "Highway Star"));
+        assert!(unified_rocket.all_tracks.iter().any(|t| t.title == "Эксклюзив"));
+
+        // 2. YM = None (banned), SC has Russian FACE (398k), Deezer returned German Face (1.8k)
+        let sc_ru_face = make_artist_profile(
+            "sc-artist:65517932",
+            "FACE",
+            398_000,
+            398_000,
+            &["Юморист", "Бургер", "Салам", "Забирай всё", "Лабиринт"],
+        );
+        let sp_de_face = make_artist_profile(
+            "sp-artist:14619893",
+            "Face",
+            1_800,
+            1_800,
+            &["Alles Gut", "Nachtlicht", "Berlin Straße", "Kein Zurück"],
+        );
+        let unified_face = unify_three_platform_profiles_with_pref(
+            Err("not found".to_string()),
+            Ok(sp_de_face),
+            Ok(sc_ru_face),
+            "FACE",
+            None,
+        )
+        .expect("should pick SC Russian FACE over German Deezer namesake");
+        assert_eq!(unified_face.id, "sc-artist:65517932");
+        assert!(unified_face.all_tracks.iter().any(|t| t.title == "Юморист"));
     }
 }

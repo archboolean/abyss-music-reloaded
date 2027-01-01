@@ -641,13 +641,7 @@ fn render_player_column(
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
         {
-            let artist_name = track
-                .artist
-                .split(&[',', ';'][..])
-                .next()
-                .unwrap_or(&track.artist)
-                .trim()
-                .to_string();
+            let artist_name = crate::ui::views::primary_artist(&track.artist);
             state.now_playing_open = false;
             state.navigate(
                 NavTab::Artist {

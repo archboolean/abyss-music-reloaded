@@ -385,7 +385,7 @@ pub fn show_floating_player_dock(
                         || (seek_resp.clicked() && !seek_resp.dragged())
                     {
                         ctx.data_mut(|d| d.insert_temp(seek_drag_id, (false, pos_f)));
-                        backend.seek(pos_f as u64);
+                        state.seek_to(pos_f as u64, backend);
                     } else if was_dragging {
                         ctx.data_mut(|d| d.insert_temp(seek_drag_id, (false, pos_f)));
                     }
@@ -993,7 +993,7 @@ pub fn show_floating_player_dock(
                     if art_resp.clicked() {
                         state.navigate(
                             NavTab::Artist {
-                                name: track.artist.clone(),
+                                name: crate::ui::views::primary_artist(&track.artist),
                                 id: track.artist_id.clone(),
                             },
                             backend,
@@ -1231,7 +1231,7 @@ pub fn show_floating_player_dock(
                         {
                             ctx.data_mut(|d| d.insert_temp(seek_drag_id, (false, pos_f)));
                             if state.current_track.is_some() {
-                                backend.seek(pos_f as u64);
+                                state.seek_to(pos_f as u64, backend);
                             }
                         } else if was_dragging {
                             ctx.data_mut(|d| d.insert_temp(seek_drag_id, (false, pos_f)));

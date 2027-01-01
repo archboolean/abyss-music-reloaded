@@ -6,7 +6,6 @@ use crate::backend::db::now_unix_ms;
 use crate::backend::models::{PlaylistItem, TrackItem};
 use crate::backend::providers::AlbumDetails;
 use crate::backend::Backend;
-use crate::events::{BackendEvent, ToastKind};
 use crate::state::{AppState, NavTab};
 use crate::ui::anim::paint_shimmer;
 use crate::ui::design_system::{FontRole, RadiusToken};
@@ -393,24 +392,7 @@ pub fn show_album_view(
             .playlist_tracks_cache
             .insert(pid.clone(), tracks_bg.clone());
 
-        let backend_bg = backend.clone();
-        std::thread::spawn(move || match backend_bg.create_playlist(&pid, &pl_title) {
-            Ok(_) => {
-                for tr in &tracks_bg {
-                    let _ = backend_bg.add_track_to_playlist(&pid, tr);
-                }
-                backend_bg.bus.send(BackendEvent::Toast {
-                    kind: ToastKind::Success,
-                    message: format!("Альбом «{}» сохранён в плейлисты", pl_title),
-                });
-            }
-            Err(e) => {
-                backend_bg.bus.send(BackendEvent::Toast {
-                    kind: ToastKind::Error,
-                    message: e,
-                });
-            }
-        });
+        backend.create_playlist_with_tracks_async(pid, pl_title, tracks_bg);
     }
 
     ui.add_space(18.0);

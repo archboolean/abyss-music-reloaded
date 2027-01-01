@@ -223,7 +223,10 @@ pub struct AppState {
     crossfade_triggered_for_id: Option<String>,
     pub pending_wave_advance: bool,
     pub is_loading_stream: bool,
+    stream_loading_started_at: Option<Instant>,
     pub pending_seek_sec: Option<u64>,
+    pending_seek_ms: Option<u64>,
+    pending_room_seek_at: Option<Instant>,
     pub pending_pause_after_start: bool,
     pub repeat_mode: RepeatMode,
     pub shuffle_enabled: bool,
@@ -282,16 +285,21 @@ pub struct AppState {
     pub last_smtc_sync: Instant,
     pub last_stats_tick: Instant,
     pub accumulated_listen_sec: u64,
+    pending_listen_sec: u64,
+    pending_listen_track: Option<TrackItem>,
+    last_stats_view_refresh: Instant,
 
     pub handoff_offer: Option<CloudPlaybackState>,
     pub handoff_dismissed_updated_at: Option<String>,
     pub last_handoff_pull: Instant,
+    last_cloud_lib_pull: Instant,
     pub last_handoff_push: Instant,
 
     // Stats
     pub stats_overview: Option<ListeningStatsOverview>,
     pub stats_loading: bool,
     pub stats_sub_tab: StatsSubTab,
+    pub stats_selected_year: Option<i32>,
 
     // LAN Sync
     pub lan_host_info: Option<LanSyncHostInfo>,
@@ -312,9 +320,14 @@ pub struct AppState {
     pub room_display_name: String,
     pub room_chat_input: String,
     pub room_loading: bool,
-    pub last_room_poll: Instant,
-    last_room_updated_at: Option<String>,
-    last_room_local_push_at: Option<Instant>,
+    pub room_connected: bool,
+    pub room_latency_ms: Option<u32>,
+    pub room_reconnecting: bool,
+    room_clock_offset_ms: f64,
+    room_clock_initialized: bool,
+    last_room_playback_version: i64,
+    last_room_seek_at: Option<Instant>,
+    pending_room_local_push_until: Option<Instant>,
 
     // Single strictly typed exclusive overlay + Now Playing fullscreen
     pub active_overlay: ActiveOverlay,
@@ -393,6 +406,12 @@ impl AppState {
             wave_settings.language = None;
         }
 
+        let saved_room_display_name = backend
+            .get_setting("room_display_name")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Слушатель".to_string());
+
         Self {
             active_tab: NavTab::Home,
             nav_history: Vec::new(),
@@ -454,7 +473,10 @@ impl AppState {
             crossfade_triggered_for_id: None,
             pending_wave_advance: false,
             is_loading_stream: false,
+            stream_loading_started_at: None,
             pending_seek_sec: None,
+            pending_seek_ms: None,
+            pending_room_seek_at: None,
             pending_pause_after_start: false,
             repeat_mode: RepeatMode::Off,
             shuffle_enabled: false,
@@ -509,15 +531,20 @@ impl AppState {
             last_smtc_sync: Instant::now(),
             last_stats_tick: Instant::now(),
             accumulated_listen_sec: 0,
+            pending_listen_sec: 0,
+            pending_listen_track: None,
+            last_stats_view_refresh: Instant::now(),
 
             handoff_offer: None,
             handoff_dismissed_updated_at: None,
             last_handoff_pull: Instant::now(),
+            last_cloud_lib_pull: Instant::now(),
             last_handoff_push: Instant::now(),
 
             stats_overview: None,
             stats_loading: false,
             stats_sub_tab: StatsSubTab::Artists,
+            stats_selected_year: None,
 
             lan_host_info: None,
             lan_devices: Vec::new(),
@@ -532,12 +559,17 @@ impl AppState {
             room_snapshot: None,
             room_name_input: "Комната Abyss".to_string(),
             room_code_input: String::new(),
-            room_display_name: "Слушатель".to_string(),
+            room_display_name: saved_room_display_name,
             room_chat_input: String::new(),
             room_loading: false,
-            last_room_poll: Instant::now(),
-            last_room_updated_at: None,
-            last_room_local_push_at: None,
+            room_connected: true,
+            room_latency_ms: None,
+            room_reconnecting: false,
+            room_clock_offset_ms: 0.0,
+            room_clock_initialized: false,
+            last_room_playback_version: 0,
+            last_room_seek_at: None,
+            pending_room_local_push_until: None,
 
             active_overlay: ActiveOverlay::None,
             now_playing_open: false,
@@ -1145,18 +1177,23 @@ impl AppState {
             self.active_artist_wave = None;
         }
 
+        // Flush any batched listening time for the previous track before switching
+        self.flush_pending_listening_time(backend);
+
         self.play_generation = self.play_generation.wrapping_add(1);
+        let gen = self.play_generation;
         self.current_track = Some(track.clone());
         self.stream_loaded = true;
         self.restored_position_sec = 0;
         self.is_loading_stream = true;
+        self.stream_loading_started_at = Some(Instant::now());
         self.last_finished_handled = false;
         self.crossfade_triggered_for_id = None;
         self.pending_wave_advance = false;
         self.accumulated_listen_sec = 0;
         self.wave_track_started_at = Instant::now();
 
-        backend.play_track_async(track.clone(), allow_crossfade);
+        backend.play_track_async(track.clone(), allow_crossfade, gen);
 
         // Prefetch next track automatically for gapless/instant skip
         if let Some(next_t) = self.queue.get(self.queue_index + 1) {
@@ -1189,30 +1226,44 @@ impl AppState {
         };
         backend.save_queue_state_async(qstate);
 
-        // Push playback state for Cloud Handoff
-        if self.yandex_authorized {
-            self.last_handoff_push = Instant::now();
-            backend.cloud_push_playback_async(
-                Some(track.clone()),
-                self.queue.iter().take(30).cloned().collect(),
-                self.pending_seek_sec.unwrap_or(0),
-                true,
-            );
-        }
-
         // Sync room playback ONLY if this change did NOT come from a room sync snapshot!
         if !from_room_sync {
             if let Some(ref snap) = self.room_snapshot {
                 if snap.is_host || snap.permissions.allow_playback_control {
-                    let pos_sec = self.pending_seek_sec.map(|s| s as f64).unwrap_or(0.0);
-                    self.last_room_local_push_at = Some(Instant::now());
-                    backend.room_sync_playback_async(
-                        snap.code.clone(),
-                        Some(track),
-                        pos_sec,
-                        true,
-                    );
+                    let is_local = track.source_type == "local" || !track.audio_url.contains("://");
+                    if is_local {
+                        self.push_toast(
+                            ToastKind::Warning,
+                            "Локальный файл не может воспроизводиться у гостей комнаты",
+                        );
+                    } else {
+                        let pos_sec = self
+                            .pending_seek_ms
+                            .map(|ms| ms as f64 / 1000.0)
+                            .or_else(|| self.pending_seek_sec.map(|s| s as f64))
+                            .unwrap_or(0.0);
+                        self.pending_room_local_push_until =
+                            Some(Instant::now() + Duration::from_millis(1800));
+                        backend.room_sync_playback_async(
+                            snap.code.clone(),
+                            Some(track),
+                            pos_sec,
+                            !self.pending_pause_after_start,
+                        );
+                    }
                 }
+            }
+        }
+    }
+
+    fn flush_pending_listening_time(&mut self, backend: &Backend) {
+        if self.pending_listen_sec > 0 {
+            if let Some(tr) = self.pending_listen_track.take() {
+                let secs = self.pending_listen_sec;
+                self.pending_listen_sec = 0;
+                backend.record_listening_time_async(tr, secs);
+            } else {
+                self.pending_listen_sec = 0;
             }
         }
     }
@@ -1275,7 +1326,8 @@ impl AppState {
         self.crossfade_triggered_for_id = None;
         if let Some(ref snap) = self.room_snapshot {
             if snap.is_host || snap.permissions.allow_playback_control {
-                self.last_room_local_push_at = Some(Instant::now());
+                self.pending_room_local_push_until =
+                    Some(Instant::now() + Duration::from_millis(1800));
             }
         }
         self.sync_room_seek(clamped as f64, backend);
@@ -1329,9 +1381,20 @@ impl AppState {
             }
             return;
         }
-        // If actively loading a stream, toggle pending pause instead of restarting the download
+        // If actively loading a stream: within first 3s toggle pending pause; if stuck >3s, allow instant retry!
         if self.is_loading_stream && self.stream_loaded && !self.playback.has_loaded_source {
-            self.pending_pause_after_start = !self.pending_pause_after_start;
+            let stuck = self
+                .stream_loading_started_at
+                .map(|t| t.elapsed() >= Duration::from_secs(3))
+                .unwrap_or(false);
+            if stuck {
+                self.is_loading_stream = false;
+                self.stream_loading_started_at = None;
+                self.pending_pause_after_start = false;
+                self.start_restored_or_finished_current(backend);
+            } else {
+                self.pending_pause_after_start = !self.pending_pause_after_start;
+            }
             return;
         }
         // If current_track was restored from saved queue on startup, stopped, or finished, reload stream!
@@ -1342,6 +1405,7 @@ impl AppState {
         if self.playback.is_playing {
             backend.pause();
             self.playback.is_playing = false;
+            self.flush_pending_listening_time(backend);
         } else {
             backend.resume();
             self.playback.is_playing = true;
@@ -1358,7 +1422,8 @@ impl AppState {
         if let Some(ref snap) = self.room_snapshot {
             if snap.is_host || snap.permissions.allow_playback_control {
                 let pos_sec = self.playback.position_ms as f64 / 1000.0;
-                self.last_room_local_push_at = Some(Instant::now());
+                self.pending_room_local_push_until =
+                    Some(Instant::now() + Duration::from_millis(1800));
                 backend.room_sync_playback_async(
                     snap.code.clone(),
                     self.current_track.clone(),
@@ -1448,6 +1513,19 @@ impl AppState {
             if let Some(cur) = self.current_track.clone() {
                 let idx = Some(self.queue_index);
                 self.play_track_internal(cur, None, idx, false, false, backend);
+                return;
+            }
+        }
+
+        // If host of an active Listening Room has tracks in the shared Room Queue, pop and play the next one!
+        if let Some(ref mut snap) = self.room_snapshot {
+            if snap.is_host && !snap.queue.is_empty() {
+                let next_entry = snap.queue.remove(0);
+                let code = snap.code.clone();
+                let entry_id = next_entry.id.clone();
+                let next_track = next_entry.track;
+                backend.room_queue_remove_async(code, entry_id);
+                self.play_track_internal(next_track, None, None, allow_crossfade, false, backend);
                 return;
             }
         }
@@ -1780,6 +1858,8 @@ impl AppState {
                 cache_limit_mb,
                 loudness_norm,
                 hide_ai_tracks,
+                disliked_ids,
+                disliked_meta,
             } => {
                 self.favorite_ids.clear();
                 for t in &tracks {
@@ -1816,13 +1896,8 @@ impl AppState {
                 self.cache_limit_mb = cache_limit_mb;
                 self.loudness_norm = loudness_norm;
                 self.hide_ai_tracks = hide_ai_tracks;
-
-                {
-                    let conn = backend.db.lock().unwrap_or_else(|e| e.into_inner());
-                    let (d_ids, d_meta) = crate::backend::db::load_disliked_tracks(&conn);
-                    self.disliked_ids = d_ids;
-                    self.disliked_meta = d_meta;
-                }
+                self.disliked_ids = disliked_ids;
+                self.disliked_meta = disliked_meta;
 
                 self.favorites_version = self.favorites_version.wrapping_add(1);
                 self.library_version = self.library_version.wrapping_add(1);
@@ -1872,12 +1947,17 @@ impl AppState {
                 let became_auth = is_authorized && !self.yandex_authorized;
                 self.yandex_authorized = is_authorized;
                 if let Some(ref name) = account_name {
-                    self.room_display_name = name.clone();
+                    if self.room_display_name.trim().is_empty()
+                        || self.room_display_name == "Слушатель"
+                    {
+                        self.room_display_name = name.clone();
+                    }
                 }
                 self.yandex_account_name = account_name;
                 self.yandex_migrated = is_migrated;
                 if became_auth {
                     self.last_handoff_pull = Instant::now();
+                    self.last_cloud_lib_pull = Instant::now();
                     backend.cloud_pull_async();
                 } else if !is_authorized {
                     self.handoff_offer = None;
@@ -2088,6 +2168,10 @@ impl AppState {
                         self.play_queue_index(next_idx, allow_cf, backend);
                     } else {
                         self.pending_wave_advance = false;
+                        if !self.playback.has_loaded_source && !self.playback.is_playing {
+                            self.is_loading_stream = false;
+                            self.stream_loading_started_at = None;
+                        }
                     }
                 } else {
                     let first = tracks[0].clone();
@@ -2210,24 +2294,59 @@ impl AppState {
             BackendEvent::CacheSizeUpdated(mb) => {
                 self.cache_size_mb = mb;
             }
-            BackendEvent::PlaybackStarted { track_id, ok } => {
-                if self.current_track.as_ref().map(|t| t.id.as_str()) == Some(&track_id)
+            BackendEvent::PlaybackStarted {
+                track_id,
+                generation,
+                result,
+            } => {
+                if generation == self.play_generation
+                    && self.current_track.as_ref().map(|t| t.id.as_str()) == Some(&track_id)
                     && self.last_handled_play_gen != self.play_generation
-                    && self.is_loading_stream
                 {
                     self.last_handled_play_gen = self.play_generation;
                     self.is_loading_stream = false;
-                    match ok {
+                    self.stream_loading_started_at = None;
+                    match result {
                         Ok(()) => {
                             self.consecutive_play_errors = 0;
                             self.wave_track_started_at = Instant::now();
-                            if let Some(sec) = self.pending_seek_sec.take() {
+                            if let Some(mut ms) = self.pending_seek_ms.take() {
+                                if let Some(started_at) = self.pending_room_seek_at.take() {
+                                    if !self.pending_pause_after_start {
+                                        ms = ms.saturating_add(started_at.elapsed().as_millis() as u64);
+                                    }
+                                }
+                                let clamped_ms = self
+                                    .current_track
+                                    .as_ref()
+                                    .map(|t| {
+                                        if t.duration_seconds > 0 {
+                                            ms.min(t.duration_seconds.saturating_mul(1000))
+                                        } else {
+                                            ms
+                                        }
+                                    })
+                                    .unwrap_or(ms);
+                                backend.seek_ms(clamped_ms);
+                                self.last_room_seek_at = Some(Instant::now());
+                            } else if let Some(sec) = self.pending_seek_sec.take() {
+                                self.pending_room_seek_at = None;
                                 backend.seek(sec);
+                            } else {
+                                self.pending_room_seek_at = None;
                             }
                             if self.pending_pause_after_start {
                                 self.pending_pause_after_start = false;
                                 backend.pause();
                                 self.playback.is_playing = false;
+                            } else if self.yandex_authorized {
+                                self.last_handoff_push = Instant::now();
+                                backend.cloud_push_playback_async(
+                                    self.current_track.clone(),
+                                    self.queue.iter().take(30).cloned().collect(),
+                                    self.playback.position_sec,
+                                    true,
+                                );
                             }
                             // Retry vocal envelope analysis once track starts streaming/caching (only if not already in-flight)
                             if let Some(ref cur) = self.current_track {
@@ -2241,6 +2360,8 @@ impl AppState {
                         }
                         Err(e) => {
                             self.pending_seek_sec = None;
+                            self.pending_seek_ms = None;
+                            self.pending_room_seek_at = None;
                             self.pending_pause_after_start = false;
                             self.consecutive_play_errors =
                                 self.consecutive_play_errors.saturating_add(1);
@@ -2274,7 +2395,8 @@ impl AppState {
                         if let Some(ref snap) = self.room_snapshot {
                             if snap.is_host || snap.permissions.allow_playback_control {
                                 let pos_sec = self.playback.position_ms as f64 / 1000.0;
-                                self.last_room_local_push_at = Some(Instant::now());
+                                self.pending_room_local_push_until =
+                                    Some(Instant::now() + Duration::from_millis(1800));
                                 backend.room_sync_playback_async(
                                     snap.code.clone(),
                                     self.current_track.clone(),
@@ -2288,10 +2410,12 @@ impl AppState {
                 "pause" => {
                     backend.pause();
                     self.playback.is_playing = false;
+                    self.flush_pending_listening_time(backend);
                     if let Some(ref snap) = self.room_snapshot {
                         if snap.is_host || snap.permissions.allow_playback_control {
                             let pos_sec = self.playback.position_ms as f64 / 1000.0;
-                            self.last_room_local_push_at = Some(Instant::now());
+                            self.pending_room_local_push_until =
+                                Some(Instant::now() + Duration::from_millis(1800));
                             backend.room_sync_playback_async(
                                 snap.code.clone(),
                                 self.current_track.clone(),
@@ -2306,10 +2430,12 @@ impl AppState {
                 "previous" => self.play_prev(backend),
                 "stop" => {
                     backend.stop();
+                    self.flush_pending_listening_time(backend);
                     self.play_generation = self.play_generation.wrapping_add(1);
                     self.last_handled_play_gen = self.play_generation;
                     self.stream_loaded = false;
                     self.is_loading_stream = false;
+                    self.stream_loading_started_at = None;
                     self.restored_position_sec = 0;
                     self.playback.is_playing = false;
                 }
@@ -2379,13 +2505,17 @@ impl AppState {
                 }
                 self.favorites_version = self.favorites_version.wrapping_add(1);
                 self.library_version = self.library_version.wrapping_add(1);
-                self.push_toast(
-                    ToastKind::Success,
-                    format!(
-                        "Импорт от {}: {} треков, {} плейлистов",
-                        summary.source_device, summary.tracks_imported, summary.playlists_imported
-                    ),
-                );
+                if summary.tracks_imported > 0 || summary.playlists_imported > 0 {
+                    self.push_toast(
+                        ToastKind::Success,
+                        format!(
+                            "Импорт от {}: {} треков, {} плейлистов",
+                            summary.source_device,
+                            summary.tracks_imported,
+                            summary.playlists_imported
+                        ),
+                    );
+                }
             }
             BackendEvent::CloudPlaybackPulled(pb_opt) => {
                 let Some(offer) = pb_opt else {
@@ -2477,117 +2607,173 @@ impl AppState {
                     );
                 }
             }
-            BackendEvent::RoomSnapshotUpdated(res) => {
+            BackendEvent::RoomConnectionState {
+                connected,
+                latency_ms,
+                reconnecting,
+            } => {
+                self.room_connected = connected;
+                self.room_latency_ms = latency_ms;
+                self.room_reconnecting = reconnecting;
+            }
+            BackendEvent::RoomError(err) => {
                 self.room_loading = false;
-                match res {
-                    Ok(snap) => {
-                        if !snap.is_active {
-                            self.room_snapshot = None;
-                            self.last_room_updated_at = None;
-                            self.last_room_local_push_at = None;
-                            self.push_toast(ToastKind::Info, "Хост закрыл комнату");
-                            return;
-                        }
-                        let same_room = self
-                            .room_snapshot
-                            .as_ref()
-                            .map(|prev| prev.code == snap.code)
-                            .unwrap_or(false);
-                        if !same_room {
-                            self.last_room_updated_at = None;
-                            self.last_room_local_push_at = None;
-                        }
+                self.push_toast(ToastKind::Error, err);
+            }
+            BackendEvent::RoomUpdated {
+                snapshot,
+                server_now_ms,
+                rtt_ms,
+            } => {
+                self.room_loading = false;
+                let snap = *snapshot;
+                if !snap.is_active {
+                    self.room_snapshot = None;
+                    self.room_connected = true;
+                    self.room_latency_ms = None;
+                    self.room_reconnecting = false;
+                    self.last_room_playback_version = 0;
+                    self.pending_room_local_push_until = None;
+                    self.push_toast(ToastKind::Info, "Хост закрыл комнату");
+                    return;
+                }
 
-                        // Drop stale snapshots older than last_room_updated_at
-                        if let Some(ref prev_ts) = self.last_room_updated_at {
-                            if !snap.updated_at.is_empty()
-                                && snap.updated_at.as_str() < prev_ts.as_str()
-                            {
-                                return;
-                            }
-                        }
-
-                        let updated_at_changed = self.last_room_updated_at.as_deref()
-                            != Some(snap.updated_at.as_str());
-                        let recent_local_push = self
-                            .last_room_local_push_at
-                            .map(|t| t.elapsed() < Duration::from_millis(1200))
-                            .unwrap_or(false);
-
-                        // Apply remote playback state:
-                        // - Guests ALWAYS follow room snapshot with from_room_sync = true (never echoing 0.0s back!)
-                        // - Hosts ALSO accept remote changes when allow_playback_control is true AND updated_at changed from another participant!
-                        let should_apply_remote = if !snap.is_host {
-                            true
-                        } else {
-                            snap.permissions.allow_playback_control
-                                && updated_at_changed
-                                && !recent_local_push
-                                && self.last_room_updated_at.is_some()
-                        };
-
-                        if should_apply_remote {
-                            if let Some(ref remote_track) = snap.current_track {
-                                let cur_id = self.current_track.as_ref().map(|t| t.id.as_str());
-                                let needs_reload = cur_id != Some(remote_track.id.as_str())
-                                    || (!self.stream_loaded
-                                        && !self.is_loading_stream
-                                        && snap.is_playing);
-                                if needs_reload {
-                                    self.is_wave_active = false;
-                                    self.pending_seek_sec = if snap.position_sec > 2.0 {
-                                        Some(snap.position_sec as u64)
-                                    } else {
-                                        None
-                                    };
-                                    self.pending_pause_after_start = !snap.is_playing;
-                                    self.play_track_internal(
-                                        remote_track.clone(),
-                                        None,
-                                        None,
-                                        false,
-                                        true,
-                                        backend,
-                                    );
-                                } else {
-                                    if snap.is_playing
-                                        && !self.playback.is_playing
-                                        && !self.is_loading_stream
-                                    {
-                                        backend.resume();
-                                        self.playback.is_playing = true;
-                                    } else if !snap.is_playing && self.playback.is_playing {
-                                        backend.pause();
-                                        self.playback.is_playing = false;
-                                    }
-                                    let local_pos = self.playback.position_ms as f64 / 1000.0;
-                                    let drift = (local_pos - snap.position_sec).abs();
-                                    if snap.is_playing && drift > 3.5 && !self.is_loading_stream {
-                                        backend.seek(snap.position_sec.max(0.0) as u64);
-                                    }
-                                }
-                            }
-                        }
-
-                        if !snap.updated_at.is_empty() {
-                            if updated_at_changed && recent_local_push {
-                                self.last_room_local_push_at = None;
-                            }
-                            self.last_room_updated_at = Some(snap.updated_at.clone());
-                        }
-                        self.room_snapshot = Some(snap);
+                // Update EMA half-RTT server clock offset (`server_now_ms - local_now_ms`)
+                let now_local_ms = crate::backend::rooms::local_now_ms();
+                if server_now_ms > 0 && now_local_ms > 0 {
+                    let est_server_now = server_now_ms as f64 + (rtt_ms as f64 * 0.5);
+                    let sample_offset = est_server_now - now_local_ms as f64;
+                    if !self.room_clock_initialized {
+                        self.room_clock_offset_ms = sample_offset;
+                        self.room_clock_initialized = true;
+                    } else {
+                        self.room_clock_offset_ms =
+                            self.room_clock_offset_ms * 0.75 + sample_offset * 0.25;
                     }
-                    Err(e) => {
-                        if self.room_snapshot.is_none() {
-                            self.push_toast(ToastKind::Error, e);
+                }
+
+                let same_room = self
+                    .room_snapshot
+                    .as_ref()
+                    .map(|prev| prev.code == snap.code)
+                    .unwrap_or(false);
+                if !same_room {
+                    self.last_room_playback_version = 0;
+                    self.pending_room_local_push_until = None;
+                    self.last_room_seek_at = None;
+                }
+
+                let pb_ver_changed = snap.playback_version > self.last_room_playback_version;
+                let updated_by_me =
+                    !snap.playback_updated_by.is_empty() && snap.playback_updated_by == snap.my_uid;
+                let local_push_in_flight = self
+                    .pending_room_local_push_until
+                    .map(|until| Instant::now() < until)
+                    .unwrap_or(false);
+
+                // Versioned + echo-suppressed playback sync for BOTH guests and hosts:
+                // - On fresh room join (`!same_room`), guests immediately sync to extrapolated live position.
+                // - While in room: never echo our own push back to ourselves, and never overwrite an
+                //   in-flight local push with an older `playback_version`.
+                let should_apply_remote = if !same_room {
+                    !snap.is_host
+                } else if updated_by_me {
+                    // Own push confirmed — clear local echo guard and do not jump ourselves
+                    if pb_ver_changed {
+                        self.pending_room_local_push_until = None;
+                    }
+                    false
+                } else if local_push_in_flight && !pb_ver_changed {
+                    false
+                } else if !snap.is_host {
+                    true
+                } else {
+                    snap.permissions.allow_playback_control && pb_ver_changed
+                };
+
+                if should_apply_remote {
+                    if let Some(ref remote_track) = snap.current_track {
+                        let target_ms = crate::backend::rooms::compute_room_target_pos_ms(
+                            &snap,
+                            self.room_clock_offset_ms,
+                            now_local_ms,
+                        );
+                        let cur_id = self.current_track.as_ref().map(|t| t.id.as_str());
+                        let needs_reload = cur_id != Some(remote_track.id.as_str())
+                            || (!self.stream_loaded
+                                && !self.is_loading_stream
+                                && snap.is_playing);
+                        if needs_reload {
+                            self.is_wave_active = false;
+                            self.pending_seek_sec = None;
+                            self.pending_seek_ms = if target_ms > 900 {
+                                Some(target_ms)
+                            } else {
+                                None
+                            };
+                            self.pending_room_seek_at = if snap.is_playing {
+                                Some(Instant::now())
+                            } else {
+                                None
+                            };
+                            self.pending_pause_after_start = !snap.is_playing;
+                            self.play_track_internal(
+                                remote_track.clone(),
+                                None,
+                                None,
+                                false,
+                                true,
+                                backend,
+                            );
+                        } else if !self.is_loading_stream {
+                            if snap.is_playing && !self.playback.is_playing {
+                                backend.resume();
+                                self.playback.is_playing = true;
+                            } else if !snap.is_playing && self.playback.is_playing {
+                                backend.pause();
+                                self.playback.is_playing = false;
+                            }
+
+                            let local_ms = self.playback.position_ms;
+                            let drift_ms = (local_ms as i64 - target_ms as i64).abs();
+                            let seek_cooldown_ok = self
+                                .last_room_seek_at
+                                .map(|t| t.elapsed() >= Duration::from_secs(3))
+                                .unwrap_or(true);
+
+                            if snap.is_playing {
+                                // Immediate jump on explicit remote seek/version change (>1.5s), or gentle drift catch-up (>1.8s with 3s cooldown)
+                                let threshold = if pb_ver_changed { 1500 } else { 1800 };
+                                if drift_ms > threshold && (pb_ver_changed || seek_cooldown_ok) {
+                                    backend.seek_ms(target_ms);
+                                    self.playback.position_ms = target_ms;
+                                    self.playback.position_sec = target_ms / 1000;
+                                    self.last_room_seek_at = Some(Instant::now());
+                                }
+                            } else if pb_ver_changed && drift_ms > 900 {
+                                // Paused seek sync!
+                                backend.seek_ms(target_ms);
+                                self.playback.position_ms = target_ms;
+                                self.playback.position_sec = target_ms / 1000;
+                                self.last_room_seek_at = Some(Instant::now());
+                            }
                         }
                     }
                 }
+
+                if snap.playback_version > self.last_room_playback_version {
+                    self.last_room_playback_version = snap.playback_version;
+                }
+                self.room_snapshot = Some(snap);
             }
-            BackendEvent::RoomClosed => {
+            BackendEvent::RoomClosed(_code) => {
+                self.room_loading = false;
                 self.room_snapshot = None;
-                self.last_room_updated_at = None;
-                self.last_room_local_push_at = None;
+                self.room_connected = true;
+                self.room_latency_ms = None;
+                self.room_reconnecting = false;
+                self.last_room_playback_version = 0;
+                self.pending_room_local_push_until = None;
                 self.push_toast(ToastKind::Info, "Вы вышли из комнаты");
             }
             BackendEvent::Toast { kind, message } => {
@@ -2598,6 +2784,10 @@ impl AppState {
     }
 
     pub fn flush_before_exit(&mut self, backend: &Backend) {
+        self.flush_pending_listening_time(backend);
+        if let Some(snap) = self.room_snapshot.take() {
+            backend.room_leave_or_close_blocking(snap.code, snap.is_host);
+        }
         if let Some((pl, _, _)) = self.pending_deleted_playlist.take() {
             let _ = backend.delete_playlist(&pl.id);
         }
@@ -2656,8 +2846,41 @@ impl AppState {
             self.wave_consecutive_skips = 0;
         }
 
-        // Proactive Crossfade before track finishes
-        if self.crossfade_ms > 0
+        // Stream loading watchdog: never stay stuck spinning at 0:00 forever (>25s -> recover!)
+        if self.is_loading_stream {
+            if let Some(started) = self.stream_loading_started_at {
+                if started.elapsed() >= Duration::from_secs(25) {
+                    self.is_loading_stream = false;
+                    self.stream_loading_started_at = None;
+                    self.pending_seek_sec = None;
+                    self.pending_seek_ms = None;
+                    self.pending_room_seek_at = None;
+                    self.pending_pause_after_start = false;
+                    self.play_generation = self.play_generation.wrapping_add(1);
+                    self.last_handled_play_gen = self.play_generation;
+                    backend.stop();
+                    self.consecutive_play_errors = self.consecutive_play_errors.saturating_add(1);
+                    if self.is_wave_active && self.consecutive_play_errors <= 3 {
+                        self.play_next_internal(false, false, backend);
+                    } else {
+                        self.push_toast(
+                            ToastKind::Warning,
+                            "Таймаут загрузки трека — попробуйте включить ещё раз",
+                        );
+                    }
+                }
+            }
+        }
+
+        let is_room_guest = self
+            .room_snapshot
+            .as_ref()
+            .map(|s| !s.is_host)
+            .unwrap_or(false);
+
+        // Proactive Crossfade before track finishes (disabled for Room guests so they never hijack room!)
+        if !is_room_guest
+            && self.crossfade_ms > 0
             && self.playback.is_playing
             && self.playback.has_loaded_source
             && self.repeat_mode != RepeatMode::One
@@ -2670,9 +2893,15 @@ impl AppState {
                     && duration_ms.saturating_sub(self.playback.position_ms) <= cf_ms
                     && self.crossfade_triggered_for_id.as_deref() != Some(cur.id.as_str())
                 {
-                    let has_next = (self.shuffle_enabled
-                        && !self.is_wave_active
-                        && self.queue.len() > 1)
+                    let has_room_queue = self
+                        .room_snapshot
+                        .as_ref()
+                        .map(|s| s.is_host && !s.queue.is_empty())
+                        .unwrap_or(false);
+                    let has_next = has_room_queue
+                        || (self.shuffle_enabled
+                            && !self.is_wave_active
+                            && self.queue.len() > 1)
                         || self.queue_index + 1 < self.queue.len()
                         || (self.repeat_mode == RepeatMode::All && !self.queue.is_empty())
                         || self.is_wave_active;
@@ -2684,10 +2913,12 @@ impl AppState {
             }
         }
 
-        // Auto-advance when track finishes
+        // Auto-advance when track finishes (Room guests wait for room host/controller!)
         if self.playback.is_finished && !self.last_finished_handled && !self.is_loading_stream {
             self.last_finished_handled = true;
-            self.play_next(true, backend);
+            if !is_room_guest {
+                self.play_next(true, backend);
+            }
         } else if !self.playback.is_finished {
             self.last_finished_handled = false;
         }
@@ -2711,22 +2942,38 @@ impl AppState {
             }
         }
 
-        // Record listening time asynchronously every 5 seconds while playing
+        // Batch listening time writes every 30s (instead of locking SQLite every 5s!),
+        // and silently refresh Stats view every 5s while viewing Stats & playing.
         if self.last_stats_tick.elapsed() >= Duration::from_secs(5) {
             self.last_stats_tick = Instant::now();
             if self.playback.is_playing {
                 if let Some(ref cur) = self.current_track {
                     self.accumulated_listen_sec += 5;
-                    backend.record_listening_time_async(cur.clone(), 5);
+                    self.pending_listen_sec += 5;
+                    self.pending_listen_track = Some(cur.clone());
+                    if self.pending_listen_sec >= 30 {
+                        self.flush_pending_listening_time(backend);
+                    }
+                }
+                if self.active_tab == NavTab::Stats
+                    && self.last_stats_view_refresh.elapsed() >= Duration::from_secs(5)
+                {
+                    self.last_stats_view_refresh = Instant::now();
+                    self.flush_pending_listening_time(backend);
+                    backend.load_stats_async(self.stats_selected_year);
                 }
             }
         }
 
-        // Cloud Handoff periodic push (12s while playing) & pull (25s while idle)
+        // Cloud Handoff & Sync: dramatically reduced DB/Supabase frequency!
+        // - Playback push: every 45s while playing (immediate on track start/seek/pause)
+        // - Handoff-only check: every 75s when idle & not loading a stream
+        // - Full library pull: every 6 minutes when idle & not loading a stream
         if self.yandex_authorized {
             if self.playback.is_playing
                 && self.current_track.is_some()
-                && self.last_handoff_push.elapsed() >= Duration::from_secs(12)
+                && !self.is_loading_stream
+                && self.last_handoff_push.elapsed() >= Duration::from_secs(45)
             {
                 self.last_handoff_push = Instant::now();
                 backend.cloud_push_playback_async(
@@ -2736,11 +2983,15 @@ impl AppState {
                     true,
                 );
             }
-            if !self.playback.is_playing
-                && self.last_handoff_pull.elapsed() >= Duration::from_secs(25)
-            {
-                self.last_handoff_pull = Instant::now();
-                backend.cloud_pull_async();
+            if !self.playback.is_playing && !self.is_loading_stream {
+                if self.last_cloud_lib_pull.elapsed() >= Duration::from_secs(360) {
+                    self.last_cloud_lib_pull = Instant::now();
+                    self.last_handoff_pull = Instant::now();
+                    backend.cloud_pull_async();
+                } else if self.last_handoff_pull.elapsed() >= Duration::from_secs(75) {
+                    self.last_handoff_pull = Instant::now();
+                    backend.cloud_pull_handoff_async();
+                }
             }
         }
 
@@ -2790,27 +3041,7 @@ impl AppState {
             self.last_discord_sync = Instant::now();
             self.discord_rpc_status = backend.discord_rpc_status();
         }
-
-        // Poll listening room every 2.5 seconds when active (host pushes heartbeat only when guests can't hijack)
-        if self.last_room_poll.elapsed() >= Duration::from_millis(2500) {
-            if let Some(ref snap) = self.room_snapshot {
-                self.last_room_poll = Instant::now();
-                if snap.is_host && !snap.permissions.allow_playback_control {
-                    let pos_sec = self.playback.position_ms as f64 / 1000.0;
-                    backend.room_sync_playback_async(
-                        snap.code.clone(),
-                        self.current_track.clone(),
-                        pos_sec,
-                        self.playback.is_playing,
-                    );
-                }
-                backend.room_poll_async(
-                    snap.code.clone(),
-                    self.room_display_name.clone(),
-                    snap.is_host,
-                );
-            }
-        }
+        // Listening Room polling & host drift heartbeat are driven by the dedicated Room Worker thread!
     }
 }
 

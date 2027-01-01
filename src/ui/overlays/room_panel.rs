@@ -367,10 +367,29 @@ pub fn show_room_panel(
                             egui::Label::new(FontRole::Card.text(&snap.name, colors.text_primary))
                                 .truncate(),
                         );
+                        let status_line = if state.room_reconnecting || !state.room_connected {
+                            format!(
+                                "Код: {} • Переподключение...",
+                                snap.code
+                            )
+                        } else if let Some(ms) = state.room_latency_ms {
+                            format!(
+                                "Код: {} • {} участн. • {} мс",
+                                snap.code,
+                                snap.members.len(),
+                                ms
+                            )
+                        } else {
+                            format!("Код: {} • {} участн.", snap.code, snap.members.len())
+                        };
                         ui.add(
                             egui::Label::new(FontRole::Micro.text(
-                                format!("Код: {} • {} участн.", snap.code, snap.members.len()),
-                                colors.accent,
+                                status_line,
+                                if state.room_reconnecting || !state.room_connected {
+                                    Color32::from_rgb(245, 165, 36)
+                                } else {
+                                    colors.accent
+                                },
                             ))
                             .truncate(),
                         );
@@ -564,23 +583,29 @@ pub fn show_room_panel(
                                 colors,
                             ) {
                                 if let Some(cur) = state.current_track.clone() {
-                                    let added_by = if state.room_display_name.trim().is_empty() {
-                                        "Слушатель".to_string()
+                                    if cur.source_type == "local" || !cur.audio_url.contains("://") {
+                                        state.push_toast(
+                                            ToastKind::Warning,
+                                            "Локальный файл нельзя добавить в общую очередь комнаты",
+                                        );
                                     } else {
-                                        state.room_display_name.trim().to_string()
-                                    };
-                                    let mut q = snap.queue.clone();
-                                    q.push(RoomQueueEntry {
-                                        id: format!("rq-{}", crate::backend::db::now_unix_ms()),
-                                        track: cur,
-                                        added_by,
-                                        added_by_uid: snap.my_uid.clone(),
-                                        added_at: crate::backend::db::now_unix_ms() as i64,
-                                    });
-                                    if let Some(ref mut live_snap) = state.room_snapshot {
-                                        live_snap.queue = q.clone();
+                                        let added_by = if state.room_display_name.trim().is_empty() {
+                                            "Слушатель".to_string()
+                                        } else {
+                                            state.room_display_name.trim().to_string()
+                                        };
+                                        let entry = RoomQueueEntry {
+                                            id: format!("rq-{}", crate::backend::db::now_unix_ms()),
+                                            track: cur,
+                                            added_by,
+                                            added_by_uid: snap.my_uid.clone(),
+                                            added_at: crate::backend::db::now_unix_ms() as i64,
+                                        };
+                                        if let Some(ref mut live_snap) = state.room_snapshot {
+                                            live_snap.queue.push(entry.clone());
+                                        }
+                                        backend.room_queue_add_async(snap.code.clone(), entry);
                                     }
-                                    backend.room_update_queue_async(snap.code.clone(), q);
                                 }
                             }
                             inner.add_space(6.0);
@@ -600,9 +625,20 @@ pub fn show_room_panel(
                                         ));
                                     });
                                 } else {
-                                    let can_edit =
+                                    let can_reorder =
                                         snap.is_host || snap.permissions.allow_reorder_delete;
+                                    let total_q = snap.queue.len();
                                     for (idx, entry) in snap.queue.iter().enumerate() {
+                                        let can_delete = can_reorder
+                                            || (entry.added_by_uid == snap.my_uid
+                                                && snap.permissions.allow_add_tracks);
+                                        let actions_w = if can_reorder {
+                                            76.0
+                                        } else if can_delete {
+                                            32.0
+                                        } else {
+                                            6.0
+                                        };
                                         let (r, resp) = ui.allocate_exact_size(
                                             Vec2::new(ui.available_width(), 48.0),
                                             Sense::click(),
@@ -641,7 +677,7 @@ pub fn show_room_panel(
                                         );
                                         let clip = Rect::from_min_max(
                                             Pos2::new(cov_r.right() + 10.0, r.top() + 4.0),
-                                            Pos2::new(r.right() - 34.0, r.bottom() - 4.0),
+                                            Pos2::new(r.right() - actions_w, r.bottom() - 4.0),
                                         );
                                         let p = ui.painter().with_clip_rect(clip);
                                         p.text(
@@ -661,7 +697,100 @@ pub fn show_room_panel(
                                             FontRole::Micro.font_id(),
                                             colors.text_muted,
                                         );
-                                        if can_edit {
+                                        let mut action_consumed = false;
+                                        if can_reorder && idx > 0 {
+                                            let up_r = Rect::from_center_size(
+                                                Pos2::new(r.right() - 62.0, r.center().y),
+                                                Vec2::splat(22.0),
+                                            );
+                                            let up_resp = ui
+                                                .interact(
+                                                    up_r,
+                                                    Id::new("rq_up").with(&entry.id),
+                                                    Sense::click(),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Выше в очереди");
+                                            if up_resp.hovered() {
+                                                ui.painter().circle_filled(
+                                                    up_r.center(),
+                                                    11.0,
+                                                    colors.bg_hover,
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                up_r.center(),
+                                                Align2::CENTER_CENTER,
+                                                "↑",
+                                                FontId::proportional(12.0),
+                                                if up_resp.hovered() {
+                                                    colors.text_primary
+                                                } else {
+                                                    colors.text_muted
+                                                },
+                                            );
+                                            if up_resp.clicked() {
+                                                let eid = entry.id.clone();
+                                                if let Some(ref mut live_snap) = state.room_snapshot {
+                                                    if idx < live_snap.queue.len() && idx > 0 {
+                                                        live_snap.queue.swap(idx, idx - 1);
+                                                    }
+                                                }
+                                                backend.room_queue_reorder_async(
+                                                    snap.code.clone(),
+                                                    eid,
+                                                    -1,
+                                                );
+                                                action_consumed = true;
+                                            }
+                                        }
+                                        if !action_consumed && can_reorder && idx + 1 < total_q {
+                                            let dn_r = Rect::from_center_size(
+                                                Pos2::new(r.right() - 39.0, r.center().y),
+                                                Vec2::splat(22.0),
+                                            );
+                                            let dn_resp = ui
+                                                .interact(
+                                                    dn_r,
+                                                    Id::new("rq_dn").with(&entry.id),
+                                                    Sense::click(),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text("Ниже в очереди");
+                                            if dn_resp.hovered() {
+                                                ui.painter().circle_filled(
+                                                    dn_r.center(),
+                                                    11.0,
+                                                    colors.bg_hover,
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                dn_r.center(),
+                                                Align2::CENTER_CENTER,
+                                                "↓",
+                                                FontId::proportional(12.0),
+                                                if dn_resp.hovered() {
+                                                    colors.text_primary
+                                                } else {
+                                                    colors.text_muted
+                                                },
+                                            );
+                                            if dn_resp.clicked() {
+                                                let eid = entry.id.clone();
+                                                if let Some(ref mut live_snap) = state.room_snapshot {
+                                                    if idx + 1 < live_snap.queue.len() {
+                                                        live_snap.queue.swap(idx, idx + 1);
+                                                    }
+                                                }
+                                                backend.room_queue_reorder_async(
+                                                    snap.code.clone(),
+                                                    eid,
+                                                    1,
+                                                );
+                                                action_consumed = true;
+                                            }
+                                        }
+                                        if !action_consumed && can_delete {
                                             let del_r = Rect::from_center_size(
                                                 Pos2::new(r.right() - 16.0, r.center().y),
                                                 Vec2::splat(26.0),
@@ -695,15 +824,19 @@ pub fn show_room_panel(
                                                 blend(colors.text_muted, colors.danger, del_ht),
                                             );
                                             if del_resp.clicked() {
-                                                let mut q = snap.queue.clone();
-                                                q.remove(idx);
+                                                let eid = entry.id.clone();
                                                 if let Some(ref mut live_snap) = state.room_snapshot {
-                                                    live_snap.queue = q.clone();
+                                                    live_snap.queue.retain(|q| q.id != eid);
                                                 }
-                                                backend
-                                                    .room_update_queue_async(snap.code.clone(), q);
+                                                backend.room_queue_remove_async(
+                                                    snap.code.clone(),
+                                                    eid,
+                                                );
                                                 break;
                                             }
+                                        }
+                                        if action_consumed {
+                                            break;
                                         }
                                         let can_control = snap.is_host
                                             || snap.permissions.allow_playback_control;
@@ -803,6 +936,18 @@ pub fn show_room_panel(
                                 } else {
                                     state.room_display_name.trim().to_string()
                                 };
+                                // Optimistic instant chat echo (0ms perceived latency; replaced on server reply)
+                                if let Some(ref mut live_snap) = state.room_snapshot {
+                                    live_snap.messages.push(
+                                        crate::backend::rooms::RoomChatMessage {
+                                            id: -(crate::backend::db::now_unix_ms() as i64),
+                                            sender_uid: snap.my_uid.clone(),
+                                            sender_name: sender.clone(),
+                                            text: txt.clone(),
+                                            created_at: String::new(),
+                                        },
+                                    );
+                                }
                                 backend.room_send_message_async(snap.code.clone(), sender, txt);
                                 if enter_pressed {
                                     resp.request_focus();

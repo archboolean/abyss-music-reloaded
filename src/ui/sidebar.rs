@@ -51,8 +51,13 @@ fn draw_pencil_glyph(painter: &Painter, rect: Rect, color: Color32) {
     painter.line_segment([pt(0.58, 0.27), pt(0.73, 0.42)], s);
 }
 
-/// Animated traveling shimmer LayoutJob for `ABYSS` brand title
-pub fn build_abyss_shimmer_job(font_id: FontId, time: f32, colors: &AbyssColors) -> LayoutJob {
+/// Traveling shimmer LayoutJob for `ABYSS` brand title (strictly static when `hover_amount == 0.0`, glows ONLY on hover!)
+pub fn build_abyss_shimmer_job(
+    font_id: FontId,
+    time: f32,
+    hover_amount: f32,
+    colors: &AbyssColors,
+) -> LayoutJob {
     const LETTERS: [&str; 5] = ["A", "B", "Y", "S", "S"];
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
@@ -67,11 +72,16 @@ pub fn build_abyss_shimmer_job(font_id: FontId, time: f32, colors: &AbyssColors)
         Color32::WHITE
     };
 
-    let wave_pos = (time * 1.35).rem_euclid(4.2) - 0.8;
+    let h = hover_amount.clamp(0.0, 1.0);
+    let wave_pos = (time * 1.65).rem_euclid(4.2) - 0.8;
     for (i, letter) in LETTERS.iter().enumerate() {
-        let dist = (i as f32 * 0.55 - wave_pos).abs();
-        let glow = (1.0 - (dist / 0.95).clamp(0.0, 1.0)).powi(2);
-        let col = blend(base, highlight, glow * 0.72);
+        let col = if h > 0.005 {
+            let dist = (i as f32 * 0.55 - wave_pos).abs();
+            let glow = (1.0 - (dist / 0.95).clamp(0.0, 1.0)).powi(2) * h;
+            blend(base, highlight, glow * 0.72)
+        } else {
+            base
+        };
         job.append(
             letter,
             0.0,
@@ -184,11 +194,29 @@ pub fn show_mobile_top_bar(
     ui.horizontal_centered(|ui| {
         ui.add_space(4.0);
 
-        // Shimmering ABYSS brand button
-        let job = build_abyss_shimmer_job(FontId::new(19.0, font_extrabold()), time, colors);
+        // ABYSS brand button (static by default; shimmers only on hover)
+        let mob_hover_id = Id::new("mob_brand_hover_state");
+        let prev_mob_hovered = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(mob_hover_id))
+            .unwrap_or(false);
+        let mob_h = MotionSpec::animate_bool(
+            ui,
+            Id::new("mob_brand_hover_anim"),
+            prev_mob_hovered,
+            MotionPreset::InteractivePress,
+        );
+        let job = build_abyss_shimmer_job(FontId::new(19.0, font_extrabold()), time, mob_h, colors);
         let galley = ui.fonts(|f| f.layout_job(job));
         let (br_r, br_resp) =
             ui.allocate_exact_size(Vec2::new(galley.size().x + 8.0, 32.0), Sense::click());
+        let is_mob_hov = br_resp.hovered();
+        if is_mob_hov != prev_mob_hovered {
+            ui.ctx().data_mut(|d| d.insert_temp(mob_hover_id, is_mob_hov));
+        }
+        if is_mob_hov || mob_h > 0.01 {
+            ui.ctx().request_repaint();
+        }
         ui.painter().galley(
             Pos2::new(br_r.left() + 4.0, br_r.center().y - galley.size().y * 0.5),
             galley,
@@ -418,7 +446,11 @@ pub fn show_sidebar(
     );
 
     let time = ui.ctx().input(|i| i.time) as f32;
-    let shimmer_job = build_abyss_shimmer_job(FontId::new(26.0, font_extrabold()), time, colors);
+    if brand_resp.hovered() || brand_h > 0.01 {
+        ui.ctx().request_repaint();
+    }
+    let shimmer_job =
+        build_abyss_shimmer_job(FontId::new(26.0, font_extrabold()), time, brand_h, colors);
     let galley = ui.fonts(|f| f.layout_job(shimmer_job));
     ui.painter().galley(
         Pos2::new(

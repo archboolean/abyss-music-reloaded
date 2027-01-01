@@ -510,9 +510,9 @@ fn is_noise_bracket(inner: &str) -> bool {
 fn source_priority(track: &TrackItem) -> u8 {
     if track.source_type == "local" || track.id.starts_with("local-") {
         4
-    } else if track.source_type == "yandex" || track.audio_url.starts_with("ym://") {
-        3
     } else if track.source_type == "spotify" || track.audio_url.starts_with("sp://") {
+        3
+    } else if track.source_type == "yandex" || track.audio_url.starts_with("ym://") {
         2
     } else {
         1
@@ -988,6 +988,7 @@ mod tests {
         let list = vec![
             mk_track("sc-1", "Face", "Лабиринт (Official Audio)", "soundcloud"),
             mk_track("ym-1", "Face", "Лабиринт", "yandex"),
+            mk_track("sp-1", "Face", "Лабиринт", "spotify"),
             mk_track("ym-2", "PHARAOH", "Дико, например", "yandex"),
         ];
         let out = rerank_and_diversify_candidates(
@@ -999,7 +1000,8 @@ mod tests {
             None,
         );
         assert_eq!(out.len(), 2);
-        assert!(out.iter().any(|t| t.id == "ym-1"));
+        assert!(out.iter().any(|t| t.id == "sp-1"));
+        assert!(!out.iter().any(|t| t.id == "ym-1"));
         assert!(!out.iter().any(|t| t.id == "sc-1"));
     }
 

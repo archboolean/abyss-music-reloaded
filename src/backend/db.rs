@@ -1651,7 +1651,20 @@ pub fn record_listening_time(conn: &Connection, track: &TrackItem, seconds: u64)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(year, artist_name) DO UPDATE SET
                     display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE artist_yearly_stats.display_name END,
-                    artist_id = COALESCE(artist_yearly_stats.artist_id, excluded.artist_id),
+                    artist_id = CASE
+                        WHEN excluded.artist_id IS NOT NULL
+                             AND TRIM(excluded.artist_id) != ''
+                             AND excluded.artist_id NOT LIKE 'sc-artist-name:%'
+                             AND excluded.artist_id NOT LIKE 'sp-artist-name:%'
+                             AND (
+                                 artist_yearly_stats.artist_id IS NULL
+                                 OR TRIM(artist_yearly_stats.artist_id) = ''
+                                 OR artist_yearly_stats.artist_id LIKE 'sc-artist-name:%'
+                                 OR artist_yearly_stats.artist_id LIKE 'sp-artist-name:%'
+                             )
+                        THEN excluded.artist_id
+                        ELSE COALESCE(NULLIF(TRIM(artist_yearly_stats.artist_id), ''), excluded.artist_id)
+                    END,
                     total_seconds = artist_yearly_stats.total_seconds + excluded.total_seconds",
                 params![year, clean, display, track.artist_id.as_deref(), seconds as i64],
             )

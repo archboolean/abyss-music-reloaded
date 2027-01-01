@@ -20,6 +20,21 @@ use crate::ui::views::{
 };
 use crate::ui::widgets::{accent_button, draw_cover_art, draw_track_cover_art};
 
+fn format_ru_releases_count(n: usize) -> String {
+    let m10 = n % 10;
+    let m100 = n % 100;
+    let word = if (11..=14).contains(&m100) {
+        "релизов"
+    } else if m10 == 1 {
+        "релиз"
+    } else if (2..=4).contains(&m10) {
+        "релиза"
+    } else {
+        "релизов"
+    };
+    format!("{} {}", n, word)
+}
+
 #[derive(Clone)]
 struct SearchDerivedArtistsCache {
     key: (String, String, usize, usize),
@@ -1373,7 +1388,11 @@ pub fn show_search_view(
                             colors.text_primary,
                         );
                         let sub = if art.tracks_count > 0 {
-                            format_ru_tracks_count(art.tracks_count as usize)
+                            if art.id.starts_with("sp-artist:") {
+                                format_ru_releases_count(art.tracks_count as usize)
+                            } else {
+                                format_ru_tracks_count(art.tracks_count as usize)
+                            }
                         } else {
                             "Исполнитель".to_string()
                         };

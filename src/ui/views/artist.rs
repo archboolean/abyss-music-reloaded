@@ -57,11 +57,23 @@ fn is_single_or_ep(raw_type: &str) -> bool {
 
 fn sort_albums_newest(albums: &[ArtistAlbum]) -> Vec<ArtistAlbum> {
     let mut out = albums.to_vec();
+    let eff_year = |al: &ArtistAlbum| -> u64 {
+        al.year.unwrap_or_else(|| {
+            al.release_date
+                .as_deref()
+                .and_then(|d| d.split('-').next())
+                .and_then(|y| y.parse::<u64>().ok())
+                .unwrap_or(0)
+        })
+    };
     out.sort_by(|a, b| {
-        let da = a.release_date.as_deref().unwrap_or("");
-        let db = b.release_date.as_deref().unwrap_or("");
-        db.cmp(da)
-            .then_with(|| b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0)))
+        eff_year(b)
+            .cmp(&eff_year(a))
+            .then_with(|| {
+                let da = a.release_date.as_deref().unwrap_or("");
+                let db = b.release_date.as_deref().unwrap_or("");
+                db.cmp(da)
+            })
     });
     out
 }

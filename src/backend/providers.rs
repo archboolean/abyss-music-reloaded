@@ -222,13 +222,32 @@ fn build_http_client() -> Arc<reqwest::blocking::Client> {
     )
 }
 
+fn build_stream_http_client() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(45))
+        .pool_max_idle_per_host(6)
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| reqwest::blocking::Client::new())
+}
+
 static SHARED_HTTP_CLIENT: OnceLock<RwLock<Arc<reqwest::blocking::Client>>> = OnceLock::new();
+static STREAM_HTTP_CLIENT: OnceLock<RwLock<reqwest::blocking::Client>> = OnceLock::new();
 static LAST_HTTP_REBUILD: OnceLock<Mutex<Instant>> = OnceLock::new();
 
 /// Единый пул HTTP-соединений с Keep-Alive и автоматическим gzip/deflate сжатием
 pub fn shared_http_client() -> Arc<reqwest::blocking::Client> {
     let lock = SHARED_HTTP_CLIENT.get_or_init(|| RwLock::new(build_http_client()));
     Arc::clone(&lock.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Отдельный потоковый HTTP-клиент для аудио: короткий connect/read таймаут (быстро отлавливает зависшие VPN-сокеты),
+/// без общего `.timeout(...)`, чтобы длинные миксы не обрывались.
+pub fn stream_http_client() -> reqwest::blocking::Client {
+    let lock = STREAM_HTTP_CLIENT.get_or_init(|| RwLock::new(build_stream_http_client()));
+    lock.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Пересоздаёт пул HTTP-соединений (помогает восстановиться после переключения VPN/прокси без перезапуска)
@@ -243,6 +262,10 @@ pub fn rebuild_shared_http_client() {
     let lock = SHARED_HTTP_CLIENT.get_or_init(|| RwLock::new(build_http_client()));
     if let Ok(mut guard) = lock.write() {
         *guard = build_http_client();
+    }
+    let stream_lock = STREAM_HTTP_CLIENT.get_or_init(|| RwLock::new(build_stream_http_client()));
+    if let Ok(mut guard) = stream_lock.write() {
+        *guard = build_stream_http_client();
     }
 }
 
@@ -282,7 +305,7 @@ fn validate_ym_id(raw: &str) -> Result<String, String> {
 
 fn send_json(req: reqwest::blocking::RequestBuilder) -> Result<Value, String> {
     let resp = req.send().map_err(|e| {
-        if e.is_connect() || e.is_request() {
+        if e.is_connect() || e.is_request() || e.is_timeout() {
             rebuild_shared_http_client();
         }
         e.to_string()
@@ -3557,7 +3580,12 @@ pub fn resolve_yandex_stream_url(token: &str, raw_id_or_url: &str) -> Result<Str
     let xml_text = shared_http_client()
         .get(download_info_url)
         .send()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| {
+            if e.is_connect() || e.is_request() || e.is_timeout() {
+                rebuild_shared_http_client();
+            }
+            e.to_string()
+        })?
         .error_for_status()
         .map_err(|e| format!("Ошибка загрузки downloadInfoUrl: {}", e))?
         .text()

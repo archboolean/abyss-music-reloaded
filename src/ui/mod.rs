@@ -35,6 +35,11 @@ use crate::ui::theme::{
 };
 use crate::ui::widgets::format_duration;
 
+#[cfg(target_os = "windows")]
+pub type TrayIconHandle = Option<tray_icon::TrayIcon>;
+#[cfg(not(target_os = "windows"))]
+pub type TrayIconHandle = ();
+
 pub struct AbyssApp {
     backend: Backend,
     state: AppState,
@@ -43,24 +48,121 @@ pub struct AbyssApp {
     shaders: SharedShaders,
     cached_colors: AbyssColors,
     last_theme_sig: (String, bool),
+    #[cfg(target_os = "windows")]
+    tray_icon: Option<tray_icon::TrayIcon>,
+    root_hwnd: isize,
+    hidden_to_tray: bool,
+    saved_placement: Option<[u8; 44]>,
+    saved_ex_style: isize,
     tray_menu_pos: Option<Pos2>,
     tray_menu_opened_at: Instant,
+    tray_menu_closed_at: Option<Instant>,
     tray_menu_focus_sent: bool,
     tray_menu_ever_focused: bool,
-    window_hidden: bool,
+    tray_popup_hwnd: isize,
     allow_quit: bool,
     main_scroll_offset_y: f32,
     scroll_to_top_requested: bool,
 }
 
 #[cfg(target_os = "windows")]
-fn apply_win_rounded_corners(window_title: &str) {
+mod win32_tray {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct Point {
+        pub x: i32,
+        pub y: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: [i32; 4],
+        rc_work: [i32; 4],
+        dw_flags: u32,
+    }
+
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SW_SHOWNORMAL: u32 = 1;
+    const SW_SHOWMAXIMIZED: u32 = 3;
+    const SW_RESTORE: i32 = 9;
+    const WPF_RESTORETOMAXIMIZED: u32 = 0x0002;
+    const DWMWA_CLOAK: u32 = 13;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    const RDW_INVALIDATE: u32 = 0x0001;
+    const RDW_ALLCHILDREN: u32 = 0x0080;
+    const RDW_UPDATENOW: u32 = 0x0100;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const VK_LBUTTON: i32 = 0x01;
+    const VK_RBUTTON: i32 = 0x02;
+
     #[link(name = "user32")]
     extern "system" {
-        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
-        fn SetWindowRgn(hwnd: isize, hrgn: isize, redraw: i32) -> i32;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetActiveWindow() -> isize;
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowPlacement(hwnd: isize, lpwndpl: *mut core::ffi::c_void) -> i32;
+        fn SetWindowPlacement(hwnd: isize, lpwndpl: *const core::ffi::c_void) -> i32;
+        #[cfg(target_pointer_width = "64")]
+        fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
+        #[cfg(target_pointer_width = "64")]
+        fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        fn GetWindowLongW(hwnd: isize, n_index: i32) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        fn SetWindowLongW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: isize,
+            hwnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn EnableWindow(hwnd: isize, b_enable: i32) -> i32;
+        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn RedrawWindow(
+            hwnd: isize,
+            lprc_update: *const core::ffi::c_void,
+            hrgn_update: isize,
+            flags: u32,
+        ) -> i32;
         fn GetWindowRect(hwnd: isize, rect: *mut [i32; 4]) -> i32;
+        fn SetWindowRgn(hwnd: isize, hrgn: isize, redraw: i32) -> i32;
+        fn MonitorFromPoint(pt: Point, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn GetAsyncKeyState(v_key: i32) -> i16;
     }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn GetCurrentThreadId() -> u32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+        fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const core::ffi::c_void;
+    }
+
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(
@@ -70,54 +172,453 @@ fn apply_win_rounded_corners(window_title: &str) {
             cb_attribute: u32,
         ) -> i32;
     }
+
     #[link(name = "gdi32")]
     extern "system" {
         fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, cx: i32, cy: i32) -> isize;
     }
 
-    let wide: Vec<u16> = window_title
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+    #[inline]
+    unsafe fn get_window_long_ptr(hwnd: isize, idx: i32) -> isize {
+        #[cfg(target_pointer_width = "64")]
+        {
+            GetWindowLongPtrW(hwnd, idx)
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            GetWindowLongW(hwnd, idx)
+        }
+    }
+
+    #[inline]
+    unsafe fn set_window_long_ptr(hwnd: isize, idx: i32, val: isize) -> isize {
+        #[cfg(target_pointer_width = "64")]
+        {
+            SetWindowLongPtrW(hwnd, idx, val)
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            SetWindowLongW(hwnd, idx, val)
+        }
+    }
+
+    unsafe fn window_title(hwnd: isize) -> String {
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    /// Locate this process's main root HWND (`Abyss Music*`, excluding `"Abyss Tray"`).
+    pub fn find_root_hwnd() -> isize {
+        struct Ctx {
+            pid: u32,
+            best: isize,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
+            let ctx = &mut *(lparam as *mut Ctx);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != ctx.pid {
+                return 1;
+            }
+            let title = window_title(hwnd);
+            if title == "Abyss Tray" {
+                return 1;
+            }
+            if title == "Abyss Music Reloaded" || title.starts_with("Abyss Music") {
+                ctx.best = hwnd;
+                return 0;
+            }
+            1
+        }
+        unsafe {
+            let pid = GetCurrentProcessId();
+            let mut ctx = Ctx { pid, best: 0 };
+            EnumWindows(enum_proc, (&mut ctx as *mut Ctx) as isize);
+            if ctx.best != 0 {
+                return ctx.best;
+            }
+            for cand in [GetActiveWindow(), GetForegroundWindow()] {
+                if cand != 0 {
+                    let mut cpid: u32 = 0;
+                    GetWindowThreadProcessId(cand, &mut cpid);
+                    if cpid == pid {
+                        let title = window_title(cand);
+                        if title != "Abyss Tray" && title.starts_with("Abyss Music") {
+                            return cand;
+                        }
+                    }
+                }
+            }
+            0
+        }
+    }
+
+    /// Locate a top-level window belonging strictly to THIS process by exact title.
+    pub fn find_own_window_by_title(target: &str) -> isize {
+        struct Ctx<'a> {
+            pid: u32,
+            target: &'a str,
+            found: isize,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
+            let ctx = &mut *(lparam as *mut Ctx<'_>);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != ctx.pid {
+                return 1;
+            }
+            if window_title(hwnd) == ctx.target {
+                ctx.found = hwnd;
+                return 0;
+            }
+            1
+        }
+        unsafe {
+            let pid = GetCurrentProcessId();
+            let mut ctx = Ctx {
+                pid,
+                target,
+                found: 0,
+            };
+            EnumWindows(enum_proc, (&mut ctx as *mut Ctx<'_>) as isize);
+            ctx.found
+        }
+    }
+
+    pub fn apply_rounded_corners_hwnd(hwnd: isize) {
         if hwnd == 0 {
             return;
         }
-        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2 (native Win11 rounded corners + OS drop shadow)
-        let pref: u32 = 2;
-        let hr = DwmSetWindowAttribute(
-            hwnd,
-            33,
-            (&pref as *const u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        );
-        if hr != 0 {
-            // Windows 10 fallback: clip window region to smooth rounded rectangle
-            let mut rc = [0i32; 4];
-            if GetWindowRect(hwnd, &mut rc) != 0 {
-                let w = (rc[2] - rc[0]).max(1);
-                let h = (rc[3] - rc[1]).max(1);
-                let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 20, 20);
-                if rgn != 0 {
-                    SetWindowRgn(hwnd, rgn, 1);
+        unsafe {
+            let pref: u32 = DWMWCP_ROUND;
+            let hr = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&pref as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            if hr != 0 {
+                // Windows 10 fallback: clip window region to smooth rounded rectangle
+                let mut rc = [0i32; 4];
+                if GetWindowRect(hwnd, &mut rc) != 0 {
+                    let w = (rc[2] - rc[0]).max(1);
+                    let h = (rc[3] - rc[1]).max(1);
+                    let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 20, 20);
+                    if rgn != 0 {
+                        SetWindowRgn(hwnd, rgn, 1);
+                    }
                 }
             }
         }
     }
-}
 
-#[cfg(not(target_os = "windows"))]
-fn apply_win_rounded_corners(_window_title: &str) {}
+    pub fn move_window_physical(hwnd: isize, px_x: i32, px_y: i32) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                0,
+                px_x,
+                px_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Cloak-hide the root window while KEEPING `WS_VISIBLE` set so Windows continues
+    /// delivering `WM_PAINT` and `eframe`'s `update()` loop NEVER deadlocks!
+    pub fn hide_to_tray(hwnd: isize) -> (Option<[u8; 44]>, isize) {
+        if hwnd == 0 {
+            return (None, 0);
+        }
+        unsafe {
+            let mut wp = [0u32; 11];
+            wp[0] = 44; // sizeof(WINDOWPLACEMENT)
+            let saved_placement = if GetWindowPlacement(hwnd, wp.as_mut_ptr().cast()) != 0 {
+                let mut bytes = [0u8; 44];
+                for (i, word) in wp.iter().enumerate() {
+                    bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
+                }
+                Some(bytes)
+            } else {
+                None
+            };
+
+            let saved_ex_style = get_window_long_ptr(hwnd, GWL_EXSTYLE);
+            let hidden_ex = (saved_ex_style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            set_window_long_ptr(hwnd, GWL_EXSTYLE, hidden_ex);
+
+            let cloak: u32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                (&cloak as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = EnableWindow(hwnd, 0);
+
+            (saved_placement, saved_ex_style)
+        }
+    }
+
+    pub fn bring_to_foreground(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if fg != 0 {
+                let mut _pid = 0u32;
+                GetWindowThreadProcessId(fg, &mut _pid)
+            } else {
+                0
+            };
+            let attached =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+            let _ = RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                0,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
+    pub fn restore_from_tray(hwnd: isize, saved_placement: Option<[u8; 44]>, saved_ex_style: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let _ = EnableWindow(hwnd, 1);
+
+            let restore_ex = if saved_ex_style != 0 {
+                saved_ex_style
+            } else {
+                (get_window_long_ptr(hwnd, GWL_EXSTYLE) & !(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))
+                    | WS_EX_APPWINDOW
+            };
+            set_window_long_ptr(hwnd, GWL_EXSTYLE, restore_ex);
+            let _ = SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+
+            let cloak: u32 = 0;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                (&cloak as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            if let Some(bytes) = saved_placement {
+                let mut wp = [0u32; 11];
+                for i in 0..11 {
+                    wp[i] = u32::from_ne_bytes([
+                        bytes[i * 4],
+                        bytes[i * 4 + 1],
+                        bytes[i * 4 + 2],
+                        bytes[i * 4 + 3],
+                    ]);
+                }
+                wp[0] = 44;
+                let was_maximized =
+                    wp[2] == SW_SHOWMAXIMIZED || (wp[1] & WPF_RESTORETOMAXIMIZED) != 0;
+                wp[2] = if was_maximized {
+                    SW_SHOWMAXIMIZED
+                } else {
+                    SW_SHOWNORMAL
+                };
+                let _ = SetWindowPlacement(hwnd, wp.as_ptr().cast());
+            } else {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+
+            bring_to_foreground(hwnd);
+        }
+    }
+
+    unsafe fn dpi_for_monitor(hmon: isize, fallback_hwnd: isize) -> u32 {
+        type GetDpiForMonitorFn =
+            unsafe extern "system" fn(isize, u32, *mut u32, *mut u32) -> i32;
+        type GetDpiForWindowFn = unsafe extern "system" fn(isize) -> u32;
+
+        if hmon != 0 {
+            let shcore_name: Vec<u16> = "shcore.dll\0".encode_utf16().collect();
+            let mut hmod = GetModuleHandleW(shcore_name.as_ptr());
+            if hmod == 0 {
+                hmod = LoadLibraryW(shcore_name.as_ptr());
+            }
+            if hmod != 0 {
+                let proc = GetProcAddress(hmod, b"GetDpiForMonitor\0".as_ptr());
+                if !proc.is_null() {
+                    let func: GetDpiForMonitorFn = std::mem::transmute(proc);
+                    let mut dpi_x: u32 = 96;
+                    let mut dpi_y: u32 = 96;
+                    if func(hmon, 0, &mut dpi_x, &mut dpi_y) == 0 && dpi_x >= 48 {
+                        return dpi_x;
+                    }
+                }
+            }
+        }
+
+        if fallback_hwnd != 0 {
+            let user32_name: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+            let hmod = GetModuleHandleW(user32_name.as_ptr());
+            if hmod != 0 {
+                let proc = GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr());
+                if !proc.is_null() {
+                    let func: GetDpiForWindowFn = std::mem::transmute(proc);
+                    let dpi = func(fallback_hwnd);
+                    if dpi >= 48 {
+                        return dpi;
+                    }
+                }
+            }
+        }
+
+        96
+    }
+
+    /// Compute multi-monitor, mixed-DPI, and taskbar-edge-aware tray popup coordinates.
+    /// Returns `(logical_pos_for_winit, physical_rect_px)`.
+    pub fn compute_tray_popup_pos(
+        anchor_px: egui::Pos2,
+        popup_logical: egui::Vec2,
+        root_ppp: f32,
+        root_hwnd: isize,
+    ) -> (egui::Pos2, [i32; 4]) {
+        let ax = anchor_px.x.round() as i32;
+        let ay = anchor_px.y.round() as i32;
+        unsafe {
+            let hmon = MonitorFromPoint(Point { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST);
+            let mon_dpi = dpi_for_monitor(hmon, root_hwnd);
+            let mon_ppp = (mon_dpi as f32 / 96.0).clamp(1.0, 4.0);
+            let w_px = (popup_logical.x * mon_ppp).round() as i32;
+            let h_px = (popup_logical.y * mon_ppp).round() as i32;
+            let margin_px = (8.0 * mon_ppp).round() as i32;
+
+            let mut mi = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                rc_monitor: [0; 4],
+                rc_work: [0; 4],
+                dw_flags: 0,
+            };
+
+            let (px_x, px_y) = if hmon != 0 && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let [ml, mt, mr, _mb] = mi.rc_monitor;
+                let [wl, wt, wr, wb] = mi.rc_work;
+                let min_x = wl + margin_px;
+                let max_x = (wr - w_px - margin_px).max(min_x);
+                let min_y = wt + margin_px;
+                let max_y = (wb - h_px - margin_px).max(min_y);
+
+                if wl > ml && ax <= wl {
+                    // Taskbar on LEFT edge
+                    (min_x, (ay - h_px / 2).clamp(min_y, max_y))
+                } else if wr < mr && ax >= wr {
+                    // Taskbar on RIGHT edge
+                    (max_x, (ay - h_px / 2).clamp(min_y, max_y))
+                } else if wt > mt && ay <= wt {
+                    // Taskbar on TOP edge
+                    ((ax - w_px / 2).clamp(min_x, max_x), min_y)
+                } else {
+                    // Taskbar on BOTTOM edge (or auto-hide / fallback)
+                    let x = (ax - w_px / 2).clamp(min_x, max_x);
+                    let y = (ay - h_px - margin_px).min(max_y).clamp(min_y, max_y);
+                    (x, y)
+                }
+            } else {
+                let x = ax - w_px / 2;
+                let y = ay - h_px - margin_px;
+                (x, y)
+            };
+
+            let scale = root_ppp.max(1.0);
+            let logical = egui::Pos2::new(px_x as f32 / scale, px_y as f32 / scale);
+            (logical, [px_x, px_y, px_x + w_px, px_y + h_px])
+        }
+    }
+
+    /// Detect mouse clicks outside the tray popup even under UIPI (e.g. taskbar / elevated windows).
+    pub fn clicked_outside_hwnd(tray_hwnd: isize, fallback_rect: [i32; 4]) -> bool {
+        unsafe {
+            let l_down = (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
+            let r_down = (GetAsyncKeyState(VK_RBUTTON) as u16 & 0x8000) != 0;
+            if !l_down && !r_down {
+                return false;
+            }
+            let mut pt = Point { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return false;
+            }
+            let mut rc = fallback_rect;
+            if tray_hwnd != 0 {
+                let mut live = [0i32; 4];
+                if GetWindowRect(tray_hwnd, &mut live) != 0 {
+                    rc = live;
+                }
+            }
+            pt.x < rc[0] || pt.x > rc[2] || pt.y < rc[1] || pt.y > rc[3]
+        }
+    }
+}
 
 impl AbyssApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         backend: Backend,
         events_rx: Receiver<BackendEvent>,
+        tray_icon: TrayIconHandle,
     ) -> Self {
+        #[cfg(not(target_os = "windows"))]
+        let _ = tray_icon;
+
         load_bundled_fonts(&cc.egui_ctx);
         backend.bus.attach_egui(cc.egui_ctx.clone());
+
+        #[cfg(target_os = "windows")]
+        let root_hwnd = {
+            let hwnd = win32_tray::find_root_hwnd();
+            if hwnd != 0 {
+                backend.bus.set_root_hwnd(hwnd);
+            }
+            hwnd
+        };
+        #[cfg(not(target_os = "windows"))]
+        let root_hwnd = 0isize;
 
         let shaders = if let Some(gl) = cc.gl.as_ref() {
             ShaderPipeline::new(gl)
@@ -144,15 +645,96 @@ impl AbyssApp {
             shaders,
             cached_colors: colors,
             last_theme_sig,
+            #[cfg(target_os = "windows")]
+            tray_icon,
+            root_hwnd,
+            hidden_to_tray: false,
+            saved_placement: None,
+            saved_ex_style: 0,
             tray_menu_pos: None,
             tray_menu_opened_at: Instant::now(),
+            tray_menu_closed_at: None,
             tray_menu_focus_sent: false,
             tray_menu_ever_focused: false,
-            window_hidden: false,
+            tray_popup_hwnd: 0,
             allow_quit: false,
             main_scroll_offset_y: 0.0,
             scroll_to_top_requested: false,
         }
+    }
+
+    fn ensure_root_hwnd(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.root_hwnd == 0 {
+            let hwnd = win32_tray::find_root_hwnd();
+            if hwnd != 0 {
+                self.root_hwnd = hwnd;
+                self.backend.bus.set_root_hwnd(hwnd);
+            }
+        }
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.ensure_root_hwnd();
+        #[cfg(target_os = "windows")]
+        {
+            if !self.hidden_to_tray && self.root_hwnd != 0 {
+                let (placement, ex_style) = win32_tray::hide_to_tray(self.root_hwnd);
+                self.saved_placement = placement;
+                self.saved_ex_style = ex_style;
+            }
+            self.hidden_to_tray = true;
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
+        }
+    }
+
+    fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.tray_menu_pos = None;
+        self.tray_menu_focus_sent = false;
+        self.tray_menu_ever_focused = false;
+        self.tray_popup_hwnd = 0;
+
+        self.ensure_root_hwnd();
+        #[cfg(target_os = "windows")]
+        {
+            if self.root_hwnd != 0 {
+                if self.hidden_to_tray {
+                    win32_tray::restore_from_tray(
+                        self.root_hwnd,
+                        self.saved_placement.take(),
+                        self.saved_ex_style,
+                    );
+                    self.saved_ex_style = 0;
+                } else {
+                    win32_tray::bring_to_foreground(self.root_hwnd);
+                }
+            }
+            self.hidden_to_tray = false;
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.hidden_to_tray = false;
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+        }
+    }
+
+    fn close_tray_popup(&mut self, ctx: &egui::Context) {
+        self.tray_menu_pos = None;
+        self.tray_menu_focus_sent = false;
+        self.tray_menu_ever_focused = false;
+        self.tray_menu_closed_at = Some(Instant::now());
+        self.tray_popup_hwnd = 0;
+        ctx.request_repaint_of(ViewportId::ROOT);
     }
 
     fn handle_keyboard_hotkeys(&mut self, ctx: &egui::Context) {
@@ -722,14 +1304,20 @@ impl AbyssApp {
         // Compact Telegram-style popup with native Windows 11 DWM rounded corners + OS drop shadow
         let popup_size = Vec2::new(204.0, 174.0);
         let ppp = ctx.pixels_per_point().max(1.0);
-        let logical_x = (anchor.x / ppp - popup_size.x * 0.5).max(8.0);
-        let logical_y = (anchor.y / ppp - popup_size.y - 10.0).max(8.0);
+        #[cfg(target_os = "windows")]
+        let (popup_pos, expected_rect_px) =
+            win32_tray::compute_tray_popup_pos(anchor, popup_size, ppp, self.root_hwnd);
+        #[cfg(not(target_os = "windows"))]
+        let popup_pos = Pos2::new(
+            (anchor.x / ppp - popup_size.x * 0.5).max(8.0),
+            (anchor.y / ppp - popup_size.y - 10.0).max(8.0),
+        );
 
         let vp_id = ViewportId::from_hash_of("abyss_custom_tray_menu");
         let builder = ViewportBuilder::default()
             .with_title("Abyss Tray")
             .with_inner_size(popup_size)
-            .with_position(Pos2::new(logical_x, logical_y))
+            .with_position(popup_pos)
             .with_decorations(false)
             .with_transparent(false)
             .with_always_on_top()
@@ -757,23 +1345,58 @@ impl AbyssApp {
             .map(|t| t.artist.clone())
             .unwrap_or_else(|| "Abyss Music".to_string());
         let is_playing = self.state.playback.is_playing;
-        let opened_recently = self.tray_menu_opened_at.elapsed() < Duration::from_millis(450);
+        let opened_elapsed = self.tray_menu_opened_at.elapsed();
+        let opened_recently = opened_elapsed < Duration::from_millis(350);
+        let uipi_grace_passed = opened_elapsed >= Duration::from_millis(180);
         let mut focus_sent = self.tray_menu_focus_sent;
         let mut ever_focused = self.tray_menu_ever_focused;
+        let mut tray_hwnd = self.tray_popup_hwnd;
 
         ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
             if !focus_sent {
                 vctx.send_viewport_cmd(ViewportCommand::Focus);
-                apply_win_rounded_corners("Abyss Tray");
-                focus_sent = true;
+                #[cfg(target_os = "windows")]
+                {
+                    let found = win32_tray::find_own_window_by_title("Abyss Tray");
+                    if found != 0 {
+                        tray_hwnd = found;
+                        win32_tray::apply_rounded_corners_hwnd(found);
+                        win32_tray::move_window_physical(
+                            found,
+                            expected_rect_px[0],
+                            expected_rect_px[1],
+                        );
+                        focus_sent = true;
+                    } else if opened_elapsed >= Duration::from_millis(150) {
+                        focus_sent = true;
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    focus_sent = true;
+                }
             }
+
+            if vctx.input(|i| i.viewport().close_requested())
+                || vctx.input(|i| i.key_pressed(Key::Escape))
+            {
+                close_popup = true;
+            }
+
             let is_focused = vctx.input(|i| i.focused);
             let has_ptr = vctx.input(|i| i.pointer.has_pointer());
             if is_focused || has_ptr {
                 ever_focused = true;
             }
-            if (ever_focused && !is_focused && !has_ptr && !opened_recently)
-                || vctx.input(|i| i.key_pressed(Key::Escape))
+            if ever_focused && !is_focused && !has_ptr && !opened_recently {
+                close_popup = true;
+            }
+
+            // UIPI outside-click dismissal (catches clicks on taskbar / elevated apps even if focus never flipped)
+            #[cfg(target_os = "windows")]
+            if !close_popup
+                && uipi_grace_passed
+                && win32_tray::clicked_outside_hwnd(tray_hwnd, expected_rect_px)
             {
                 close_popup = true;
             }
@@ -927,6 +1550,7 @@ impl AbyssApp {
 
         self.tray_menu_focus_sent = focus_sent;
         self.tray_menu_ever_focused = ever_focused;
+        self.tray_popup_hwnd = tray_hwnd;
 
         if do_prev {
             self.state.play_prev(&self.backend);
@@ -941,20 +1565,19 @@ impl AbyssApp {
             self.state.start_wave(false, &self.backend);
         }
         if do_show {
-            self.window_hidden = false;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.restore_from_tray(ctx);
         }
         if do_quit {
             self.state.flush_before_exit(&self.backend);
+            #[cfg(target_os = "windows")]
+            {
+                let _ = self.tray_icon.take();
+            }
             self.allow_quit = true;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
         }
         if close_popup {
-            self.tray_menu_pos = None;
-            self.tray_menu_focus_sent = false;
-            self.tray_menu_ever_focused = false;
+            self.close_tray_popup(ctx);
         }
     }
 }
@@ -1069,64 +1692,52 @@ fn handle_frameless_resize(ctx: &egui::Context) {
 
 impl eframe::App for AbyssApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept OS close (Alt+F4 / taskbar close) -> minimize to tray unless Quit was chosen
+        self.ensure_root_hwnd();
+
+        // Intercept OS close (Alt+F4 / taskbar close) -> cloak-hide to tray unless Quit was chosen
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.window_hidden = true;
+            self.hide_to_tray(ctx);
         }
 
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
                 BackendEvent::TrayShow => {
-                    self.tray_menu_pos = None;
-                    self.window_hidden = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.restore_from_tray(ctx);
                 }
                 BackendEvent::TrayToggleMenu { x, y } => {
                     if self.tray_menu_pos.is_some() {
-                        self.tray_menu_pos = None;
-                        self.tray_menu_focus_sent = false;
-                        self.tray_menu_ever_focused = false;
+                        self.close_tray_popup(ctx);
                     } else {
-                        self.tray_menu_pos = Some(Pos2::new(x, y));
-                        self.tray_menu_opened_at = Instant::now();
-                        self.tray_menu_focus_sent = false;
-                        self.tray_menu_ever_focused = false;
+                        let recently_closed = self
+                            .tray_menu_closed_at
+                            .map(|t| t.elapsed() < Duration::from_millis(250))
+                            .unwrap_or(false);
+                        if !recently_closed {
+                            self.tray_menu_pos = Some(Pos2::new(x, y));
+                            self.tray_menu_opened_at = Instant::now();
+                            self.tray_menu_focus_sent = false;
+                            self.tray_menu_ever_focused = false;
+                            self.tray_popup_hwnd = 0;
+                            ctx.request_repaint_of(ViewportId::ROOT);
+                        }
                     }
                 }
                 BackendEvent::TrayQuit => {
-                    self.tray_menu_pos = None;
+                    self.close_tray_popup(ctx);
                     self.state.flush_before_exit(&self.backend);
+                    #[cfg(target_os = "windows")]
+                    {
+                        let _ = self.tray_icon.take();
+                    }
                     self.allow_quit = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
                 }
                 other => self.state.handle_event(other, &self.backend),
             }
         }
 
         self.state.tick(&self.backend);
-
-        // Early-return when minimized to tray with no tray popup visible
-        if self.window_hidden && self.tray_menu_pos.is_none() {
-            ctx.request_repaint_after(Duration::from_millis(500));
-            return;
-        }
-
-        // Guard against Windows restoring a tiny frameless window (e.g. after tray/minimize)
-        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if !self.window_hidden && !is_minimized {
-            let sr = ctx.screen_rect();
-            if sr.width() > 1.0 && sr.height() > 1.0 && (sr.width() < 440.0 || sr.height() < 440.0) {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1180.0, 760.0)));
-            }
-            handle_frameless_resize(ctx);
-        }
-
-        self.images.poll_uploads(ctx);
-        self.handle_keyboard_hotkeys(ctx);
 
         if self.last_theme_sig.0 != self.state.theme_id
             || self.last_theme_sig.1 != self.state.is_light_theme
@@ -1140,6 +1751,32 @@ impl eframe::App for AbyssApp {
 
         // Custom Abyss dark tray popup (rendered as independent viewport above taskbar!)
         self.show_custom_tray_popup(ctx, &colors);
+
+        // Low-CPU background loop when cloaked to tray (keeps auto-next, stats & tray events alive!)
+        if self.hidden_to_tray {
+            let interval_ms = if self.tray_menu_pos.is_some() {
+                33
+            } else if self.state.playback.is_playing || self.state.room_snapshot.is_some() {
+                250
+            } else {
+                1000
+            };
+            ctx.request_repaint_after(Duration::from_millis(interval_ms));
+            return;
+        }
+
+        // Guard against Windows restoring a tiny frameless window (e.g. after tray/minimize)
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !self.hidden_to_tray && !is_minimized {
+            let sr = ctx.screen_rect();
+            if sr.width() > 1.0 && sr.height() > 1.0 && (sr.width() < 440.0 || sr.height() < 440.0) {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1180.0, 760.0)));
+            }
+            handle_frameless_resize(ctx);
+        }
+
+        self.images.poll_uploads(ctx);
+        self.handle_keyboard_hotkeys(ctx);
 
         // 1. Exact 34px Minimal Frameless Titlebar (ALWAYS visible above Lyrics & Modals!)
         egui::TopBottomPanel::top("abyss_titlebar")
@@ -1601,7 +2238,7 @@ impl eframe::App for AbyssApp {
             && self.state.current_track.is_some()
             && self.state.lyrics.is_synced
             && !occluded_by_fullscreen;
-        let needs_vsync = !self.window_hidden
+        let needs_vsync = !self.hidden_to_tray
             && (room_animating
                 || queue_animating
                 || np_animating
@@ -1618,8 +2255,14 @@ impl eframe::App for AbyssApp {
 
         if needs_vsync {
             ctx.request_repaint();
-        } else if self.window_hidden {
-            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if self.hidden_to_tray {
+            let interval_ms =
+                if self.state.playback.is_playing || self.state.room_snapshot.is_some() {
+                    250
+                } else {
+                    1000
+                };
+            ctx.request_repaint_after(Duration::from_millis(interval_ms));
         } else if self.state.playback.is_playing {
             ctx.request_repaint_after(Duration::from_millis(66));
         } else {
@@ -1628,6 +2271,10 @@ impl eframe::App for AbyssApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = self.tray_icon.take();
+        }
         self.state.flush_before_exit(&self.backend);
         if let Some(gl) = gl {
             crate::ui::shaders::destroy_shaders(&self.shaders, gl);

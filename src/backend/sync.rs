@@ -538,7 +538,7 @@ fn edge_sync_post(
         {
             Ok(r) => r,
             Err(e) => {
-                if e.is_connect() || e.is_request() {
+                if e.is_connect() || e.is_request() || e.is_timeout() {
                     providers::rebuild_shared_http_client();
                 }
                 last_err = format!("Ошибка сети облака: {}", e);
@@ -747,9 +747,39 @@ enum V2TableKind {
     Prefs,
 }
 
-fn record_pushed_v2_stamp(_uid: &str, _kind: V2TableKind, _stamp: String) {
-    // Не перезаписываем локальный pull-stamp меткой собственного push:
-    // иначе параллельные изменения с другого устройства между pull и push будут пропущены как up_to_date.
+fn record_pushed_v2_stamp(uid: &str, kind: V2TableKind, stamp: String) {
+    let uid = uid.trim();
+    let stamp = stamp.trim();
+    if uid.is_empty() || stamp.is_empty() {
+        return;
+    }
+    // Продвигаем локальную метку только для уже синхронизированной таблицы этого uid,
+    // чтобы собственный push не вызывал повторную загрузку всех строк в cloud_pull_v2,
+    // а первичная синхронизация на новом устройстве/сессии по-прежнему загружала всё.
+    if let Ok(mut guard) = last_v2_stamp_slot().lock() {
+        let Some(ref mut cur) = *guard else {
+            return;
+        };
+        if cur.uid != uid {
+            return;
+        }
+        let target = match kind {
+            V2TableKind::Favorites => &mut cur.fav_stamp,
+            V2TableKind::Playlists => &mut cur.pl_stamp,
+            V2TableKind::Prefs => &mut cur.prefs_stamp,
+        };
+        if let Some(existing) = target.as_deref() {
+            let new_ts = providers::parse_iso8601_to_unix_ms(stamp);
+            let old_ts = providers::parse_iso8601_to_unix_ms(existing);
+            let should_advance = match (new_ts, old_ts) {
+                (Some(n), Some(o)) => n >= o,
+                _ => stamp >= existing,
+            };
+            if should_advance {
+                *target = Some(stamp.to_string());
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -235,6 +235,63 @@ fn open_default_output_stream() -> Option<(OutputStream, OutputStreamHandle, Opt
     None
 }
 
+fn open_resolved_audio_reader(
+    resolved: crate::importer::ResolvedAudioSource,
+    source_path: &str,
+    cache_dir: &Path,
+    play_gen: &Arc<AtomicU64>,
+    generation: u64,
+    probe_done: &Arc<AtomicBool>,
+    err_prefix: &str,
+) -> Result<Box<dyn ReadSeek>, String> {
+    match resolved {
+        crate::importer::ResolvedAudioSource::ProgressiveUrl(url) => {
+            if generation != play_gen.load(Ordering::Acquire) {
+                return Err("cancelled".to_string());
+            }
+            let resp = providers::stream_http_client()
+                .get(&url)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+                .header("Accept-Encoding", "identity")
+                .send()
+                .map_err(|e| {
+                    if e.is_timeout() || e.is_connect() || e.is_request() {
+                        providers::rebuild_shared_http_client();
+                    }
+                    format!("{}: {}", err_prefix, e)
+                })?
+                .error_for_status()
+                .map_err(|e| format!("Сервер вернул ошибку потока: {}", e))?;
+            let cache_target = Some((
+                cache_dir.to_path_buf(),
+                cache_key_path(cache_dir, source_path),
+            ));
+            Ok(Box::new(ProgressiveHttpReader::new(
+                resp,
+                MAX_REMOTE_AUDIO_BYTES,
+                Arc::clone(play_gen),
+                generation,
+                cache_target,
+                Arc::clone(probe_done),
+            )?))
+        }
+        crate::importer::ResolvedAudioSource::Bytes(bytes) => {
+            if generation != play_gen.load(Ordering::Acquire) {
+                return Err("cancelled".to_string());
+            }
+            if !bytes.is_empty() {
+                let cached_path = cache_key_path(cache_dir, source_path);
+                let cache_dir_bg = cache_dir.to_path_buf();
+                let bytes_clone = bytes.clone();
+                thread::spawn(move || {
+                    save_to_cache_lru(&cache_dir_bg, &cached_path, &bytes_clone);
+                });
+            }
+            Ok(Box::new(Cursor::new(bytes)))
+        }
+    }
+}
+
 fn decode_track_source(
     source_path: &str,
     token_opt: Option<&str>,
@@ -289,104 +346,180 @@ fn decode_track_source(
 
     let probe_done = Arc::new(AtomicBool::new(false));
     let reader: Box<dyn ReadSeek> = if source_path.starts_with("sc://") {
-        match crate::importer::resolve_soundcloud_audio_source_cancellable(
+        let resolved = crate::importer::resolve_soundcloud_audio_source_cancellable(
             source_path,
             Some((play_gen, generation)),
-        )? {
-            crate::importer::ResolvedAudioSource::ProgressiveUrl(url) => {
-                let resp = providers::shared_http_client()
-                    .get(&url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-                    .timeout(Duration::from_secs(300))
-                    .send()
-                    .map_err(|e| {
-                        if e.is_connect() || e.is_request() {
-                            providers::rebuild_shared_http_client();
-                        }
-                        format!("Ошибка загрузки аудио SoundCloud: {}", e)
-                    })?
-                    .error_for_status()
-                    .map_err(|e| format!("Ошибка сервера SoundCloud: {}", e))?;
-                let cache_target = Some((
-                    cache_dir.to_path_buf(),
-                    cache_key_path(cache_dir, source_path),
-                ));
-                Box::new(ProgressiveHttpReader::new(
-                    resp,
-                    MAX_REMOTE_AUDIO_BYTES,
-                    Arc::clone(play_gen),
-                    generation,
-                    cache_target,
-                    Arc::clone(&probe_done),
-                )?)
-            }
-            crate::importer::ResolvedAudioSource::Bytes(bytes) => {
-                if generation != play_gen.load(Ordering::Acquire) {
-                    return Err("cancelled".to_string());
-                }
-                if !bytes.is_empty() {
-                    let cached_path = cache_key_path(cache_dir, source_path);
-                    let cache_dir_bg = cache_dir.to_path_buf();
-                    let bytes_clone = bytes.clone();
-                    thread::spawn(move || {
-                        save_to_cache_lru(&cache_dir_bg, &cached_path, &bytes_clone);
-                    });
-                }
-                Box::new(Cursor::new(bytes))
-            }
-        }
+        )?;
+        open_resolved_audio_reader(
+            resolved,
+            source_path,
+            cache_dir,
+            play_gen,
+            generation,
+            &probe_done,
+            "Ошибка загрузки аудио SoundCloud",
+        )?
     } else if source_path.starts_with("sp://") {
         let fb_ref = fallback_meta.map(|(a, t, d)| (a.as_str(), t.as_str(), *d));
-        match crate::importer::resolve_spotify_catalog_audio_source_cancellable(
+        let detailed = crate::importer::resolve_spotify_catalog_audio_source_detailed_cancellable(
             source_path,
             token_opt,
             fb_ref,
             Some((play_gen, generation)),
-        )? {
-            crate::importer::ResolvedAudioSource::ProgressiveUrl(url) => {
+        )?;
+
+        match (detailed.yandex_audio_url, detailed.source) {
+            (Some(ym_key), crate::importer::ResolvedAudioSource::ProgressiveUrl(initial_url)) => {
+            let mut last_sp_err = String::new();
+            let mut cur_url = Some(initial_url);
+
+            for attempt in 0..2 {
                 if generation != play_gen.load(Ordering::Acquire) {
                     return Err("cancelled".to_string());
                 }
-                let resp = providers::shared_http_client()
+                let url = match cur_url.take() {
+                    Some(u) => u,
+                    None => {
+                        let Some(tok) = token_opt.map(str::trim).filter(|t| !t.is_empty()) else {
+                            break;
+                        };
+                        match providers::resolve_yandex_stream_url(tok, &ym_key) {
+                            Ok(u) => u,
+                            Err(e) => {
+                                last_sp_err = e;
+                                break;
+                            }
+                        }
+                    }
+                };
+                if generation != play_gen.load(Ordering::Acquire) {
+                    return Err("cancelled".to_string());
+                }
+                match providers::stream_http_client()
                     .get(&url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-                    .timeout(Duration::from_secs(300))
+                    .header("Accept-Encoding", "identity")
                     .send()
-                    .map_err(|e| {
-                        if e.is_connect() || e.is_request() {
+                {
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        if matches!(code, 401 | 403 | 404 | 410) {
+                            providers::invalidate_yandex_stream_url(&ym_key);
+                            last_sp_err = format!("Сервер вернул ошибку потока: HTTP {}", code);
+                            if matches!(code, 401 | 403 | 410) && attempt == 0 {
+                                continue;
+                            }
+                            break;
+                        }
+                        match resp.error_for_status() {
+                            Ok(ok_resp) => {
+                                let attempt_probe_done = Arc::new(AtomicBool::new(false));
+                                let cache_target = Some((
+                                    cache_dir.to_path_buf(),
+                                    cache_key_path(cache_dir, source_path),
+                                ));
+                                match ProgressiveHttpReader::new(
+                                    ok_resp,
+                                    MAX_REMOTE_AUDIO_BYTES,
+                                    Arc::clone(play_gen),
+                                    generation,
+                                    cache_target,
+                                    Arc::clone(&attempt_probe_done),
+                                ) {
+                                    Ok(stream_reader) => {
+                                        match Decoder::new(
+                                            Box::new(stream_reader) as Box<dyn ReadSeek>,
+                                        ) {
+                                            Ok(decoded) => {
+                                                attempt_probe_done.store(true, Ordering::Release);
+                                                return Ok(EqualizerSource::new(decoded, eq_gains));
+                                            }
+                                            Err(e) => {
+                                                if generation != play_gen.load(Ordering::Acquire) {
+                                                    return Err("cancelled".to_string());
+                                                }
+                                                providers::invalidate_yandex_stream_url(&ym_key);
+                                                last_sp_err =
+                                                    format!("Ошибка декодирования аудио: {}", e);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        providers::invalidate_yandex_stream_url(&ym_key);
+                                        last_sp_err = e;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                providers::invalidate_yandex_stream_url(&ym_key);
+                                last_sp_err = format!("Сервер вернул ошибку потока: {}", e);
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if e.is_timeout() || e.is_connect() || e.is_request() {
                             providers::rebuild_shared_http_client();
                         }
-                        format!("Ошибка загрузки аудиопотока: {}", e)
-                    })?
-                    .error_for_status()
-                    .map_err(|e| format!("Сервер вернул ошибку потока: {}", e))?;
-                let cache_target = Some((
-                    cache_dir.to_path_buf(),
-                    cache_key_path(cache_dir, source_path),
-                ));
-                Box::new(ProgressiveHttpReader::new(
-                    resp,
-                    MAX_REMOTE_AUDIO_BYTES,
-                    Arc::clone(play_gen),
+                        providers::invalidate_yandex_stream_url(&ym_key);
+                        last_sp_err = format!("Ошибка загрузки аудиопотока: {}", e);
+                        if attempt == 0 {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if generation != play_gen.load(Ordering::Acquire) {
+                return Err("cancelled".to_string());
+            }
+
+            // Яндекс CDN недоступен / протух / завис — автоматически переключаемся на SoundCloud fallback
+            let sc_meta = fallback_meta
+                .cloned()
+                .or_else(|| crate::importer::parse_sp_audio_url(source_path));
+            if let Some((fb_artist, fb_title, fb_dur)) = sc_meta {
+                let sc_resolved = crate::importer::resolve_soundcloud_fallback_for_meta_cancellable(
+                    &fb_artist,
+                    &fb_title,
+                    fb_dur,
+                    Some((play_gen, generation)),
+                )
+                .map_err(|_| {
+                    if last_sp_err.is_empty() {
+                        format!("Не удалось загрузить поток для «{} — {}»", fb_artist, fb_title)
+                    } else {
+                        last_sp_err.clone()
+                    }
+                })?;
+                open_resolved_audio_reader(
+                    sc_resolved,
+                    source_path,
+                    cache_dir,
+                    play_gen,
                     generation,
-                    cache_target,
-                    Arc::clone(&probe_done),
-                )?)
+                    &probe_done,
+                    "Ошибка загрузки аудио SoundCloud",
+                )?
+            } else {
+                return Err(if last_sp_err.is_empty() {
+                    "Ошибка загрузки аудиопотока".to_string()
+                } else {
+                    last_sp_err
+                });
             }
-            crate::importer::ResolvedAudioSource::Bytes(bytes) => {
-                if generation != play_gen.load(Ordering::Acquire) {
-                    return Err("cancelled".to_string());
-                }
-                if !bytes.is_empty() {
-                    let cached_path = cache_key_path(cache_dir, source_path);
-                    let cache_dir_bg = cache_dir.to_path_buf();
-                    let bytes_clone = bytes.clone();
-                    thread::spawn(move || {
-                        save_to_cache_lru(&cache_dir_bg, &cached_path, &bytes_clone);
-                    });
-                }
-                Box::new(Cursor::new(bytes))
             }
+            (_, other_source) => open_resolved_audio_reader(
+                other_source,
+                source_path,
+                cache_dir,
+                play_gen,
+                generation,
+                &probe_done,
+                "Ошибка загрузки аудиопотока",
+            )?,
         }
     } else if source_path.starts_with("ym://") {
         let token = token_opt
@@ -413,9 +546,9 @@ fn decode_track_source(
             if generation != play_gen.load(Ordering::Acquire) {
                 return Err("cancelled".to_string());
             }
-            match providers::shared_http_client()
+            match providers::stream_http_client()
                 .get(&resolved_url)
-                .timeout(Duration::from_secs(300))
+                .header("Accept-Encoding", "identity")
                 .send()
             {
                 Ok(resp) => {
@@ -448,7 +581,7 @@ fn decode_track_source(
                     }
                 }
                 Err(e) => {
-                    if e.is_connect() || e.is_request() {
+                    if e.is_timeout() || e.is_connect() || e.is_request() {
                         providers::rebuild_shared_http_client();
                     }
                     last_ym_err = format!("Ошибка загрузки потока: {}", e);
@@ -468,57 +601,25 @@ fn decode_track_source(
                     if generation != play_gen.load(Ordering::Acquire) {
                         return Err("cancelled".to_string());
                     }
-                    if let Some(sc_url) = crate::importer::find_sc_fallback_for_track(
+                    if let Some(sc_url) = crate::importer::find_sc_fallback_for_track_cancellable(
                         fb_artist,
                         fb_title,
                         *fb_dur,
+                        Some((play_gen, generation)),
                     ) {
-                        match crate::importer::resolve_soundcloud_audio_source_cancellable(
+                        let resolved = crate::importer::resolve_soundcloud_audio_source_cancellable(
                             &sc_url,
                             Some((play_gen, generation)),
-                        )? {
-                            crate::importer::ResolvedAudioSource::ProgressiveUrl(url) => {
-                                let resp = providers::shared_http_client()
-                                    .get(&url)
-                                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-                                    .timeout(Duration::from_secs(300))
-                                    .send()
-                                    .map_err(|e| {
-                                        if e.is_connect() || e.is_request() {
-                                            providers::rebuild_shared_http_client();
-                                        }
-                                        format!("Ошибка загрузки аудио SoundCloud: {}", e)
-                                    })?
-                                    .error_for_status()
-                                    .map_err(|e| format!("Ошибка сервера SoundCloud: {}", e))?;
-                                let cache_target = Some((
-                                    cache_dir.to_path_buf(),
-                                    cache_key_path(cache_dir, source_path),
-                                ));
-                                Box::new(ProgressiveHttpReader::new(
-                                    resp,
-                                    MAX_REMOTE_AUDIO_BYTES,
-                                    Arc::clone(play_gen),
-                                    generation,
-                                    cache_target,
-                                    Arc::clone(&probe_done),
-                                )?)
-                            }
-                            crate::importer::ResolvedAudioSource::Bytes(bytes) => {
-                                if generation != play_gen.load(Ordering::Acquire) {
-                                    return Err("cancelled".to_string());
-                                }
-                                if !bytes.is_empty() {
-                                    let cached_path = cache_key_path(cache_dir, source_path);
-                                    let cache_dir_bg = cache_dir.to_path_buf();
-                                    let bytes_clone = bytes.clone();
-                                    thread::spawn(move || {
-                                        save_to_cache_lru(&cache_dir_bg, &cached_path, &bytes_clone);
-                                    });
-                                }
-                                Box::new(Cursor::new(bytes))
-                            }
-                        }
+                        )?;
+                        open_resolved_audio_reader(
+                            resolved,
+                            source_path,
+                            cache_dir,
+                            play_gen,
+                            generation,
+                            &probe_done,
+                            "Ошибка загрузки аудио SoundCloud",
+                        )?
                     } else {
                         return Err(last_ym_err);
                     }
@@ -528,12 +629,12 @@ fn decode_track_source(
             }
         }
     } else if source_path.starts_with("http://") || source_path.starts_with("https://") {
-        let resp = providers::shared_http_client()
+        let resp = providers::stream_http_client()
             .get(source_path)
-            .timeout(Duration::from_secs(300))
+            .header("Accept-Encoding", "identity")
             .send()
             .map_err(|e| {
-                if e.is_connect() || e.is_request() {
+                if e.is_timeout() || e.is_connect() || e.is_request() {
                     providers::rebuild_shared_http_client();
                 }
                 format!("Ошибка загрузки потока: {}", e)
@@ -573,6 +674,7 @@ struct StreamBufferState {
     eof: bool,
     err: Option<String>,
     cancelled: bool,
+    last_progress: Instant,
 }
 
 /// Прогрессивный потоковый reader: декодер стартует с первых ~16-32 КБ, пока остаток файла качается в фоне и кэшируется на диск.
@@ -625,6 +727,7 @@ impl ProgressiveHttpReader {
                 eof: false,
                 err: None,
                 cancelled: false,
+                last_progress: Instant::now(),
             }),
             Condvar::new(),
         ));
@@ -632,6 +735,7 @@ impl ProgressiveHttpReader {
 
         let shared_bg = Arc::clone(&shared);
         let gen_bg = Arc::clone(&play_gen);
+        let probe_done_bg = Arc::clone(&probe_done);
         let cancelled_bg = Arc::clone(&cancelled);
         thread::spawn(move || {
             let mut chunk = [0u8; 16 * 1024];
@@ -664,27 +768,40 @@ impl ProgressiveHttpReader {
                 }
             };
 
-            loop {
-                if cancelled_bg.load(Ordering::Acquire)
-                    || gen_bg.load(Ordering::Acquire) != generation
-                {
-                    cleanup_tmp(&mut tmp_cache);
-                    if let Ok(mut st) = shared_bg.0.lock() {
-                        st.cancelled = true;
-                        shared_bg.1.notify_all();
+            let stop_download_if_obsolete =
+                |tc: &mut Option<(PathBuf, PathBuf, PathBuf, fs::File)>| -> bool {
+                    if cancelled_bg.load(Ordering::Acquire) {
+                        cleanup_tmp(tc);
+                        if let Ok(mut st) = shared_bg.0.lock() {
+                            st.cancelled = true;
+                            shared_bg.1.notify_all();
+                        }
+                        return true;
                     }
+                    if gen_bg.load(Ordering::Acquire) != generation {
+                        cleanup_tmp(tc);
+                        if let Ok(mut st) = shared_bg.0.lock() {
+                            if probe_done_bg.load(Ordering::Acquire) {
+                                // Трек уже играет (например, доигрывает 500мс кроссфейд):
+                                // не рвём чтение ошибкой, а просто закрываем поток по EOF на уже скачанных байтах.
+                                st.eof = true;
+                            } else {
+                                st.cancelled = true;
+                            }
+                            shared_bg.1.notify_all();
+                        }
+                        return true;
+                    }
+                    false
+                };
+
+            loop {
+                if stop_download_if_obsolete(&mut tmp_cache) {
                     return;
                 }
                 match resp.read(&mut chunk) {
                     Ok(0) => {
-                        if cancelled_bg.load(Ordering::Acquire)
-                            || gen_bg.load(Ordering::Acquire) != generation
-                        {
-                            cleanup_tmp(&mut tmp_cache);
-                            if let Ok(mut st) = shared_bg.0.lock() {
-                                st.cancelled = true;
-                                shared_bg.1.notify_all();
-                            }
+                        if stop_download_if_obsolete(&mut tmp_cache) {
                             return;
                         }
                         let non_empty = if let Ok(mut st) = shared_bg.0.lock() {
@@ -719,14 +836,7 @@ impl ProgressiveHttpReader {
                         return;
                     }
                     Ok(n) => {
-                        if cancelled_bg.load(Ordering::Acquire)
-                            || gen_bg.load(Ordering::Acquire) != generation
-                        {
-                            cleanup_tmp(&mut tmp_cache);
-                            if let Ok(mut st) = shared_bg.0.lock() {
-                                st.cancelled = true;
-                                shared_bg.1.notify_all();
-                            }
+                        if stop_download_if_obsolete(&mut tmp_cache) {
                             return;
                         }
                         if let Some((_, _, _, ref mut f)) = tmp_cache {
@@ -746,6 +856,9 @@ impl ProgressiveHttpReader {
                                 return;
                             }
                             st.data.extend_from_slice(&chunk[..n]);
+                            if n > 0 {
+                                st.last_progress = Instant::now();
+                            }
                             shared_bg.1.notify_all();
                         } else {
                             cleanup_tmp(&mut tmp_cache);
@@ -754,6 +867,11 @@ impl ProgressiveHttpReader {
                     }
                     Err(e) => {
                         cleanup_tmp(&mut tmp_cache);
+                        if !cancelled_bg.load(Ordering::Acquire)
+                            && gen_bg.load(Ordering::Acquire) == generation
+                        {
+                            providers::rebuild_shared_http_client();
+                        }
                         if let Ok(mut st) = shared_bg.0.lock() {
                             st.err = Some(format!("Ошибка чтения потока: {}", e));
                             shared_bg.1.notify_all();
@@ -773,6 +891,36 @@ impl ProgressiveHttpReader {
             cancelled,
         })
     }
+
+    #[cfg(test)]
+    fn from_buffer_for_test(
+        data: Vec<u8>,
+        eof: bool,
+        play_gen: Arc<AtomicU64>,
+        generation: u64,
+        probe_done: Arc<AtomicBool>,
+    ) -> Self {
+        let total_len = if eof { Some(data.len() as u64) } else { None };
+        let shared = Arc::new((
+            Mutex::new(StreamBufferState {
+                data,
+                total_len,
+                eof,
+                err: None,
+                cancelled: false,
+                last_progress: Instant::now(),
+            }),
+            Condvar::new(),
+        ));
+        Self {
+            shared,
+            pos: 0,
+            play_gen,
+            generation,
+            probe_done,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 impl Read for ProgressiveHttpReader {
@@ -786,8 +934,13 @@ impl Read for ProgressiveHttpReader {
             .lock()
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "stream lock poisoned"))?;
         loop {
-            if self.play_gen.load(Ordering::Acquire) != self.generation || st.cancelled {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            let probe_done = self.probe_done.load(Ordering::Acquire);
+            let superseded = self.play_gen.load(Ordering::Acquire) != self.generation;
+            // КРИТИЧНО: НИКОГДА не возвращать io::ErrorKind::Interrupted!
+            // symphonia::core::io::MediaSourceStream считает Interrupted сигналом EINTR
+            // и бесконечно крутит read() в tight-loop на 100% CPU, вешая cpal_wasapi_out намертво.
+            if st.cancelled || (!probe_done && superseded) {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled"));
             }
             if let Some(ref err) = st.err {
                 return Err(io::Error::new(io::ErrorKind::Other, err.clone()));
@@ -800,12 +953,13 @@ impl Read for ProgressiveHttpReader {
                 self.pos += to_copy as u64;
                 return Ok(to_copy);
             }
-            if st.eof {
+            if st.eof || (probe_done && superseded) {
+                // Если трек уже заменён новым (кроссфейд) и буфер закончился — завершаем поток по EOF без ожидания сети.
                 return Ok(0);
             }
             // Во время инициализации декодера symphonia проверяет ID3v1-тег в самом конце MP3 (последние ~8 КБ).
             // Пропускаем tail-чтение только для не-MP4 контейнеров (у M4A/MP4 атом moov может лежать в конце файла).
-            if !self.probe_done.load(Ordering::Acquire) {
+            if !probe_done {
                 let is_mp4 = st.data.len() >= 8 && &st.data[4..8] == b"ftyp";
                 if !is_mp4 {
                     if let Some(total) = st.total_len {
@@ -814,6 +968,14 @@ impl Read for ProgressiveHttpReader {
                         }
                     }
                 }
+            }
+            let stall_limit = Duration::from_secs(if !probe_done { 12 } else { 20 });
+            if st.last_progress.elapsed() > stall_limit {
+                st.err = Some("Таймаут загрузки аудиопотока".to_string());
+                st.cancelled = true;
+                self.cancelled.store(true, Ordering::Release);
+                self.shared.1.notify_all();
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "stream stalled"));
             }
             let (next_st, _) = self
                 .shared
@@ -843,8 +1005,13 @@ impl Seek for ProgressiveHttpReader {
                     ));
                 }
                 let total = loop {
-                    if self.play_gen.load(Ordering::Acquire) != self.generation || st.cancelled {
-                        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                    let probe_done = self.probe_done.load(Ordering::Acquire);
+                    let superseded = self.play_gen.load(Ordering::Acquire) != self.generation;
+                    if st.cancelled || (!probe_done && superseded) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "cancelled",
+                        ));
                     }
                     if let Some(ref err) = st.err {
                         return Err(io::Error::new(io::ErrorKind::Other, err.clone()));
@@ -852,14 +1019,24 @@ impl Seek for ProgressiveHttpReader {
                     if let Some(len) = st.total_len {
                         break len;
                     }
-                    if st.eof {
+                    if st.eof || (probe_done && superseded) {
                         break st.data.len() as u64;
+                    }
+                    let stall_limit = Duration::from_secs(if !probe_done { 12 } else { 20 });
+                    if st.last_progress.elapsed() > stall_limit {
+                        st.err = Some("Таймаут загрузки аудиопотока".to_string());
+                        st.cancelled = true;
+                        self.cancelled.store(true, Ordering::Release);
+                        self.shared.1.notify_all();
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "stream stalled"));
                     }
                     let (next_st, _) = self
                         .shared
                         .1
                         .wait_timeout(st, Duration::from_millis(50))
-                        .map_err(|_| io::Error::new(io::ErrorKind::Other, "stream condvar poisoned"))?;
+                        .map_err(|_| {
+                            io::Error::new(io::ErrorKind::Other, "stream condvar poisoned")
+                        })?;
                     st = next_st;
                 };
                 (total as i128 + d as i128).max(0) as u64
@@ -1361,6 +1538,7 @@ enum AudioCommand {
     Pause,
     Resume,
     Seek(u64),
+    SeekMs(u64),
     SetVolume(f32),
     SetMuted(bool),
     Shutdown,
@@ -1445,20 +1623,27 @@ impl PrefetchHandle {
         };
 
         if resolved.starts_with("http://") || resolved.starts_with("https://") {
-            if let Ok(resp) = providers::shared_http_client()
+            match providers::stream_http_client()
                 .get(&resolved)
-                .timeout(Duration::from_secs(35))
+                .header("Accept-Encoding", "identity")
                 .send()
             {
-                if matches!(resp.status().as_u16(), 401 | 403 | 404 | 410) && path.starts_with("ym://") {
-                    providers::invalidate_yandex_stream_url(path);
-                    return;
-                }
-                if let Ok(ok_resp) = resp.error_for_status() {
-                    if let Ok(bytes) = read_response_bounded(ok_resp, MAX_REMOTE_AUDIO_BYTES) {
-                        if !bytes.is_empty() {
-                            save_to_cache_lru(&self.cache_dir, &cached_path, &bytes);
+                Ok(resp) => {
+                    if matches!(resp.status().as_u16(), 401 | 403 | 404 | 410) && path.starts_with("ym://") {
+                        providers::invalidate_yandex_stream_url(path);
+                        return;
+                    }
+                    if let Ok(ok_resp) = resp.error_for_status() {
+                        if let Ok(bytes) = read_response_bounded(ok_resp, MAX_REMOTE_AUDIO_BYTES) {
+                            if !bytes.is_empty() {
+                                save_to_cache_lru(&self.cache_dir, &cached_path, &bytes);
+                            }
                         }
+                    }
+                }
+                Err(e) => {
+                    if e.is_timeout() || e.is_connect() || e.is_request() {
+                        providers::rebuild_shared_http_client();
                     }
                 }
             }
@@ -1727,6 +1912,7 @@ impl AudioPlayer {
                         .unwrap_or(false);
                     if !is_rebinding && stream_handle.is_some() {
                         let mut stalled = false;
+                        let mut remote_stalled = false;
                         if let Some(ref s) = sink {
                             if !s.empty() && !s.is_paused() {
                                 let pos = s.get_pos();
@@ -1753,7 +1939,14 @@ impl AudioPlayer {
                                             let android_stalled = true;
                                             #[cfg(not(target_os = "android"))]
                                             let android_stalled = false;
-                                            if is_cached_or_local || cur_dev != active_device_name || android_stalled {
+                                            if !is_cached_or_local && prev_at.elapsed() >= Duration::from_secs(8) {
+                                                remote_stalled = true;
+                                            }
+                                            if is_cached_or_local
+                                                || cur_dev != active_device_name
+                                                || android_stalled
+                                                || remote_stalled
+                                            {
                                                 stalled = true;
                                             }
                                         }
@@ -1770,6 +1963,9 @@ impl AudioPlayer {
                         }
 
                         if stalled {
+                            if remote_stalled {
+                                providers::rebuild_shared_http_client();
+                            }
                             fade_cancel.store(true, Ordering::Release);
                             fade_in_started = None;
                             trigger_rebind(
@@ -2219,6 +2415,34 @@ impl AudioPlayer {
                             is_muted,
                         );
                     }
+                    AudioCommand::SeekMs(mut ms) => {
+                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                            match next_cmd {
+                                AudioCommand::SeekMs(newer_ms) => {
+                                    ms = newer_ms;
+                                }
+                                AudioCommand::Seek(newer_sec) => {
+                                    ms = newer_sec.saturating_mul(1000);
+                                }
+                                other => {
+                                    pending_cmd = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(ref s) = sink {
+                            let _ = s.try_seek(Duration::from_millis(ms));
+                            last_pos_watch = Some((s.get_pos(), Instant::now()));
+                        }
+                        publish_status(
+                            &sink,
+                            &mut rebinding_until,
+                            &mut pending_rebind_pos,
+                            has_started,
+                            volume,
+                            is_muted,
+                        );
+                    }
                     AudioCommand::SetVolume(mut vol) => {
                         while let Ok(next_cmd) = cmd_rx.try_recv() {
                             match next_cmd {
@@ -2458,6 +2682,17 @@ impl AudioPlayer {
             .map_err(|e| e.to_string())
     }
 
+    pub fn seek_ms(&self, ms: u64) -> Result<(), String> {
+        if let Ok(mut st) = self.status_snapshot.write() {
+            st.position_ms = ms;
+            st.position_sec = ms / 1000;
+            st.is_finished = false;
+        }
+        self.tx
+            .send(AudioCommand::SeekMs(ms))
+            .map_err(|e| e.to_string())
+    }
+
     pub fn set_volume(&self, volume: f32) {
         if !volume.is_finite() {
             return;
@@ -2501,5 +2736,75 @@ impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.watcher_shutdown.store(true, Ordering::Release);
         let _ = self.tx.send(AudioCommand::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod progressive_reader_tests {
+    use super::*;
+
+    #[test]
+    fn test_progressive_reader_cancel_never_returns_interrupted() {
+        let play_gen = Arc::new(AtomicU64::new(1));
+        let probe_done = Arc::new(AtomicBool::new(false));
+        let mut reader = ProgressiveHttpReader::from_buffer_for_test(
+            vec![0xAA; 1024],
+            false,
+            Arc::clone(&play_gen),
+            1,
+            Arc::clone(&probe_done),
+        );
+
+        // Имитируем переключение трека до завершения probe:
+        // read() обязан немедленно вернуть ConnectionAborted, а НЕ Interrupted (который вешает symphonia).
+        play_gen.store(2, Ordering::Release);
+        let mut buf = [0u8; 64];
+        let err = reader.read(&mut buf).expect_err("must abort on generation mismatch during probe");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+
+        // Проверяем также Decoder::new — должен завершиться мгновенно, без бесконечного цикла в symphonia.
+        let started = Instant::now();
+        let reader2 = ProgressiveHttpReader::from_buffer_for_test(
+            vec![0xFF, 0xFB, 0x90, 0x00],
+            false,
+            Arc::clone(&play_gen),
+            1,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let dec_res = Decoder::new(Box::new(reader2) as Box<dyn ReadSeek>);
+        assert!(dec_res.is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "Decoder::new hung on cancelled ProgressiveHttpReader"
+        );
+    }
+
+    #[test]
+    fn test_progressive_reader_crossfade_drains_buffered_bytes_then_eof() {
+        let play_gen = Arc::new(AtomicU64::new(1));
+        let probe_done = Arc::new(AtomicBool::new(true));
+        let payload = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut reader = ProgressiveHttpReader::from_buffer_for_test(
+            payload.clone(),
+            false,
+            Arc::clone(&play_gen),
+            1,
+            Arc::clone(&probe_done),
+        );
+
+        // Запустился следующий трек (play_gen вырос до 2), пока старый доигрывает кроссфейд.
+        play_gen.store(2, Ordering::Release);
+
+        // 1) Уже буферизованные байты читаются чисто без ошибки (для плавного fade-out).
+        let mut out = [0u8; 16];
+        let n = reader.read(&mut out).expect("buffered bytes must drain cleanly during crossfade");
+        assert_eq!(n, payload.len());
+        assert_eq!(&out[..n], payload.as_slice());
+
+        // 2) Когда буфер исчерпан, старый ридер не ждёт сеть и не возвращает Interrupted — сразу чистый EOF.
+        let started = Instant::now();
+        let eof_n = reader.read(&mut out).expect("superseded reader at end of buffer must return EOF");
+        assert_eq!(eof_n, 0);
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 }

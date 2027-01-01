@@ -1,3 +1,7 @@
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::backend::audio::VocalEnvelope;
@@ -69,6 +73,8 @@ pub enum BackendEvent {
         cache_limit_mb: u64,
         loudness_norm: bool,
         hide_ai_tracks: bool,
+        disliked_ids: HashSet<String>,
+        disliked_meta: HashSet<String>,
     },
     FolderScanned(Vec<TrackItem>),
     PlaylistTracksLoaded {
@@ -105,12 +111,25 @@ pub enum BackendEvent {
     CacheSizeUpdated(f64),
     PlaybackStarted {
         track_id: String,
-        ok: Result<(), String>,
+        generation: u64,
+        result: Result<(), String>,
     },
 
     // Collaborative Rooms
+    #[allow(dead_code)]
     RoomSnapshotUpdated(Result<RoomSnapshot, String>),
-    RoomClosed,
+    RoomUpdated {
+        snapshot: Box<crate::backend::rooms::RoomSnapshot>,
+        server_now_ms: i64,
+        rtt_ms: u32,
+    },
+    RoomConnectionState {
+        connected: bool,
+        latency_ms: Option<u32>,
+        reconnecting: bool,
+    },
+    RoomClosed(String),
+    RoomError(String),
 
     // Curated & Playlist Share
     RemoteCuratedLoaded(String),
@@ -124,10 +143,26 @@ pub enum BackendEvent {
     },
 }
 
+#[cfg(target_os = "windows")]
+fn win32_post_null(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+    unsafe {
+        // WM_NULL (0): harmless message to wake the Win32 loop immediately even if idle/cloaked
+        let _ = PostMessageW(hwnd, 0, 0, 0);
+    }
+}
+
 #[derive(Clone)]
 pub struct EventBus {
     tx: Sender<BackendEvent>,
-    repaint: std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
+    root_hwnd: Arc<AtomicIsize>,
 }
 
 impl EventBus {
@@ -135,7 +170,8 @@ impl EventBus {
         let (tx, rx) = crossbeam_channel::unbounded();
         let bus = Self {
             tx,
-            repaint: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            repaint: Arc::new(Mutex::new(None)),
+            root_hwnd: Arc::new(AtomicIsize::new(0)),
         };
         (bus, rx)
     }
@@ -146,18 +182,25 @@ impl EventBus {
         }
     }
 
+    pub fn set_root_hwnd(&self, hwnd: isize) {
+        self.root_hwnd.store(hwnd, Ordering::Release);
+    }
+
     pub fn send(&self, event: BackendEvent) {
-        let is_tray_show = matches!(event, BackendEvent::TrayShow);
+        let needs_win32_wake = matches!(
+            event,
+            BackendEvent::TrayShow | BackendEvent::TrayToggleMenu { .. } | BackendEvent::TrayQuit
+        );
         let _ = self.tx.send(event);
         if let Ok(guard) = self.repaint.lock() {
             if let Some(ctx) = guard.as_ref() {
-                if is_tray_show {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                ctx.request_repaint();
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
+        }
+        #[cfg(target_os = "windows")]
+        if needs_win32_wake {
+            let hwnd = self.root_hwnd.load(Ordering::Acquire);
+            win32_post_null(hwnd);
         }
     }
 }

@@ -159,7 +159,9 @@ fn main() {
     }
 
     #[cfg(target_os = "windows")]
-    let _tray_guard = init_tray_icon(bus.clone());
+    let tray_icon = init_tray_icon(bus.clone());
+    #[cfg(not(target_os = "windows"))]
+    let tray_icon = ();
 
     let backend = match Backend::new(bus, None) {
         Ok(b) => b,
@@ -192,6 +194,6 @@ fn main() {
     let _ = eframe::run_native(
         "Abyss Music Reloaded",
         options,
-        Box::new(move |cc| Ok(Box::new(AbyssApp::new(cc, backend, events_rx)))),
+        Box::new(move |cc| Ok(Box::new(AbyssApp::new(cc, backend, events_rx, tray_icon)))),
     );
 }

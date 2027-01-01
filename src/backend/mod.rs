@@ -110,6 +110,59 @@ impl Drop for AtomicFlagGuard {
     }
 }
 
+enum RoomWorkerCmd {
+    Create {
+        name: String,
+        display_name: String,
+        permissions: RoomPermissions,
+        current_track: Option<TrackItem>,
+        position_sec: f64,
+        is_playing: bool,
+    },
+    Join {
+        code: String,
+        display_name: String,
+    },
+    SyncPlayback {
+        code: String,
+        current_track: Option<TrackItem>,
+        position_sec: f64,
+        is_playing: bool,
+        is_heartbeat: bool,
+    },
+    QueueAdd {
+        code: String,
+        entry: RoomQueueEntry,
+    },
+    QueueRemove {
+        code: String,
+        entry_id: String,
+    },
+    QueueReorder {
+        code: String,
+        entry_id: String,
+        delta: i32,
+    },
+    UpdateQueue {
+        code: String,
+        queue: Vec<RoomQueueEntry>,
+    },
+    UpdatePermissions {
+        code: String,
+        permissions: RoomPermissions,
+    },
+    SendMessage {
+        code: String,
+        sender_name: String,
+        text: String,
+    },
+    LeaveOrClose {
+        code: String,
+        is_host: bool,
+        done_tx: Option<std::sync::mpsc::Sender<()>>,
+    },
+}
+
 #[derive(Clone)]
 pub struct Backend {
     pub db: Arc<Mutex<Connection>>,
@@ -121,13 +174,13 @@ pub struct Backend {
     pub app_dir: PathBuf,
     status_snapshot: Arc<RwLock<PlaybackStatus>>,
     device_id: Arc<String>,
+    cached_yandex_token: Arc<RwLock<Option<String>>>,
     play_generation: Arc<AtomicU64>,
     prefetch_tx: crossbeam_channel::Sender<String>,
-    room_poll_in_flight: Arc<AtomicBool>,
-    room_sync_in_flight: Arc<AtomicBool>,
+    room_tx: crossbeam_channel::Sender<RoomWorkerCmd>,
     cloud_pull_in_flight: Arc<AtomicBool>,
+    cloud_handoff_in_flight: Arc<AtomicBool>,
     cloud_push_pb_in_flight: Arc<AtomicBool>,
-    last_room_display_name: Arc<Mutex<String>>,
 }
 
 impl Backend {
@@ -204,27 +257,41 @@ impl Backend {
         }
         providers::hydrate_wave_memory(disliked_ids, disliked_meta, seen_ids, seen_meta);
 
-        let db_arc = Arc::new(Mutex::new(conn));
+        let initial_ym_token = db::get_setting(&conn, "yandex_token")
+            .ok()
+            .flatten()
+            .filter(|t| !t.trim().is_empty());
+        let cached_yandex_token = Arc::new(RwLock::new(initial_ym_token));
 
-        // Bounded prefetch worker pool (3 workers, max 200 queued tracks — never spawns 200 OS threads!)
+        let db_arc = Arc::new(Mutex::new(conn));
+        let active_track = Arc::new(Mutex::new(None));
+
+        // Bounded prefetch worker pool (3 workers, max 200 queued tracks — zero SQLite locks!)
         let (prefetch_tx, prefetch_rx) = crossbeam_channel::bounded::<String>(200);
         for _ in 0..3 {
             let rx = prefetch_rx.clone();
             let handle = prefetch_handle.clone();
-            let db_worker = Arc::clone(&db_arc);
+            let tok_cache = Arc::clone(&cached_yandex_token);
             thread::spawn(move || {
                 while let Ok(audio_url) = rx.recv() {
-                    let ym_token = {
-                        let conn = db_worker.lock().unwrap_or_else(|e| e.into_inner());
-                        db::get_setting(&conn, "yandex_token")
-                            .ok()
-                            .flatten()
-                            .filter(|t| !t.trim().is_empty())
-                    };
+                    let ym_token = tok_cache
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     handle.prefetch_blocking(&audio_url, ym_token.as_deref());
                 }
             });
         }
+
+        // Dedicated Room Worker thread (single-owner state machine, coalesced syncs, delta polling, tray-safe!)
+        let (room_tx, room_rx) = crossbeam_channel::unbounded::<RoomWorkerCmd>();
+        Self::spawn_room_worker(
+            room_rx,
+            bus.clone(),
+            Arc::clone(&device_id),
+            Arc::clone(&active_track),
+            Arc::clone(&status_snapshot),
+        );
 
         let media = MediaControlsManager::new(bus.clone(), hwnd_ptr);
         let discord_rpc = DiscordRpcClient::new();
@@ -233,20 +300,20 @@ impl Backend {
         Ok(Self {
             db: db_arc,
             player: Arc::new(Mutex::new(audio_player)),
-            active_track: Arc::new(Mutex::new(None)),
+            active_track,
             media: Arc::new(media),
             discord_rpc: Arc::new(discord_rpc),
             bus,
             app_dir,
             status_snapshot,
             device_id,
+            cached_yandex_token,
             play_generation: Arc::new(AtomicU64::new(0)),
             prefetch_tx,
-            room_poll_in_flight: Arc::new(AtomicBool::new(false)),
-            room_sync_in_flight: Arc::new(AtomicBool::new(false)),
+            room_tx,
             cloud_pull_in_flight: Arc::new(AtomicBool::new(false)),
+            cloud_handoff_in_flight: Arc::new(AtomicBool::new(false)),
             cloud_push_pb_in_flight: Arc::new(AtomicBool::new(false)),
-            last_room_display_name: Arc::new(Mutex::new(String::new())),
         })
     }
 
@@ -323,14 +390,34 @@ impl Backend {
     }
 
     pub fn yandex_token(&self) -> Option<String> {
-        self.get_setting("yandex_token")
-            .filter(|t| !t.trim().is_empty())
+        self.cached_yandex_token
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_cached_yandex_token(&self, token: Option<String>) {
+        let clean = token.filter(|t| !t.trim().is_empty());
+        if let Ok(mut g) = self.cached_yandex_token.write() {
+            *g = clean;
+        }
     }
 
     pub fn load_initial_data_async(&self) {
         let this = self.clone();
         thread::spawn(move || {
-            let (tracks, favorite_online, playlists, recent, top, token_opt, acc_name, migrated_uid) = {
+            let (
+                tracks,
+                favorite_online,
+                playlists,
+                recent,
+                top,
+                token_opt,
+                acc_name,
+                migrated_uid,
+                disliked_ids,
+                disliked_meta,
+            ) = {
                 let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
                 let tracks = db::get_all_tracks(&conn).unwrap_or_default();
                 let favorite_online = db::get_all_favorite_online_tracks(&conn).unwrap_or_default();
@@ -340,8 +427,22 @@ impl Backend {
                 let token_opt = db::get_setting(&conn, "yandex_token").ok().flatten();
                 let acc_name = db::get_setting(&conn, "yandex_account_name").ok().flatten();
                 let migrated_uid = db::get_setting(&conn, "yandex_migrated_uid").ok().flatten();
-                (tracks, favorite_online, playlists, recent, top, token_opt, acc_name, migrated_uid)
+                let (disliked_ids, disliked_meta) = db::load_disliked_tracks(&conn);
+                (
+                    tracks,
+                    favorite_online,
+                    playlists,
+                    recent,
+                    top,
+                    token_opt,
+                    acc_name,
+                    migrated_uid,
+                    disliked_ids,
+                    disliked_meta,
+                )
             };
+
+            this.set_cached_yandex_token(token_opt.clone());
 
             let (eq_gains, crossfade_ms, cache_dir) = {
                 let player = this.player.lock().unwrap_or_else(|e| e.into_inner());
@@ -369,6 +470,8 @@ impl Backend {
                 cache_limit_mb,
                 loudness_norm,
                 hide_ai_tracks,
+                disliked_ids,
+                disliked_meta,
             });
 
             let is_authorized = token_opt.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
@@ -390,13 +493,14 @@ impl Backend {
             .clone()
     }
 
-    pub fn play_track_async(&self, track: TrackItem, allow_crossfade: bool) {
+    pub fn play_track_async(&self, track: TrackItem, allow_crossfade: bool, ui_generation: u64) {
         let gen = self.play_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let this = self.clone();
         thread::spawn(move || {
             if gen != this.play_generation.load(Ordering::Acquire) {
                 return;
             }
+            // Read cached token lock-free (zero SQLite contention before audio starts!)
             let ym_token = this.yandex_token();
             let fallback_meta = Some((
                 track.artist.clone(),
@@ -404,20 +508,6 @@ impl Backend {
                 track.duration_seconds,
             ));
 
-            if gen != this.play_generation.load(Ordering::Acquire) {
-                return;
-            }
-
-            // Record play & upsert track
-            {
-                let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = db::upsert_single_track(&conn, &track);
-                let _ = db::record_play_with_url(&conn, &track.id, Some(&track.audio_url));
-            }
-
-            if gen != this.play_generation.load(Ordering::Acquire) {
-                return;
-            }
             {
                 let mut active = this.active_track.lock().unwrap_or_else(|e| e.into_inner());
                 if gen != this.play_generation.load(Ordering::Acquire) {
@@ -426,15 +516,7 @@ impl Backend {
                 *active = Some(track.clone());
             }
 
-            // Update OS media metadata immediately (guarded on current generation)
-            this.media.set_metadata(
-                track.title.clone(),
-                track.artist.clone(),
-                track.album.clone(),
-                track.cover_url.clone(),
-                track.duration_seconds,
-            );
-
+            // Start audio loading FIRST so heavy SQLite transactions (e.g. cloud sync) never stall playback!
             let prep_rx = {
                 if gen != this.play_generation.load(Ordering::Acquire) {
                     return;
@@ -451,13 +533,32 @@ impl Backend {
                 )
             };
 
+            // Update OS media metadata and record play history asynchronously off the critical audio path
+            this.media.set_metadata(
+                track.title.clone(),
+                track.artist.clone(),
+                track.album.clone(),
+                track.cover_url.clone(),
+                track.duration_seconds,
+            );
+            {
+                let db_bg = Arc::clone(&this.db);
+                let tr_bg = track.clone();
+                thread::spawn(move || {
+                    let conn = db_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = db::upsert_single_track(&conn, &tr_bg);
+                    let _ = db::record_play_with_url(&conn, &tr_bg.id, Some(&tr_bg.audio_url));
+                });
+            }
+
             match prep_rx {
                 Ok(rx) => match rx.recv() {
                     Ok(Ok(true)) => {
                         if gen == this.play_generation.load(Ordering::Acquire) {
                             this.bus.send(BackendEvent::PlaybackStarted {
                                 track_id: track.id,
-                                ok: Ok(()),
+                                generation: ui_generation,
+                                result: Ok(()),
                             });
                         }
                     }
@@ -468,7 +569,8 @@ impl Backend {
                         if gen == this.play_generation.load(Ordering::Acquire) {
                             this.bus.send(BackendEvent::PlaybackStarted {
                                 track_id: track.id,
-                                ok: Err(e),
+                                generation: ui_generation,
+                                result: Err(e),
                             });
                         }
                     }
@@ -476,7 +578,8 @@ impl Backend {
                         if gen == this.play_generation.load(Ordering::Acquire) {
                             this.bus.send(BackendEvent::PlaybackStarted {
                                 track_id: track.id,
-                                ok: Err(format!("Аудиопоток прерван: {}", e)),
+                                generation: ui_generation,
+                                result: Err(format!("Аудиопоток прерван: {}", e)),
                             });
                         }
                     }
@@ -485,7 +588,8 @@ impl Backend {
                     if gen == this.play_generation.load(Ordering::Acquire) {
                         this.bus.send(BackendEvent::PlaybackStarted {
                             track_id: track.id,
-                            ok: Err(e),
+                            generation: ui_generation,
+                            result: Err(e),
                         });
                     }
                 }
@@ -513,6 +617,11 @@ impl Backend {
     pub fn seek(&self, seconds: u64) {
         let player = self.player.lock().unwrap_or_else(|e| e.into_inner());
         let _ = player.seek(seconds);
+    }
+
+    pub fn seek_ms(&self, ms: u64) {
+        let player = self.player.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = player.seek_ms(ms);
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -764,6 +873,43 @@ impl Backend {
         res
     }
 
+    /// Creates a playlist and inserts all tracks in a single SQLite lock + a single Supabase push.
+    pub fn create_playlist_with_tracks_async(
+        &self,
+        id: String,
+        name: String,
+        tracks: Vec<TrackItem>,
+    ) {
+        let this = self.clone();
+        thread::spawn(move || {
+            let res: Result<(), String> = {
+                let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
+                db::create_playlist(&conn, &id, &name).map(|_| {
+                    for tr in &tracks {
+                        if let Ok(actual_id) = db::upsert_single_track(&conn, tr) {
+                            let _ = db::add_track_to_playlist(&conn, &id, &actual_id);
+                        }
+                    }
+                })
+            };
+            match res {
+                Ok(()) => {
+                    this.push_playlist_cloud_bg(&id, None, false);
+                    this.bus.send(BackendEvent::Toast {
+                        kind: ToastKind::Success,
+                        message: format!("Альбом «{}» сохранён в плейлисты", name),
+                    });
+                }
+                Err(e) => {
+                    this.bus.send(BackendEvent::Toast {
+                        kind: ToastKind::Error,
+                        message: e,
+                    });
+                }
+            }
+        });
+    }
+
     pub fn rename_playlist(&self, id: &str, name: &str) -> Result<(), String> {
         let res = {
             let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -924,7 +1070,7 @@ impl Backend {
                 return;
             }
 
-            let (mut ym, (sp_artists, sp_tracks), (sc_artists, sc_tracks)) =
+            let (ym, (sp_artists, sp_tracks), (sc_artists, sc_tracks)) =
                 std::thread::scope(|s| {
                     let h_ym = s.spawn(|| {
                         if token.trim().is_empty() {
@@ -941,7 +1087,7 @@ impl Backend {
                             )
                         }
                     });
-                    let h_sp = s.spawn(|| importer::search_spotify_catalog(&trimmed, 12));
+                    let h_sp = s.spawn(|| importer::search_spotify_catalog(&trimmed, 20));
                     let h_sc = s.spawn(|| importer::search_soundcloud_catalog(&trimmed, 12));
                     (
                         h_ym.join().unwrap_or(providers::YandexSearchResult {
@@ -953,96 +1099,69 @@ impl Backend {
                     )
                 });
 
-            let exact_ym_artist_idx = ym
-                .artists
-                .iter()
-                .position(|a| providers::names_match_ci(&a.name, &q_norm));
-            let exact_ym_looks_weak = exact_ym_artist_idx
-                .map(|idx| ym.artists[idx].tracks_count < 120)
-                .unwrap_or(true);
-            let should_augment_tracks =
-                ym.tracks.len() < 6 || exact_ym_artist_idx.is_none() || exact_ym_looks_weak;
+            // Приоритет треков и артистов в общем поиске ("Все"):
+            // 1) Spotify (основной авторитет) -> 2) Яндекс Музыка (дополняет уникальные) -> 3) SoundCloud
+            let mut merged_artists: Vec<providers::SearchArtistItem> = Vec::with_capacity(12);
+            let mut seen_art_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
 
-            let mut existing_artist_pos: std::collections::HashMap<String, usize> = ym
-                .artists
-                .iter()
-                .enumerate()
-                .map(|(i, a)| (importer::normalize_artist_search_key(&a.name), i))
-                .collect();
-
-            for art in sp_artists.into_iter().chain(sc_artists.into_iter()) {
-                let art_key = importer::normalize_artist_search_key(&art.name);
-                if art_key.is_empty() {
-                    continue;
+            // Сначала проверенные артисты Spotify (отсортированы по релевантности и фанам)
+            for art in sp_artists {
+                if merged_artists.len() >= 12 {
+                    break;
                 }
-                if let Some(&pos) = existing_artist_pos.get(&art_key) {
-                    if exact_ym_looks_weak
-                        && providers::names_match_ci(&art.name, &q_norm)
-                        && !ym.artists[pos].id.starts_with("sp-artist")
-                        && !ym.artists[pos].id.starts_with("sc-artist")
-                    {
-                        ym.artists[pos] = art;
+                let k = importer::normalize_artist_search_key(&art.name);
+                if !k.is_empty() && seen_art_keys.insert(k) {
+                    merged_artists.push(art);
+                }
+            }
+            // Затем артисты Яндекс Музыки и SoundCloud (добавляем тех, кого не было в Spotify)
+            for art in ym.artists.into_iter().chain(sc_artists.into_iter()) {
+                if merged_artists.len() >= 12 {
+                    break;
+                }
+                let k = importer::normalize_artist_search_key(&art.name);
+                if !k.is_empty() && seen_art_keys.insert(k) {
+                    merged_artists.push(art);
+                }
+            }
+
+            let mut merged_tracks: Vec<TrackItem> = Vec::with_capacity(48);
+            let mut seen_track_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let push_unique = |tracks: Vec<TrackItem>,
+                               limit: usize,
+                               out: &mut Vec<TrackItem>,
+                               seen: &mut std::collections::HashSet<String>| {
+                let mut added = 0usize;
+                for tr in tracks {
+                    if added >= limit {
+                        break;
                     }
-                } else if ym.artists.len() < 12 {
-                    let idx = ym.artists.len();
-                    existing_artist_pos.insert(art_key, idx);
-                    ym.artists.push(art);
-                }
-            }
-
-            let mut existing_track_keys: std::collections::HashSet<String> = ym
-                .tracks
-                .iter()
-                .map(|t| {
-                    format!(
+                    let key = crate::backend::wave_engine::canonical_track_key(&tr.artist, &tr.title);
+                    let fallback_key = format!(
                         "{}::{}",
-                        importer::normalize_artist_search_key(&t.artist),
-                        importer::normalize_artist_search_key(&t.title)
-                    )
-                })
-                .collect();
-            let ext_track_limit = if should_augment_tracks { 28 } else { 16 };
-            let mut ext_tracks_added = 0usize;
-            let mut sp_iter = sp_tracks.into_iter();
-            let mut sc_iter = sc_tracks.into_iter();
-            let mut interleaved_ext: Vec<TrackItem> = Vec::with_capacity(ext_track_limit * 2);
-            loop {
-                let a = sp_iter.next();
-                let b = sc_iter.next();
-                if a.is_none() && b.is_none() {
-                    break;
+                        importer::normalize_artist_search_key(&tr.artist),
+                        importer::normalize_artist_search_key(&tr.title)
+                    );
+                    let dedup_key = if key.is_empty() { fallback_key } else { key };
+                    if seen.insert(dedup_key) {
+                        out.push(tr);
+                        added += 1;
+                    }
                 }
-                if let Some(t) = a {
-                    interleaved_ext.push(t);
-                }
-                if let Some(t) = b {
-                    interleaved_ext.push(t);
-                }
-            }
-            for tr in interleaved_ext {
-                if ext_tracks_added >= ext_track_limit {
-                    break;
-                }
-                let key = format!(
-                    "{}::{}",
-                    importer::normalize_artist_search_key(&tr.artist),
-                    importer::normalize_artist_search_key(&tr.title)
-                );
-                if existing_track_keys.insert(key) {
-                    ym.tracks.push(tr);
-                    ext_tracks_added += 1;
-                }
-            }
+            };
 
-            let mut seen_art_names = std::collections::HashSet::new();
-            ym.artists.retain(|a| {
-                let k = importer::normalize_artist_search_key(&a.name);
-                !k.is_empty() && seen_art_names.insert(k)
-            });
+            push_unique(sp_tracks, 24, &mut merged_tracks, &mut seen_track_keys);
+            push_unique(ym.tracks, 18, &mut merged_tracks, &mut seen_track_keys);
+            push_unique(sc_tracks, 12, &mut merged_tracks, &mut seen_track_keys);
 
             this.bus.send(BackendEvent::SearchResults {
                 generation,
-                result: filter_ai_search(ym),
+                result: filter_ai_search(providers::YandexSearchResult {
+                    artists: merged_artists,
+                    tracks: merged_tracks,
+                }),
             });
         });
     }
@@ -1769,8 +1888,22 @@ impl Backend {
                 )
             });
 
-            let mut profile =
-                importer::unify_three_platform_profiles(ym_res, sp_res, sc_res, &artist_name);
+            let preferred_source = if ym_numeric_id.is_some() {
+                Some("yandex")
+            } else if sp_id.is_some() {
+                Some("spotify")
+            } else if sc_id.is_some() {
+                Some("soundcloud")
+            } else {
+                None
+            };
+            let mut profile = importer::unify_three_platform_profiles_with_pref(
+                ym_res,
+                sp_res,
+                sc_res,
+                &artist_name,
+                preferred_source,
+            );
 
             if let Ok(ref mut prof) = profile {
                 let conn = this.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -1805,24 +1938,14 @@ impl Backend {
                 .map(|id| id.chars().all(|c| c.is_ascii_digit()))
                 .unwrap_or(false);
 
-            let res = (|| -> Result<providers::AlbumDetails, String> {
-                if is_ym_id && !token.trim().is_empty() {
-                    if let Ok(ym) = providers::fetch_yandex_album_details_by_name(
-                        &token,
-                        &album_name,
-                        artist_name.as_deref(),
-                        raw_id,
-                    ) {
-                        if !ym.tracks.is_empty() {
-                            return Ok(ym);
-                        }
-                    }
-                }
+            let sp_album_id = raw_id.filter(|id| !id.chars().all(|c| c.is_ascii_digit()));
 
+            let res = (|| -> Result<providers::AlbumDetails, String> {
+                // Приоритет треков альбома: сначала Spotify, фоллбэк на Яндекс Музыку
                 if let Ok(sp) = importer::fetch_spotify_album_details_by_name(
                     &album_name,
                     artist_name.as_deref(),
-                    raw_id,
+                    sp_album_id,
                 ) {
                     if !sp.tracks.is_empty() {
                         return Ok(sp);
@@ -1834,7 +1957,7 @@ impl Backend {
                         &token,
                         &album_name,
                         artist_name.as_deref(),
-                        raw_id,
+                        if is_ym_id { raw_id } else { None },
                     ) {
                         if !ym.tracks.is_empty() {
                             return Ok(ym);
@@ -2007,6 +2130,7 @@ impl Backend {
                         (migrated, switched)
                     };
 
+                    this.set_cached_yandex_token(Some(clean.clone()));
                     this.bus.send(BackendEvent::YandexAuthStatus {
                         is_authorized: true,
                         account_name: Some(name),
@@ -2037,6 +2161,7 @@ impl Backend {
             let _ = db::delete_setting(&conn, "yandex_account_name");
             let _ = db::delete_setting(&conn, "yandex_migrated_uid");
         }
+        self.set_cached_yandex_token(None);
         providers::clear_yandex_caches();
         sync::clear_cloud_sync_caches();
         if let Some(seen_lock) = EXTERNAL_WAVE_SEEN.get() {
@@ -2639,6 +2764,7 @@ impl Backend {
         });
     }
 
+    /// Full cloud library pull (startup, login, manual sync, or periodic 6-min refresh).
     pub fn cloud_pull_async(&self) {
         let Some(token) = self.yandex_token() else {
             return;
@@ -2651,9 +2777,35 @@ impl Backend {
             let _guard = AtomicFlagGuard(Arc::clone(&this.cloud_pull_in_flight));
             if let Ok(Some(summary)) = sync::cloud_sync_pull(&this.db, &token) {
                 this.apply_persisted_audio_settings();
+                let has_library_changes =
+                    summary.tracks_imported > 0 || summary.playlists_imported > 0;
                 this.bus.send(BackendEvent::SyncImported(summary));
-                this.load_initial_data_async();
+                if has_library_changes {
+                    this.load_initial_data_async();
+                }
             }
+            let device_id = this.device_id.as_str();
+            if !device_id.is_empty() {
+                if let Ok(uid) = providers::get_yandex_account_uid(&token) {
+                    if let Ok(pb_opt) = sync::cloud_pull_playback(&token, &uid, device_id) {
+                        this.bus.send(BackendEvent::CloudPlaybackPulled(pb_opt));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Lightweight handoff-only pull (1 query to `abyss_playback_state`, zero library/DB writes).
+    pub fn cloud_pull_handoff_async(&self) {
+        let Some(token) = self.yandex_token() else {
+            return;
+        };
+        if self.cloud_handoff_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = self.clone();
+        thread::spawn(move || {
+            let _guard = AtomicFlagGuard(Arc::clone(&this.cloud_handoff_in_flight));
             let device_id = this.device_id.as_str();
             if !device_id.is_empty() {
                 if let Ok(uid) = providers::get_yandex_account_uid(&token) {
@@ -2770,6 +2922,9 @@ impl Backend {
                     options.logout_yandex,
                 );
             }
+            if options.logout_yandex {
+                this.set_cached_yandex_token(None);
+            }
             if options.clear_library_and_history || options.logout_yandex {
                 providers::clear_yandex_caches();
             }
@@ -2782,35 +2937,511 @@ impl Backend {
         });
     }
 
-    // ── Collaborative Listening Rooms ───────────────────────────────────────
+    // ── Collaborative Listening Rooms (Dedicated Worker Thread) ──────────────
 
-    fn my_room_uid(&self) -> String {
-        self.device_id.as_ref().clone()
-    }
-
-    fn remember_room_display_name(&self, display_name: &str) {
-        let trimmed = display_name.trim();
-        if !trimmed.is_empty() {
-            if let Ok(mut g) = self.last_room_display_name.lock() {
-                *g = trimmed.to_string();
+    fn merge_room_messages(
+        prev: &[rooms::RoomChatMessage],
+        incoming: Vec<rooms::RoomChatMessage>,
+        is_delta: bool,
+    ) -> Vec<rooms::RoomChatMessage> {
+        if !is_delta {
+            return incoming;
+        }
+        let mut merged = prev.to_vec();
+        for msg in incoming {
+            if !merged.iter().any(|m| m.id == msg.id) {
+                merged.push(msg);
             }
         }
-    }
-
-    fn cached_room_display_name(&self) -> String {
-        self.last_room_display_name
-            .lock()
-            .ok()
-            .map(|g| g.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(sync::get_device_name)
-    }
-
-    fn trigger_room_repoll_inline(&self, code: &str, uid: &str) {
-        let display_name = self.cached_room_display_name();
-        if let Ok(snap) = rooms::poll_room(code, uid, &display_name, false) {
-            self.bus.send(BackendEvent::RoomSnapshotUpdated(Ok(snap)));
+        merged.sort_by_key(|m| m.id);
+        if merged.len() > 80 {
+            let drain = merged.len() - 80;
+            merged.drain(0..drain);
         }
+        merged
+    }
+
+    fn spawn_room_worker(
+        rx: crossbeam_channel::Receiver<RoomWorkerCmd>,
+        bus: EventBus,
+        device_id: Arc<String>,
+        active_track: Arc<Mutex<Option<TrackItem>>>,
+        status_snapshot: Arc<RwLock<PlaybackStatus>>,
+    ) {
+        thread::spawn(move || {
+            let mut active_room: Option<rooms::RoomSnapshot> = None;
+            let mut display_name = sync::get_device_name();
+            let mut consecutive_failures: u32 = 0;
+            let mut last_poll_at = std::time::Instant::now();
+            let mut last_heartbeat_at = std::time::Instant::now();
+            let mut pending_cmd: Option<RoomWorkerCmd> = None;
+
+            let apply_reply = |active_room: &mut Option<rooms::RoomSnapshot>,
+                               consecutive_failures: &mut u32,
+                               last_poll_at: &mut std::time::Instant,
+                               mut reply: rooms::RoomSyncReply| {
+                *consecutive_failures = 0;
+                *last_poll_at = std::time::Instant::now();
+                if reply.messages_delta {
+                    if let Some(ref prev) = active_room {
+                        if prev.code == reply.snapshot.code {
+                            reply.snapshot.messages = Self::merge_room_messages(
+                                &prev.messages,
+                                reply.snapshot.messages,
+                                true,
+                            );
+                        }
+                    }
+                }
+                let is_active = reply.snapshot.is_active;
+                let rtt_ms = reply.rtt_ms;
+                let server_now_ms = reply.server_now_ms;
+                let snap = reply.snapshot;
+                if is_active {
+                    *active_room = Some(snap.clone());
+                } else {
+                    *active_room = None;
+                }
+                bus.send(BackendEvent::RoomConnectionState {
+                    connected: true,
+                    latency_ms: Some(rtt_ms),
+                    reconnecting: false,
+                });
+                bus.send(BackendEvent::RoomUpdated {
+                    snapshot: Box::new(snap),
+                    server_now_ms,
+                    rtt_ms,
+                });
+            };
+
+            loop {
+                let next_cmd = if let Some(cmd) = pending_cmd.take() {
+                    Some(cmd)
+                } else if active_room.is_some() {
+                    let poll_interval = match consecutive_failures {
+                        0 => std::time::Duration::from_millis(1500),
+                        1 => std::time::Duration::from_millis(2500),
+                        2 => std::time::Duration::from_millis(4500),
+                        _ => std::time::Duration::from_millis(8000),
+                    };
+                    let remaining = poll_interval.saturating_sub(last_poll_at.elapsed());
+                    match rx.recv_timeout(remaining) {
+                        Ok(c) => Some(c),
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(c) => Some(c),
+                        Err(_) => break,
+                    }
+                };
+
+                if let Some(mut cmd) = next_cmd {
+                    // Coalesce burst playback pushes so rapid scrubbing/toggling NEVER drops the latest state!
+                    if let RoomWorkerCmd::SyncPlayback {
+                        code: ref mut c_code,
+                        current_track: ref mut c_track,
+                        position_sec: ref mut c_pos,
+                        is_playing: ref mut c_playing,
+                        is_heartbeat: ref mut c_hb,
+                    } = cmd
+                    {
+                        while let Ok(peek) = rx.try_recv() {
+                            match peek {
+                                RoomWorkerCmd::SyncPlayback {
+                                    code,
+                                    current_track,
+                                    position_sec,
+                                    is_playing,
+                                    is_heartbeat,
+                                } if code == *c_code => {
+                                    if !is_heartbeat || *c_hb {
+                                        *c_track = current_track;
+                                        *c_pos = position_sec;
+                                        *c_playing = is_playing;
+                                        *c_hb = is_heartbeat;
+                                    }
+                                }
+                                other => {
+                                    pending_cmd = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let uid = device_id.as_str();
+                    match cmd {
+                        RoomWorkerCmd::Create {
+                            name,
+                            display_name: disp,
+                            permissions,
+                            current_track,
+                            position_sec,
+                            is_playing,
+                        } => {
+                            if !disp.trim().is_empty() {
+                                display_name = disp.trim().to_string();
+                            }
+                            last_heartbeat_at = std::time::Instant::now();
+                            match rooms::create_room(
+                                &name,
+                                uid,
+                                &display_name,
+                                permissions,
+                                current_track,
+                                position_sec,
+                                is_playing,
+                            ) {
+                                Ok(reply) => apply_reply(
+                                    &mut active_room,
+                                    &mut consecutive_failures,
+                                    &mut last_poll_at,
+                                    reply,
+                                ),
+                                Err(e) => {
+                                    bus.send(BackendEvent::RoomError(e));
+                                }
+                            }
+                        }
+                        RoomWorkerCmd::Join {
+                            code,
+                            display_name: disp,
+                        } => {
+                            if !disp.trim().is_empty() {
+                                display_name = disp.trim().to_string();
+                            }
+                            match rooms::join_room(&code, uid, &display_name) {
+                                Ok(reply) => apply_reply(
+                                    &mut active_room,
+                                    &mut consecutive_failures,
+                                    &mut last_poll_at,
+                                    reply,
+                                ),
+                                Err(e) => {
+                                    bus.send(BackendEvent::RoomError(e));
+                                }
+                            }
+                        }
+                        RoomWorkerCmd::SyncPlayback {
+                            code,
+                            current_track,
+                            position_sec,
+                            is_playing,
+                            is_heartbeat,
+                        } => {
+                            if active_room.as_ref().map(|r| r.code.as_str()) != Some(code.as_str())
+                            {
+                                continue;
+                            }
+                            let since_msg = active_room
+                                .as_ref()
+                                .and_then(|r| r.messages.last().map(|m| m.id))
+                                .unwrap_or(0);
+                            last_heartbeat_at = std::time::Instant::now();
+                            match rooms::sync_room_playback(
+                                &code,
+                                uid,
+                                current_track,
+                                position_sec,
+                                is_playing,
+                                is_heartbeat,
+                                since_msg,
+                            ) {
+                                Ok(reply) => apply_reply(
+                                    &mut active_room,
+                                    &mut consecutive_failures,
+                                    &mut last_poll_at,
+                                    reply,
+                                ),
+                                Err(e) => {
+                                    consecutive_failures = consecutive_failures.saturating_add(1);
+                                    bus.send(BackendEvent::RoomConnectionState {
+                                        connected: false,
+                                        latency_ms: None,
+                                        reconnecting: true,
+                                    });
+                                    if !is_heartbeat {
+                                        bus.send(BackendEvent::Toast {
+                                            kind: ToastKind::Error,
+                                            message: format!("Ошибка синхронизации комнаты: {}", e),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        RoomWorkerCmd::QueueAdd { code, entry } => {
+                            if active_room.as_ref().map(|r| r.code.as_str()) != Some(code.as_str())
+                            {
+                                continue;
+                            }
+                            match rooms::queue_add_room(&code, uid, &entry) {
+                                Ok(reply) => apply_reply(
+                                    &mut active_room,
+                                    &mut consecutive_failures,
+                                    &mut last_poll_at,
+                                    reply,
+                                ),
+                                Err(e) => bus.send(BackendEvent::Toast {
+                                    kind: ToastKind::Error,
+                                    message: format!("Ошибка добавления в очередь: {}", e),
+                                }),
+                            }
+                        }
+                        RoomWorkerCmd::QueueRemove { code, entry_id } => {
+                            if active_room.as_ref().map(|r| r.code.as_str()) != Some(code.as_str())
+                            {
+                                continue;
+                            }
+                            match rooms::queue_remove_room(&code, uid, &entry_id) {
+                                Ok(reply) => apply_reply(
+                                    &mut active_room,
+                                    &mut consecutive_failures,
+                                    &mut last_poll_at,
+                                    reply,
+                                ),
+                                Err(e) => bus.send(BackendEvent::Toast {
+                                    kind: ToastKind::Error,
+                                    message: format!("Ошибка удаления из очереди: {}", e),
+                                }),
+                            }
+                        }
+                        RoomWorkerCmd::QueueReorder {
+                            code,
+                            entry_id,
+                            delta,
+                        } => {
+                            if active_room.as_ref().map(|r| r.code.as_str()) != Some(code.as_str())
+                            {
+                                continue;
+                            }
+                            match rooms::queue_reorder_room(&code, uid, &entry_id, delta) {
+                                Ok(reply) => apply_reply(
+                                    &mut active_room,
+                                    &mut consecutive_failures,
+                                    &mut last_poll_at,
+                                    reply,
+                                ),
+                                Err(e) => bus.send(BackendEvent::Toast {
+                                    kind: ToastKind::Error,
+                                    message: format!("Ошибка сортировки очереди: {}", e),
+                                }),
+                            }
+                        }
+                        RoomWorkerCmd::UpdateQueue { code, queue } => {
+                            if active_room.as_ref().map(|r| r.code.as_str()) != Some(code.as_str())
+                            {
+                                continue;
+                            }
+                            match rooms::update_room_queue(&code, uid, &queue) {
+                                Ok(reply) => apply_reply(
+                                    &mut active_room,
+                                    &mut consecutive_failures,
+                                    &mut last_poll_at,
+                                    reply,
+                                ),
+                                Err(e) => bus.send(BackendEvent::Toast {
+                                    kind: ToastKind::Error,
+                                    message: format!("Ошибка обновления очереди: {}", e),
+                                }),
+                            }
+                        }
+                        RoomWorkerCmd::UpdatePermissions { code, permissions } => {
+                            if active_room.as_ref().map(|r| r.code.as_str()) != Some(code.as_str())
+                            {
+                                continue;
+                            }
+                            match rooms::update_room_permissions(&code, uid, permissions) {
+                                Ok(reply) => apply_reply(
+                                    &mut active_room,
+                                    &mut consecutive_failures,
+                                    &mut last_poll_at,
+                                    reply,
+                                ),
+                                Err(e) => bus.send(BackendEvent::Toast {
+                                    kind: ToastKind::Error,
+                                    message: format!("Ошибка обновления прав: {}", e),
+                                }),
+                            }
+                        }
+                        RoomWorkerCmd::SendMessage {
+                            code,
+                            sender_name,
+                            text,
+                        } => {
+                            if active_room.as_ref().map(|r| r.code.as_str()) != Some(code.as_str())
+                            {
+                                continue;
+                            }
+                            if !sender_name.trim().is_empty() {
+                                display_name = sender_name.trim().to_string();
+                            }
+                            let since_msg = active_room
+                                .as_ref()
+                                .and_then(|r| r.messages.last().map(|m| m.id))
+                                .unwrap_or(0);
+                            match rooms::send_room_message(
+                                &code,
+                                uid,
+                                &display_name,
+                                &text,
+                                since_msg,
+                            ) {
+                                Ok(reply) => apply_reply(
+                                    &mut active_room,
+                                    &mut consecutive_failures,
+                                    &mut last_poll_at,
+                                    reply,
+                                ),
+                                Err(e) => bus.send(BackendEvent::Toast {
+                                    kind: ToastKind::Error,
+                                    message: format!("Ошибка отправки сообщения: {}", e),
+                                }),
+                            }
+                        }
+                        RoomWorkerCmd::LeaveOrClose {
+                            code,
+                            is_host,
+                            done_tx,
+                        } => {
+                            active_room = None;
+                            consecutive_failures = 0;
+                            if let Err(e) = rooms::leave_or_close_room(&code, uid, is_host) {
+                                if done_tx.is_none() {
+                                    bus.send(BackendEvent::Toast {
+                                        kind: ToastKind::Error,
+                                        message: format!("Ошибка выхода из комнаты: {}", e),
+                                    });
+                                }
+                            }
+                            bus.send(BackendEvent::RoomClosed(code));
+                            if let Some(tx) = done_tx {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Periodic background delta poll (runs even when minimized to tray!)
+                let Some(cur_room) = active_room.clone() else {
+                    continue;
+                };
+                last_poll_at = std::time::Instant::now();
+                let uid = device_id.as_str();
+                let since_msg = cur_room.messages.last().map(|m| m.id).unwrap_or(0);
+
+                // Gentle 10-second host drift-check heartbeat (server protects fresh guest actions!)
+                if cur_room.is_host
+                    && last_heartbeat_at.elapsed() >= std::time::Duration::from_secs(10)
+                {
+                    let live_st = status_snapshot
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let live_tr = active_track
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if live_st.is_playing && live_tr.is_some() {
+                        last_heartbeat_at = std::time::Instant::now();
+                        match rooms::sync_room_playback(
+                            &cur_room.code,
+                            uid,
+                            live_tr,
+                            live_st.position_ms as f64 / 1000.0,
+                            true,
+                            true,
+                            since_msg,
+                        ) {
+                            Ok(reply) => {
+                                apply_reply(
+                                    &mut active_room,
+                                    &mut consecutive_failures,
+                                    &mut last_poll_at,
+                                    reply,
+                                );
+                                continue;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+
+                match rooms::poll_room_delta(
+                    &cur_room.code,
+                    uid,
+                    &display_name,
+                    cur_room.room_version,
+                    since_msg,
+                ) {
+                    Ok(rooms::RoomPollReply::Full(reply)) => {
+                        apply_reply(
+                            &mut active_room,
+                            &mut consecutive_failures,
+                            &mut last_poll_at,
+                            reply,
+                        );
+                    }
+                    Ok(rooms::RoomPollReply::Unchanged {
+                        is_active,
+                        room_version,
+                        playback_version,
+                        last_message_id,
+                        members,
+                        server_now_ms,
+                        rtt_ms,
+                    }) => {
+                        consecutive_failures = 0;
+                        bus.send(BackendEvent::RoomConnectionState {
+                            connected: true,
+                            latency_ms: Some(rtt_ms),
+                            reconnecting: false,
+                        });
+                        if let Some(ref mut room) = active_room {
+                            let members_changed = room.members.len() != members.len()
+                                || room
+                                    .members
+                                    .iter()
+                                    .zip(members.iter())
+                                    .any(|(a, b)| {
+                                        a.member_uid != b.member_uid
+                                            || a.display_name != b.display_name
+                                            || a.is_host != b.is_host
+                                    });
+                            room.is_active = is_active;
+                            room.room_version = room_version;
+                            if playback_version > 0 {
+                                room.playback_version = playback_version;
+                            }
+                            room.last_message_id = last_message_id;
+                            room.members = members;
+                            room.server_now_ms = server_now_ms;
+                            if !is_active || members_changed {
+                                let snap = room.clone();
+                                if !is_active {
+                                    active_room = None;
+                                }
+                                bus.send(BackendEvent::RoomUpdated {
+                                    snapshot: Box::new(snap),
+                                    server_now_ms,
+                                    rtt_ms,
+                                });
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        bus.send(BackendEvent::RoomConnectionState {
+                            connected: false,
+                            latency_ms: None,
+                            reconnecting: true,
+                        });
+                    }
+                }
+            }
+        });
     }
 
     pub fn room_create_async(
@@ -2822,45 +3453,18 @@ impl Backend {
         position_sec: f64,
         is_playing: bool,
     ) {
-        self.remember_room_display_name(&display_name);
-        let this = self.clone();
-        thread::spawn(move || {
-            let uid = this.my_room_uid();
-            let res = rooms::create_room(
-                &name,
-                &uid,
-                &display_name,
-                permissions,
-                current_track,
-                position_sec,
-                is_playing,
-            );
-            this.bus.send(BackendEvent::RoomSnapshotUpdated(res));
+        let _ = self.room_tx.send(RoomWorkerCmd::Create {
+            name,
+            display_name,
+            permissions,
+            current_track,
+            position_sec,
+            is_playing,
         });
     }
 
     pub fn room_join_async(&self, code: String, display_name: String) {
-        self.remember_room_display_name(&display_name);
-        let this = self.clone();
-        thread::spawn(move || {
-            let uid = this.my_room_uid();
-            let res = rooms::join_room(&code, &uid, &display_name);
-            this.bus.send(BackendEvent::RoomSnapshotUpdated(res));
-        });
-    }
-
-    pub fn room_poll_async(&self, code: String, display_name: String, is_host: bool) {
-        self.remember_room_display_name(&display_name);
-        if self.room_poll_in_flight.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let this = self.clone();
-        thread::spawn(move || {
-            let _guard = AtomicFlagGuard(Arc::clone(&this.room_poll_in_flight));
-            let uid = this.my_room_uid();
-            let res = rooms::poll_room(&code, &uid, &display_name, is_host);
-            this.bus.send(BackendEvent::RoomSnapshotUpdated(res));
-        });
+        let _ = self.room_tx.send(RoomWorkerCmd::Join { code, display_name });
     }
 
     pub fn room_sync_playback_async(
@@ -2870,77 +3474,71 @@ impl Backend {
         position_sec: f64,
         is_playing: bool,
     ) {
-        if self.room_sync_in_flight.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let this = self.clone();
-        thread::spawn(move || {
-            let _guard = AtomicFlagGuard(Arc::clone(&this.room_sync_in_flight));
-            let uid = this.my_room_uid();
-            match rooms::sync_room_playback(&code, &uid, current_track, position_sec, is_playing) {
-                Ok(()) => this.trigger_room_repoll_inline(&code, &uid),
-                Err(e) => this.bus.send(BackendEvent::Toast {
-                    kind: ToastKind::Error,
-                    message: format!("Ошибка синхронизации комнаты: {}", e),
-                }),
-            }
+        let _ = self.room_tx.send(RoomWorkerCmd::SyncPlayback {
+            code,
+            current_track,
+            position_sec,
+            is_playing,
+            is_heartbeat: false,
+        });
+    }
+
+    pub fn room_queue_add_async(&self, code: String, entry: RoomQueueEntry) {
+        let _ = self.room_tx.send(RoomWorkerCmd::QueueAdd { code, entry });
+    }
+
+    pub fn room_queue_remove_async(&self, code: String, entry_id: String) {
+        let _ = self
+            .room_tx
+            .send(RoomWorkerCmd::QueueRemove { code, entry_id });
+    }
+
+    pub fn room_queue_reorder_async(&self, code: String, entry_id: String, delta: i32) {
+        let _ = self.room_tx.send(RoomWorkerCmd::QueueReorder {
+            code,
+            entry_id,
+            delta,
         });
     }
 
     pub fn room_update_queue_async(&self, code: String, queue: Vec<RoomQueueEntry>) {
-        let this = self.clone();
-        thread::spawn(move || {
-            let uid = this.my_room_uid();
-            match rooms::update_room_queue(&code, &uid, &queue) {
-                Ok(()) => this.trigger_room_repoll_inline(&code, &uid),
-                Err(e) => this.bus.send(BackendEvent::Toast {
-                    kind: ToastKind::Error,
-                    message: format!("Ошибка обновления очереди комнаты: {}", e),
-                }),
-            }
-        });
+        let _ = self.room_tx.send(RoomWorkerCmd::UpdateQueue { code, queue });
     }
 
     pub fn room_update_permissions_async(&self, code: String, permissions: RoomPermissions) {
-        let this = self.clone();
-        thread::spawn(move || {
-            let uid = this.my_room_uid();
-            match rooms::update_room_permissions(&code, &uid, permissions) {
-                Ok(()) => this.trigger_room_repoll_inline(&code, &uid),
-                Err(e) => this.bus.send(BackendEvent::Toast {
-                    kind: ToastKind::Error,
-                    message: format!("Ошибка обновления прав комнаты: {}", e),
-                }),
-            }
-        });
+        let _ = self
+            .room_tx
+            .send(RoomWorkerCmd::UpdatePermissions { code, permissions });
     }
 
     pub fn room_send_message_async(&self, code: String, sender_name: String, text: String) {
-        self.remember_room_display_name(&sender_name);
-        let this = self.clone();
-        thread::spawn(move || {
-            let uid = this.my_room_uid();
-            match rooms::send_room_message(&code, &uid, &sender_name, &text) {
-                Ok(()) => this.trigger_room_repoll_inline(&code, &uid),
-                Err(e) => this.bus.send(BackendEvent::Toast {
-                    kind: ToastKind::Error,
-                    message: format!("Ошибка отправки сообщения в комнату: {}", e),
-                }),
-            }
+        let _ = self.room_tx.send(RoomWorkerCmd::SendMessage {
+            code,
+            sender_name,
+            text,
         });
     }
 
     pub fn room_leave_or_close_async(&self, code: String, is_host: bool) {
-        let this = self.clone();
-        thread::spawn(move || {
-            let uid = this.my_room_uid();
-            if let Err(e) = rooms::leave_or_close_room(&code, &uid, is_host) {
-                this.bus.send(BackendEvent::Toast {
-                    kind: ToastKind::Error,
-                    message: format!("Ошибка выхода из комнаты: {}", e),
-                });
-            }
-            this.bus.send(BackendEvent::RoomClosed);
+        let _ = self.room_tx.send(RoomWorkerCmd::LeaveOrClose {
+            code,
+            is_host,
+            done_tx: None,
         });
+    }
+
+    pub fn room_leave_or_close_blocking(&self, code: String, is_host: bool) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self
+            .room_tx
+            .send(RoomWorkerCmd::LeaveOrClose {
+                code,
+                is_host,
+                done_tx: Some(tx),
+            })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(1500));
+        }
     }
 }
