@@ -11,7 +11,7 @@ use crate::ui::anim::paint_shimmer;
 use crate::ui::design_system::{
     BorderKind, FontRole, MotionPreset, MotionSpec, RadiusToken, ScrollKind,
 };
-use crate::ui::icons::Icon;
+use crate::ui::icons::{draw_brand_icon, draw_icon, BrandIcon, Icon};
 use crate::ui::images::ImageCache;
 use crate::ui::shaders::SharedShaders;
 use crate::ui::theme::{blend, with_alpha, AbyssColors};
@@ -20,7 +20,7 @@ use crate::ui::views::{
     action_pill_button, back_nav_button, draw_chevron_right, format_number_spaced,
     format_release_eyebrow_ru, format_release_type_ru, format_ru_tracks_count,
     format_total_duration_ru, matches_artist_name, non_empty_id, paint_skeleton_track_rows,
-    show_adaptive_hero_banner, shuffle_tracks,
+    show_adaptive_hero_banner, shuffle_tracks, track_origin_key,
 };
 use crate::ui::widgets::{accent_button, draw_cover_art};
 
@@ -33,6 +33,14 @@ enum ArtistSubPage {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ArtistPlatformFilter {
+    All,
+    Spotify,
+    Yandex,
+    SoundCloud,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AlbumFilter {
     All,
     AlbumsOnly,
@@ -41,9 +49,15 @@ enum AlbumFilter {
 
 #[derive(Clone)]
 struct ArtistDerivedCache {
-    key: (String, String, usize, usize, usize, usize),
+    key: (String, String, usize, usize, usize, usize, usize, usize, usize),
     all_tracks: Arc<Vec<TrackItem>>,
+    spotify_tracks: Arc<Vec<TrackItem>>,
+    yandex_tracks: Arc<Vec<TrackItem>>,
+    soundcloud_tracks: Arc<Vec<TrackItem>>,
     sorted_albums: Arc<Vec<ArtistAlbum>>,
+    spotify_albums: Arc<Vec<ArtistAlbum>>,
+    yandex_albums: Arc<Vec<ArtistAlbum>>,
+    soundcloud_albums: Arc<Vec<ArtistAlbum>>,
     similar_artists: Arc<Vec<SimilarArtist>>,
 }
 
@@ -312,6 +326,7 @@ pub fn show_artist_view(
     let subpage_id = Id::new("artist_active_subpage");
     let subpage_owner_id = Id::new("artist_subpage_owner");
     let alb_filter_id = Id::new("artist_album_filter");
+    let plat_filter_id = Id::new("artist_platform_filter");
 
     let cur_artist_key = match &state.active_tab {
         NavTab::Artist { name, id } => format!("{}:{}", id.as_deref().unwrap_or(""), name),
@@ -327,6 +342,7 @@ pub fn show_artist_view(
             d.insert_temp(subpage_owner_id, cur_artist_key.clone());
             d.insert_temp(subpage_id, ArtistSubPage::Overview);
             d.insert_temp(alb_filter_id, AlbumFilter::All);
+            d.insert_temp(plat_filter_id, ArtistPlatformFilter::All);
         });
     }
 
@@ -334,6 +350,10 @@ pub fn show_artist_view(
         .ctx()
         .data(|d| d.get_temp::<ArtistSubPage>(subpage_id))
         .unwrap_or(ArtistSubPage::Overview);
+    let mut platform_filter: ArtistPlatformFilter = ui
+        .ctx()
+        .data(|d| d.get_temp::<ArtistPlatformFilter>(plat_filter_id))
+        .unwrap_or(ArtistPlatformFilter::All);
 
     // Top «← Назад» button: returns to Artist Overview when inside a subpage, otherwise navigates back
     let back_label = if subpage == ArtistSubPage::Overview {
@@ -386,9 +406,7 @@ pub fn show_artist_view(
         tracks_count,
         albums_count,
         user_listen_sec,
-        all_tracks,
-        sorted_albums,
-        similar_artists,
+        derived,
     ) = {
         let Some(profile) = state.artist_profile.as_ref() else {
             return;
@@ -401,32 +419,81 @@ pub fn show_artist_view(
             profile.all_tracks.len(),
             profile.albums.len(),
             profile.similar_artists.len(),
+            profile.platform_catalogs.spotify.tracks.len(),
+            profile.platform_catalogs.yandex.tracks.len(),
+            profile.platform_catalogs.soundcloud.tracks.len(),
         );
-        let (all_tr, sorted_alb, sim_art) =
-            match ui.ctx().data(|d| d.get_temp::<ArtistDerivedCache>(cache_id)) {
-                Some(c) if c.key == cache_key => (
-                    Arc::clone(&c.all_tracks),
-                    Arc::clone(&c.sorted_albums),
-                    Arc::clone(&c.similar_artists),
-                ),
-                _ => {
-                    let all_tr = Arc::new(collect_all_artist_tracks(profile));
-                    let sorted_alb = Arc::new(sort_albums_newest(&profile.albums));
-                    let sim_art = Arc::new(profile.similar_artists.clone());
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(
-                            cache_id,
-                            ArtistDerivedCache {
-                                key: cache_key,
-                                all_tracks: Arc::clone(&all_tr),
-                                sorted_albums: Arc::clone(&sorted_alb),
-                                similar_artists: Arc::clone(&sim_art),
-                            },
-                        );
-                    });
-                    (all_tr, sorted_alb, sim_art)
-                }
-            };
+        let derived = match ui.ctx().data(|d| d.get_temp::<ArtistDerivedCache>(cache_id)) {
+            Some(c) if c.key == cache_key => c,
+            _ => {
+                let all_tr = collect_all_artist_tracks(profile);
+                let sp_tr = if !profile.platform_catalogs.spotify.tracks.is_empty() {
+                    profile.platform_catalogs.spotify.tracks.clone()
+                } else {
+                    all_tr
+                        .iter()
+                        .filter(|t| track_origin_key(t) == "spotify")
+                        .cloned()
+                        .collect()
+                };
+                let ym_tr = if !profile.platform_catalogs.yandex.tracks.is_empty() {
+                    profile.platform_catalogs.yandex.tracks.clone()
+                } else {
+                    all_tr
+                        .iter()
+                        .filter(|t| track_origin_key(t) == "yandex")
+                        .cloned()
+                        .collect()
+                };
+                let sc_tr = if !profile.platform_catalogs.soundcloud.tracks.is_empty() {
+                    profile.platform_catalogs.soundcloud.tracks.clone()
+                } else {
+                    all_tr
+                        .iter()
+                        .filter(|t| track_origin_key(t) == "soundcloud")
+                        .cloned()
+                        .collect()
+                };
+
+                let sorted_alb = sort_albums_newest(&profile.albums);
+                let sp_alb = if !profile.platform_catalogs.spotify.albums.is_empty() {
+                    sort_albums_newest(&profile.platform_catalogs.spotify.albums)
+                } else {
+                    sorted_alb
+                        .iter()
+                        .filter(|a| !a.id.chars().all(|c| c.is_ascii_digit()))
+                        .cloned()
+                        .collect()
+                };
+                let ym_alb = if !profile.platform_catalogs.yandex.albums.is_empty() {
+                    sort_albums_newest(&profile.platform_catalogs.yandex.albums)
+                } else {
+                    sorted_alb
+                        .iter()
+                        .filter(|a| !a.id.is_empty() && a.id.chars().all(|c| c.is_ascii_digit()))
+                        .cloned()
+                        .collect()
+                };
+                let sc_alb = sort_albums_newest(&profile.platform_catalogs.soundcloud.albums);
+
+                let built = ArtistDerivedCache {
+                    key: cache_key,
+                    all_tracks: Arc::new(all_tr),
+                    spotify_tracks: Arc::new(sp_tr),
+                    yandex_tracks: Arc::new(ym_tr),
+                    soundcloud_tracks: Arc::new(sc_tr),
+                    sorted_albums: Arc::new(sorted_alb),
+                    spotify_albums: Arc::new(sp_alb),
+                    yandex_albums: Arc::new(ym_alb),
+                    soundcloud_albums: Arc::new(sc_alb),
+                    similar_artists: Arc::new(profile.similar_artists.clone()),
+                };
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(cache_id, built.clone());
+                });
+                built
+            }
+        };
         (
             profile.id.clone(),
             profile.name.clone(),
@@ -436,11 +503,36 @@ pub fn show_artist_view(
             profile.tracks_count,
             profile.albums_count,
             profile.listening_sec,
-            all_tr,
-            sorted_alb,
-            sim_art,
+            derived,
         )
     };
+
+    // Если активная вкладка площадки пуста (например, перешли к артисту без SC) — возвращаемся в «Все»
+    let active_plat_count = match platform_filter {
+        ArtistPlatformFilter::All => derived.all_tracks.len(),
+        ArtistPlatformFilter::Spotify => derived.spotify_tracks.len(),
+        ArtistPlatformFilter::Yandex => derived.yandex_tracks.len(),
+        ArtistPlatformFilter::SoundCloud => derived.soundcloud_tracks.len(),
+    };
+    if platform_filter != ArtistPlatformFilter::All && active_plat_count == 0 {
+        platform_filter = ArtistPlatformFilter::All;
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(plat_filter_id, platform_filter));
+    }
+
+    let all_tracks: Arc<Vec<TrackItem>> = match platform_filter {
+        ArtistPlatformFilter::All => Arc::clone(&derived.all_tracks),
+        ArtistPlatformFilter::Spotify => Arc::clone(&derived.spotify_tracks),
+        ArtistPlatformFilter::Yandex => Arc::clone(&derived.yandex_tracks),
+        ArtistPlatformFilter::SoundCloud => Arc::clone(&derived.soundcloud_tracks),
+    };
+    let sorted_albums: Arc<Vec<ArtistAlbum>> = match platform_filter {
+        ArtistPlatformFilter::All => Arc::clone(&derived.sorted_albums),
+        ArtistPlatformFilter::Spotify => Arc::clone(&derived.spotify_albums),
+        ArtistPlatformFilter::Yandex => Arc::clone(&derived.yandex_albums),
+        ArtistPlatformFilter::SoundCloud => Arc::clone(&derived.soundcloud_albums),
+    };
+    let similar_artists = Arc::clone(&derived.similar_artists);
 
     // Pre-trigger artist cover upload so dominant color extracts smoothly
     if let Some(ref url) = profile_cover_url {
@@ -549,10 +641,51 @@ pub fn show_artist_view(
                             format_total_duration_ru(user_listen_sec)
                         ));
                     }
-                    if !meta_parts.is_empty() {
-                        ui.label(
-                            FontRole::Caption.text(meta_parts.join(" • "), colors.text_secondary),
-                        );
+                    if !meta_parts.is_empty()
+                        || !derived.spotify_tracks.is_empty()
+                        || !derived.yandex_tracks.is_empty()
+                        || !derived.soundcloud_tracks.is_empty()
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if !meta_parts.is_empty() {
+                                ui.label(FontRole::Caption.text(
+                                    meta_parts.join(" • "),
+                                    colors.text_secondary,
+                                ));
+                            }
+                            let mut brands: Vec<BrandIcon> = Vec::with_capacity(3);
+                            if !derived.spotify_tracks.is_empty() {
+                                brands.push(BrandIcon::Spotify);
+                            }
+                            if !derived.yandex_tracks.is_empty() {
+                                brands.push(BrandIcon::YandexMusic);
+                            }
+                            if !derived.soundcloud_tracks.is_empty() {
+                                brands.push(BrandIcon::SoundCloud);
+                            }
+                            if !brands.is_empty() {
+                                if !meta_parts.is_empty() {
+                                    ui.label(FontRole::Caption.text("•", colors.text_muted));
+                                }
+                                for brand in brands {
+                                    let sz = if brand == BrandIcon::SoundCloud {
+                                        Vec2::new(18.0, 11.0)
+                                    } else {
+                                        Vec2::splat(13.5)
+                                    };
+                                    let (ir, _) = ui.allocate_exact_size(
+                                        Vec2::new(sz.x, 16.0),
+                                        Sense::hover(),
+                                    );
+                                    draw_brand_icon(
+                                        ui.painter(),
+                                        Rect::from_center_size(ir.center(), sz),
+                                        brand,
+                                    );
+                                }
+                            }
+                        });
                     }
 
                     ui.add_space(12.0);
@@ -628,6 +761,201 @@ pub fn show_artist_view(
     }
 
     ui.add_space(16.0);
+
+    // ── Platform Split Bar (Все / Spotify / Яндекс Музыка / SoundCloud) ─────
+    if !derived.all_tracks.is_empty() {
+        let mut platform_tabs: Vec<(ArtistPlatformFilter, &str, usize)> = vec![(
+            ArtistPlatformFilter::All,
+            "Все",
+            derived.all_tracks.len(),
+        )];
+        if !derived.spotify_tracks.is_empty() {
+            platform_tabs.push((
+                ArtistPlatformFilter::Spotify,
+                "Spotify",
+                derived.spotify_tracks.len(),
+            ));
+        }
+        if !derived.yandex_tracks.is_empty() {
+            platform_tabs.push((
+                ArtistPlatformFilter::Yandex,
+                "Яндекс Музыка",
+                derived.yandex_tracks.len(),
+            ));
+        }
+        if !derived.soundcloud_tracks.is_empty() {
+            platform_tabs.push((
+                ArtistPlatformFilter::SoundCloud,
+                "SoundCloud",
+                derived.soundcloud_tracks.len(),
+            ));
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            for (plat_kind, label, count) in &platform_tabs {
+                let active = platform_filter == *plat_kind;
+                let font = FontId::new(12.5, egui::FontFamily::Name("semibold".into()));
+                let count_str = count.to_string();
+                let count_font = FontId::new(11.5, egui::FontFamily::Name("semibold".into()));
+
+                let lbl_g = ui
+                    .painter()
+                    .layout_no_wrap((*label).to_string(), font.clone(), Color32::WHITE);
+                let cnt_g = ui
+                    .painter()
+                    .layout_no_wrap(count_str.clone(), count_font.clone(), Color32::WHITE);
+                let icon_w = if *plat_kind == ArtistPlatformFilter::SoundCloud {
+                    19.0
+                } else {
+                    14.0
+                };
+                let pill_w = 13.0 + icon_w + 7.0 + lbl_g.size().x + 7.0 + cnt_g.size().x + 13.0;
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 32.0), Sense::click());
+                let ht = MotionSpec::animate_bool(
+                    ui,
+                    Id::new("art_plat_pill").with(*label),
+                    resp.hovered(),
+                    MotionPreset::InteractivePress,
+                );
+
+                let (bg, fg, border_col) = if active {
+                    match plat_kind {
+                        ArtistPlatformFilter::All => (
+                            colors.contrast_btn_bg,
+                            colors.contrast_btn_fg,
+                            Color32::TRANSPARENT,
+                        ),
+                        ArtistPlatformFilter::Spotify => (
+                            blend(
+                                colors.bg_base,
+                                Color32::from_rgb(29, 185, 84),
+                                if colors.is_light { 0.16 } else { 0.22 },
+                            ),
+                            if colors.is_light {
+                                Color32::from_rgb(16, 128, 56)
+                            } else {
+                                Color32::from_rgb(74, 222, 128)
+                            },
+                            Color32::from_rgb(29, 185, 84),
+                        ),
+                        ArtistPlatformFilter::Yandex => (
+                            blend(
+                                colors.bg_base,
+                                Color32::from_rgb(255, 204, 0),
+                                if colors.is_light { 0.18 } else { 0.20 },
+                            ),
+                            if colors.is_light {
+                                Color32::from_rgb(156, 108, 0)
+                            } else {
+                                Color32::from_rgb(255, 216, 77)
+                            },
+                            Color32::from_rgb(235, 180, 0),
+                        ),
+                        ArtistPlatformFilter::SoundCloud => (
+                            blend(
+                                colors.bg_base,
+                                Color32::from_rgb(255, 85, 0),
+                                if colors.is_light { 0.16 } else { 0.22 },
+                            ),
+                            if colors.is_light {
+                                Color32::from_rgb(194, 65, 12)
+                            } else {
+                                Color32::from_rgb(251, 146, 60)
+                            },
+                            Color32::from_rgb(255, 85, 0),
+                        ),
+                    }
+                } else {
+                    (
+                        blend(colors.bg_surface, colors.bg_elevated, ht),
+                        if resp.hovered() {
+                            colors.text_primary
+                        } else {
+                            colors.text_secondary
+                        },
+                        blend(colors.border, colors.border_hover, ht),
+                    )
+                };
+
+                ui.painter().rect_filled(r, CornerRadius::same(16), bg);
+                if border_col != Color32::TRANSPARENT {
+                    ui.painter().rect_stroke(
+                        r,
+                        CornerRadius::same(16),
+                        Stroke::new(1.0_f32, border_col),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                let mut x = r.left() + 13.0;
+                match plat_kind {
+                    ArtistPlatformFilter::All => {
+                        let ir = Rect::from_center_size(
+                            Pos2::new(x + icon_w * 0.5, r.center().y),
+                            Vec2::splat(14.0),
+                        );
+                        draw_icon(ui.painter(), ir, Icon::Globe, fg);
+                    }
+                    ArtistPlatformFilter::Spotify => {
+                        let ir = Rect::from_center_size(
+                            Pos2::new(x + icon_w * 0.5, r.center().y),
+                            Vec2::splat(14.0),
+                        );
+                        draw_brand_icon(ui.painter(), ir, BrandIcon::Spotify);
+                    }
+                    ArtistPlatformFilter::Yandex => {
+                        let ir = Rect::from_center_size(
+                            Pos2::new(x + icon_w * 0.5, r.center().y),
+                            Vec2::splat(14.0),
+                        );
+                        draw_brand_icon(ui.painter(), ir, BrandIcon::YandexMusic);
+                    }
+                    ArtistPlatformFilter::SoundCloud => {
+                        let ir = Rect::from_center_size(
+                            Pos2::new(x + icon_w * 0.5, r.center().y),
+                            Vec2::new(18.5, 11.0),
+                        );
+                        draw_brand_icon(ui.painter(), ir, BrandIcon::SoundCloud);
+                    }
+                }
+                x += icon_w + 7.0;
+
+                ui.painter().text(
+                    Pos2::new(x, r.center().y),
+                    Align2::LEFT_CENTER,
+                    *label,
+                    font,
+                    fg,
+                );
+                x += lbl_g.size().x + 7.0;
+
+                let cnt_col = blend(fg, bg, 0.30);
+                ui.painter().text(
+                    Pos2::new(x, r.center().y),
+                    Align2::LEFT_CENTER,
+                    count_str,
+                    count_font,
+                    cnt_col,
+                );
+
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    platform_filter = *plat_kind;
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(plat_filter_id, platform_filter));
+                }
+            }
+        });
+        ui.add_space(12.0);
+    }
+
+    if subpage == ArtistSubPage::Albums && sorted_albums.is_empty() {
+        subpage = ArtistSubPage::Overview;
+        ui.ctx().data_mut(|d| d.insert_temp(subpage_id, subpage));
+    }
 
     // ── Subpage Segmented Tabs (Обзор / Треки / Альбомы / Похожие) ──────────
     let mut tabs: Vec<(ArtistSubPage, String)> =

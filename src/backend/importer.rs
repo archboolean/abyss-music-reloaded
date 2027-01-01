@@ -3145,6 +3145,7 @@ pub fn fetch_soundcloud_artist_profile(
         albums: Vec::new(),
         similar_artists: Vec::new(),
         listening_sec: 0,
+        platform_catalogs: providers::ArtistPlatformCatalogs::default(),
     })
 }
 
@@ -3919,6 +3920,7 @@ fn fetch_deezer_artist_profile_by_id(
         albums,
         similar_artists,
         listening_sec: 0,
+        platform_catalogs: providers::ArtistPlatformCatalogs::default(),
     })
 }
 
@@ -4109,8 +4111,95 @@ pub fn profiles_likely_same_artist(
     false
 }
 
-/// Объединяет уникальные треки, альбомы и похожих артистов из `extra` в единую карточку `primary`.
-pub fn merge_artist_profiles(primary: &mut providers::ArtistProfile, extra: providers::ArtistProfile) {
+fn detect_profile_platform(p: &providers::ArtistProfile) -> &'static str {
+    let id_l = p.id.trim().to_ascii_lowercase();
+    if id_l.starts_with("sp-artist") || id_l.starts_with("sp:") {
+        return "spotify";
+    }
+    if id_l.starts_with("sc-artist") || id_l.starts_with("sc:") {
+        return "soundcloud";
+    }
+    if let Some(first) = p.popular_tracks.first().or_else(|| p.all_tracks.first()) {
+        let orig = first.origin_source.as_deref().unwrap_or("");
+        if orig.eq_ignore_ascii_case("spotify")
+            || first.source_type.eq_ignore_ascii_case("spotify")
+            || first.audio_url.starts_with("sp://")
+            || first.id.starts_with("sp-")
+        {
+            return "spotify";
+        }
+        if orig.eq_ignore_ascii_case("soundcloud")
+            || first.source_type.eq_ignore_ascii_case("soundcloud")
+            || first.audio_url.starts_with("sc://")
+            || first.id.starts_with("sc-")
+        {
+            return "soundcloud";
+        }
+    }
+    "yandex"
+}
+
+fn collect_profile_catalog_snapshot(
+    p: &providers::ArtistProfile,
+    primary_artist_id: &str,
+) -> providers::ArtistPlatformCatalog {
+    let mut seen_ids = HashSet::new();
+    let mut tracks = Vec::with_capacity(p.popular_tracks.len() + p.all_tracks.len());
+    for tr in p.popular_tracks.iter().chain(p.all_tracks.iter()) {
+        if seen_ids.insert(tr.id.clone()) {
+            let mut copy = tr.clone();
+            if copy
+                .artist_id
+                .as_deref()
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                copy.artist_id = Some(primary_artist_id.to_string());
+            }
+            tracks.push(copy);
+        }
+    }
+    providers::ArtistPlatformCatalog {
+        tracks,
+        albums: p.albums.clone(),
+    }
+}
+
+fn store_platform_catalog(
+    target: &mut providers::ArtistProfile,
+    platform: &str,
+    catalog: providers::ArtistPlatformCatalog,
+) {
+    let slot = match platform {
+        "spotify" => &mut target.platform_catalogs.spotify,
+        "soundcloud" => &mut target.platform_catalogs.soundcloud,
+        _ => &mut target.platform_catalogs.yandex,
+    };
+    if slot.tracks.is_empty() && !catalog.tracks.is_empty() {
+        slot.tracks = catalog.tracks;
+    }
+    if slot.albums.is_empty() && !catalog.albums.is_empty() {
+        slot.albums = catalog.albums;
+    }
+}
+
+fn ensure_self_platform_catalog(profile: &mut providers::ArtistProfile) {
+    let platform = detect_profile_platform(profile);
+    let snap = collect_profile_catalog_snapshot(profile, &profile.id);
+    store_platform_catalog(profile, platform, snap);
+}
+
+/// Объединяет уникальные треки, альбомы и похожих артистов из `extra` в единую карточку `primary`,
+/// сохраняя полные каталоги каждой подтверждённой площадки в `platform_catalogs`.
+pub fn merge_artist_profiles(
+    primary: &mut providers::ArtistProfile,
+    extra: providers::ArtistProfile,
+) {
+    ensure_self_platform_catalog(primary);
+    let extra_platform = detect_profile_platform(&extra);
+    let extra_snap = collect_profile_catalog_snapshot(&extra, &primary.id);
+    store_platform_catalog(primary, extra_platform, extra_snap);
+
     if primary.cover_url.is_none() {
         primary.cover_url = extra.cover_url;
     }
@@ -4260,6 +4349,7 @@ pub fn unify_three_platform_profiles_with_pref(
     let merge_matching = |mut primary: providers::ArtistProfile,
                           a: Option<providers::ArtistProfile>,
                           b: Option<providers::ArtistProfile>| {
+        ensure_self_platform_catalog(&mut primary);
         if let Some(other) = a {
             if profiles_likely_same_artist(&primary, &other) {
                 merge_artist_profiles(&mut primary, other);
@@ -4271,6 +4361,11 @@ pub fn unify_three_platform_profiles_with_pref(
             }
         }
         primary
+    };
+
+    let finalize_single = |mut p: providers::ArtistProfile| {
+        ensure_self_platform_catalog(&mut p);
+        p
     };
 
     // 2. Авторитет треков всегда за Spotify, если профиль Spotify верифицирован как тот же артист!
@@ -4362,21 +4457,21 @@ pub fn unify_three_platform_profiles_with_pref(
                 if profiles_likely_same_artist(&ym, &sc) {
                     Ok(merge_matching(ym, Some(sc), None))
                 } else if sp_loses_to_ym && !sp_loses_to_sc {
-                    Ok(ym)
+                    Ok(finalize_single(ym))
                 } else if sp_loses_to_sc && !sp_loses_to_ym {
-                    Ok(sc)
+                    Ok(finalize_single(sc))
                 } else if audience(&sc) >= audience(&ym).saturating_mul(5)
                     && profile_has_cyrillic(&sc)
                     && !profile_has_cyrillic(&ym)
                 {
-                    Ok(sc)
+                    Ok(finalize_single(sc))
                 } else {
-                    Ok(ym)
+                    Ok(finalize_single(ym))
                 }
             }
-            (Some(ym), None) => Ok(ym),
-            (None, Some(sc)) => Ok(sc),
-            (None, None) => Ok(sp),
+            (Some(ym), None) => Ok(finalize_single(ym)),
+            (None, Some(sc)) => Ok(finalize_single(sc)),
+            (None, None) => Ok(finalize_single(sp)),
         };
     }
 
@@ -4387,23 +4482,24 @@ pub fn unify_three_platform_profiles_with_pref(
                 return Ok(merge_matching(ym, Some(sc), None));
             }
             if !name_matches_req(&ym) && name_matches_req(&sc) {
-                return Ok(sc);
+                return Ok(finalize_single(sc));
             }
             let ym_cyr = profile_has_cyrillic(&ym);
             let sc_cyr = profile_has_cyrillic(&sc);
             if req_cyr && sc_cyr && !ym_cyr {
-                return Ok(sc);
+                return Ok(finalize_single(sc));
             }
             if sc_cyr && !ym_cyr && audience(&sc) >= audience(&ym).saturating_mul(5) {
-                return Ok(sc);
+                return Ok(finalize_single(sc));
             }
-            Ok(ym)
+            Ok(finalize_single(ym))
         }
-        (Some(ym), None) => Ok(ym),
-        (None, Some(sc)) => Ok(sc),
+        (Some(ym), None) => Ok(finalize_single(ym)),
+        (None, Some(sc)) => Ok(finalize_single(sc)),
         (None, None) => raw_sp
             .or(raw_ym)
             .or(raw_sc)
+            .map(finalize_single)
             .ok_or_else(|| "Артист не найден ни на одной площадке".to_string()),
     }
 }
@@ -8815,7 +8911,68 @@ mod wave_importer_tests {
             albums: Vec::new(),
             similar_artists: Vec::new(),
             listening_sec: 0,
+            platform_catalogs: providers::ArtistPlatformCatalogs::default(),
         }
+    }
+
+    #[test]
+    fn test_unify_preserves_full_per_platform_catalogs_while_deduping_all_with_spotify_priority() {
+        let mut sp = make_artist_profile(
+            "sp-artist:100",
+            "FACE",
+            80_000,
+            80_000,
+            &["Юморист", "Бургер", "Spotify Only"],
+        );
+        for tr in sp.all_tracks.iter_mut().chain(sp.popular_tracks.iter_mut()) {
+            tr.source_type = "spotify".to_string();
+            tr.origin_source = Some("spotify".to_string());
+        }
+        let mut ym = make_artist_profile(
+            "41052",
+            "FACE",
+            90_000,
+            90_000,
+            &["Юморист", "Бургер", "Yandex Only"],
+        );
+        for tr in ym.all_tracks.iter_mut().chain(ym.popular_tracks.iter_mut()) {
+            tr.source_type = "yandex".to_string();
+            tr.origin_source = Some("yandex".to_string());
+        }
+        let mut sc = make_artist_profile(
+            "sc-artist-77",
+            "FACE",
+            50_000,
+            50_000,
+            &["Юморист", "SoundCloud Exclusive"],
+        );
+        for tr in sc.all_tracks.iter_mut().chain(sc.popular_tracks.iter_mut()) {
+            tr.source_type = "soundcloud".to_string();
+            tr.origin_source = Some("soundcloud".to_string());
+        }
+
+        let unified = unify_three_platform_profiles_with_pref(
+            Ok(ym),
+            Ok(sp),
+            Ok(sc),
+            "Face",
+            None,
+        )
+        .expect("should unify all 3 matching profiles");
+
+        // "Все": дедуплицированы по названию, приоритет треков у Spotify
+        let humorist = unified
+            .all_tracks
+            .iter()
+            .find(|t| t.title == "Юморист")
+            .expect("Юморист present in Все");
+        assert_eq!(humorist.source_type, "spotify");
+        assert_eq!(unified.all_tracks.len(), 5);
+
+        // Вкладки отдельных площадок сохраняют ВСЕ свои треки без вырезания дубликатов!
+        assert_eq!(unified.platform_catalogs.spotify.tracks.len(), 3);
+        assert_eq!(unified.platform_catalogs.yandex.tracks.len(), 3);
+        assert_eq!(unified.platform_catalogs.soundcloud.tracks.len(), 2);
     }
 
     #[test]

@@ -52,6 +52,21 @@ pub struct YandexSearchResult {
     pub tracks: Vec<TrackItem>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistPlatformCatalog {
+    pub tracks: Vec<TrackItem>,
+    pub albums: Vec<ArtistAlbum>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistPlatformCatalogs {
+    pub spotify: ArtistPlatformCatalog,
+    pub yandex: ArtistPlatformCatalog,
+    pub soundcloud: ArtistPlatformCatalog,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtistProfile {
@@ -69,6 +84,8 @@ pub struct ArtistProfile {
     pub similar_artists: Vec<SimilarArtist>,
     #[serde(default)]
     pub listening_sec: u64,
+    #[serde(default)]
+    pub platform_catalogs: ArtistPlatformCatalogs,
 }
 
 pub fn format_unix_iso8601(secs: u64) -> String {
@@ -1810,6 +1827,7 @@ pub fn get_artist_profile(
         albums,
         similar_artists,
         listening_sec: 0,
+        platform_catalogs: ArtistPlatformCatalogs::default(),
     };
 
     if let Ok(mut guard) = profile_cache.lock() {
